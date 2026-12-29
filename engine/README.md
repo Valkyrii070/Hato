@@ -36,12 +36,22 @@ Stage 3 so far, browsing:
   accounts. Results appear for an unfinished last word, for search-as-you-type.
 - A store created by an earlier version is upgraded in place when opened.
 
+Working offline:
+
+- Mark read, flag, archive and delete can be done with no connection. The
+  local copy changes at once and the server catches up at the next sync.
+- If the server refuses one of those actions, it is undone locally and the
+  rest still go through.
+- If the connection fails, the queue is kept for the next sync.
+- If the server has reset the mailbox in the meantime, queued actions are
+  dropped, so they can never land on the wrong message.
+
 Passwords are asked for in the terminal and never written to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 13 tests). They run on this computer only and use a
+  the tests (`cargo test`, 17 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -51,8 +61,7 @@ Passwords are asked for in the terminal and never written to disk.
   an app that leaves those headers out shows as its own conversation.
 - Conversations and search cover the inbox only for now. Your own replies
   live in Sent, so they do not appear in a conversation yet.
-- Not built yet: the actions in stage 2 need a connection. Doing them offline and
-  catching up later comes in a later stage.
+- Sending still needs a connection; there is no outbox yet.
 
 ## Try it
 
@@ -97,6 +106,7 @@ To act on mail and send:
     ./target/release/hato flag icloud <number>
     ./target/release/hato archive icloud <number>
     ./target/release/hato delete icloud <number>
+    ./target/release/hato archive icloud <number> --later   # offline; sent at next sync
 
     ./target/release/hato smtp icloud smtp.mail.me.com you@icloud.com --display "Your Name"
     echo "Thanks, see you then." | ./target/release/hato reply icloud <number>
@@ -112,9 +122,10 @@ GNOME keyring comes with the app.
 - `src/send.rs`: sending over SMTP and saving the copy in Sent.
 - `src/bin/hato.rs`: the command-line test tool.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
-- `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`: end-to-end tests.
+- `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`:
+  end-to-end tests.
 
 ## Next
 
-The rest of stage 3: Gmail through the GNOME Settings account, new-mail
-notifications, and doing actions offline to catch up later.
+Gmail through the GNOME Settings account, new-mail notifications, an outbox
+for sending offline, and the Sent folder in conversations.

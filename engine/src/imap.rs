@@ -1,7 +1,7 @@
 //! Talking to the mail server and keeping the local store in step with it.
 
 use crate::error::{Error, Result};
-use crate::store::{is_loopback, Account, MessageBody, Security, Store};
+use crate::store::{is_loopback, Account, Action, MessageBody, Security, Store};
 use async_imap::types::{Flag, NameAttribute};
 use futures::TryStreamExt;
 use mail_parser::{HeaderValue, MessageParser};
@@ -26,6 +26,11 @@ pub struct SyncReport {
     pub total_on_server: u32,
     /// New messages whose text was downloaded for offline reading and search.
     pub bodies_downloaded: u32,
+    /// Queued actions that were carried out on the server.
+    pub actions_sent: u32,
+    /// Queued actions the server refused. They are dropped, and the sync
+    /// puts the local copy back in line with the server.
+    pub actions_failed: u32,
 }
 
 /// Messages larger than this are downloaded when first opened, not during sync.
@@ -157,13 +162,11 @@ async fn set_flag_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    s.select("INBOX").await?;
     let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
     let Some((_, seen, flagged)) = store.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     };
-    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
-    let _: Vec<_> = s.uid_store(uid.to_string(), query).await?.try_collect().await?;
+    server_set_flag(s, uid, flag, on).await?;
     let (seen, flagged) = if flag == "\\Seen" { (on, flagged) } else { (seen, on) };
     store.set_flags(mailbox_id, uid, seen, flagged)?;
     Ok(())
@@ -183,6 +186,27 @@ where
     if !store.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     }
+    let folder = server_move(s, uid, to).await?;
+    store.remove_message(mailbox_id, uid)?;
+    Ok(folder)
+}
+
+/// Sets or clears one flag on the server.
+async fn server_set_flag<S>(s: &mut Session<S>, uid: u32, flag: &str, on: bool) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    s.select("INBOX").await?;
+    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
+    let _: Vec<_> = s.uid_store(uid.to_string(), query).await?.try_collect().await?;
+    Ok(())
+}
+
+/// Moves one inbox message to a special folder on the server.
+async fn server_move<S>(s: &mut Session<S>, uid: u32, to: Special) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
     let folder = special_folder(s, to).await?;
     let caps = s.capabilities().await?;
     s.select("INBOX").await?;
@@ -204,8 +228,51 @@ where
             let _: Vec<_> = s.expunge().await?.try_collect().await?;
         }
     }
-    store.remove_message(mailbox_id, uid)?;
     Ok(folder)
+}
+
+/// True when the server understood the request and said no. Such an action
+/// will never succeed, unlike one that failed because the connection dropped.
+fn refused(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Other(_)
+            | Error::Imap(async_imap::error::Error::No(_))
+            | Error::Imap(async_imap::error::Error::Bad(_))
+    )
+}
+
+/// Carries out the actions queued while offline, oldest first.
+async fn send_pending<S>(
+    store: &Store,
+    account: &Account,
+    s: &mut Session<S>,
+    report: &mut SyncReport,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    for (id, action) in store.pending(account.id)? {
+        let result = match action {
+            Action::SetSeen { uid, seen } => server_set_flag(s, uid, "\\Seen", seen).await,
+            Action::SetFlagged { uid, flagged } => server_set_flag(s, uid, "\\Flagged", flagged).await,
+            Action::Archive { uid } => server_move(s, uid, Special::Archive).await.map(|_| ()),
+            Action::Delete { uid } => server_move(s, uid, Special::Trash).await.map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                store.clear_pending(id)?;
+                report.actions_sent += 1;
+            }
+            Err(e) if refused(&e) => {
+                store.clear_pending(id)?;
+                report.actions_failed += 1;
+            }
+            // The connection failed: keep this and the rest for next time.
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn tcp(account: &Account) -> Result<TcpStream> {
@@ -281,9 +348,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let mut report = SyncReport::default();
+    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+
+    // A changed UIDVALIDITY voids every stored message number, including
+    // the ones queued actions refer to, so check it before sending those.
+    let first = s.select("INBOX").await?;
+    if let (Some(v), Some(old)) = (first.uid_validity, store.uid_validity(mailbox_id)?) {
+        if old != v {
+            report.actions_failed += store.clear_all_pending(account.id)?;
+        }
+    }
+
+    // 0. Carry out what was done offline, so the steps below see the result.
+    send_pending(store, account, s, &mut report).await?;
+
     let mailbox = s.select("INBOX").await?;
     report.total_on_server = mailbox.exists;
-    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
 
     // A changed UIDVALIDITY means every stored message number is void.
     if let Some(v) = mailbox.uid_validity {
@@ -300,6 +380,9 @@ where
     // 1. Messages already stored: pick up flag changes and deletions.
     let known = store.uids(mailbox_id)?;
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
+    // Messages the server has in the known range that the local copy lacks,
+    // for example after a queued archive or delete was refused.
+    let mut missing: Vec<u32> = Vec::new();
     if max_uid > 0 {
         let fetches: Vec<_> = s
             .uid_fetch(format!("1:{max_uid}"), "(UID FLAGS)")
@@ -312,6 +395,9 @@ where
                 server.insert(uid, flags_of(f));
             }
         }
+        let have: std::collections::HashSet<u32> = known.iter().map(|k| k.0).collect();
+        missing = server.keys().copied().filter(|u| !have.contains(u)).collect();
+        missing.sort_unstable();
         for (uid, seen, flagged) in known {
             match server.get(&uid) {
                 None => {
@@ -329,19 +415,23 @@ where
 
     // 2. Messages that arrived since the last sync.
     let mut new_uids: Vec<(u32, u32)> = Vec::new();
+    let mut sets: Vec<String> = Vec::new();
     if mailbox.exists > 0 {
+        sets.push(format!("{}:*", max_uid + 1));
+    }
+    for chunk in missing.chunks(100) {
+        sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
+    }
+    for set in sets {
         let fetches: Vec<_> = s
-            .uid_fetch(
-                format!("{}:*", max_uid + 1),
-                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])",
-            )
+            .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
             .await?
             .try_collect()
             .await?;
         for f in &fetches {
             let Some(uid) = f.uid else { continue };
             // "n:*" always includes the newest message, even when it is older than n.
-            if uid <= max_uid {
+            if uid <= max_uid && !missing.contains(&uid) {
                 continue;
             }
             let (seen, flagged) = flags_of(f);

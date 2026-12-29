@@ -8,14 +8,15 @@
 //!   hato threads [name] [--limit N]              (mail grouped into conversations)
 //!   hato search <words>
 //!   hato show <name> <uid> [--offline]
-//!   hato read|unread|flag|unflag|archive|delete <name> <uid>
+//!   hato read|unread|flag|unflag|archive|delete <name> <uid> [--later]
+//!                                                (--later: no connection; done at the next sync)
 //!   hato reply <name> <uid>                      (message text from standard input)
 //!   hato send <name> <to> --subject "Subject"    (message text from standard input)
 //!   hato accounts
 
 use hato_engine::{
-    archive, delete, fetch_body, send_message, set_flagged, set_seen, sync_inbox, Account, Error,
-    Outgoing, Result, Security, SmtpSecurity, Store,
+    archive, delete, fetch_body, send_message, set_flagged, set_seen, sync_inbox, Account, Action,
+    Error, Outgoing, Result, Security, SmtpSecurity, Store,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -141,6 +142,24 @@ async fn run(args: Vec<String>) -> Result<()> {
         Some(cmd @ ("read" | "unread" | "flag" | "unflag" | "archive" | "delete")) if positional.len() == 3 => {
             let account = need_account(&store, positional[1])?;
             let uid = uid_arg(positional[2])?;
+            if args.iter().any(|a| a == "--later") {
+                store.queue(
+                    &account,
+                    match cmd {
+                        "read" => Action::SetSeen { uid, seen: true },
+                        "unread" => Action::SetSeen { uid, seen: false },
+                        "flag" => Action::SetFlagged { uid, flagged: true },
+                        "unflag" => Action::SetFlagged { uid, flagged: false },
+                        "archive" => Action::Archive { uid },
+                        _ => Action::Delete { uid },
+                    },
+                )?;
+                println!(
+                    "Done here. {} waiting for the next sync.",
+                    store.pending_count(&account)?
+                );
+                return Ok(());
+            }
             let password = password_for(&account)?;
             match cmd {
                 "read" => set_seen(&store, &account, &password, uid, true).await?,
@@ -202,14 +221,24 @@ async fn run(args: Vec<String>) -> Result<()> {
                 // One account failing does not stop the others.
                 match sync_inbox(&store, &account, &password).await {
                     Ok(r) => println!(
-                        "{}: in step. {} on server, {} new ({} downloaded), {} removed, {} flag changes{}",
+                        "{}: in step. {} on server, {} new ({} downloaded), {} removed, {} flag changes{}{}{}",
                         account.name,
                         r.total_on_server,
                         r.added,
                         r.bodies_downloaded,
                         r.removed,
                         r.flags_changed,
-                        if r.rebuilt { " (local copy rebuilt)" } else { "" }
+                        if r.rebuilt { " (local copy rebuilt)" } else { "" },
+                        if r.actions_sent > 0 {
+                            format!(", {} offline actions carried out", r.actions_sent)
+                        } else {
+                            String::new()
+                        },
+                        if r.actions_failed > 0 {
+                            format!(", {} offline actions refused and undone", r.actions_failed)
+                        } else {
+                            String::new()
+                        }
                     ),
                     Err(e) => {
                         failed = true;
@@ -292,7 +321,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                  hato sync [name]\nhato list <name> [--limit N]\n\
                  hato inbox [--limit N]\nhato threads [name] [--limit N]\nhato search <words>\n\
                  hato show <name> <uid> [--offline]\n\
-                 hato read|unread|flag|unflag|archive|delete <name> <uid>\n\
+                 hato read|unread|flag|unflag|archive|delete <name> <uid> [--later]\n\
                  hato reply <name> <uid>   (text from standard input)\n\
                  hato send <name> <to> --subject \"Subject\"   (text from standard input)\n\
                  hato accounts"

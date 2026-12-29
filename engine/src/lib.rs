@@ -16,5 +16,5 @@ pub use error::{Error, Result};
 pub use imap::{archive, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
 pub use send::{send_message, Outgoing, SendReport};
 pub use store::{
-    Account, Conversation, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
+    Account, Action, Conversation, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
 };

@@ -87,6 +87,18 @@ pub struct MessageBody {
     pub raw: Vec<u8>,
 }
 
+/// Something to do to a message. It can be queued while offline and is
+/// carried out on the server at the next sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    SetSeen { uid: u32, seen: bool },
+    SetFlagged { uid: u32, flagged: bool },
+    /// Move to the account's Archive folder.
+    Archive { uid: u32 },
+    /// Move to the account's Trash folder.
+    Delete { uid: u32 },
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -126,6 +138,13 @@ CREATE TABLE IF NOT EXISTS message (
   PRIMARY KEY (mailbox_id, uid)
 );
 CREATE INDEX IF NOT EXISTS message_by_date ON message(mailbox_id, date DESC);
+CREATE TABLE IF NOT EXISTS pending (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  uid INTEGER NOT NULL,
+  value INTEGER NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
   tokenize = 'unicode61 remove_diacritics 2'
@@ -289,6 +308,88 @@ impl Store {
         self.conn
             .execute("DELETE FROM message_fts WHERE mailbox_id=?1", params![mailbox_id])?;
         Ok(())
+    }
+
+    // ----- actions waiting for a connection -----
+
+    /// Does an action now in the local copy and queues it for the server.
+    /// Needs no connection; the next sync carries it out.
+    pub fn queue(&self, account: &Account, action: Action) -> Result<()> {
+        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        let uid = match action {
+            Action::SetSeen { uid, .. }
+            | Action::SetFlagged { uid, .. }
+            | Action::Archive { uid }
+            | Action::Delete { uid } => uid,
+        };
+        let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
+            return Err(Error::Other(format!("message {uid} is not in the inbox")));
+        };
+        let (kind, value) = match action {
+            Action::SetSeen { seen: v, .. } => {
+                self.set_flags(mailbox_id, uid, v, flagged)?;
+                ("seen", v)
+            }
+            Action::SetFlagged { flagged: v, .. } => {
+                self.set_flags(mailbox_id, uid, seen, v)?;
+                ("flagged", v)
+            }
+            Action::Archive { .. } => {
+                self.remove_message(mailbox_id, uid)?;
+                ("archive", true)
+            }
+            Action::Delete { .. } => {
+                self.remove_message(mailbox_id, uid)?;
+                ("delete", true)
+            }
+        };
+        self.conn.execute(
+            "INSERT INTO pending(account_id, kind, uid, value) VALUES (?1,?2,?3,?4)",
+            params![account.id, kind, uid, value],
+        )?;
+        Ok(())
+    }
+
+    /// How many queued actions are waiting for the next sync.
+    pub fn pending_count(&self, account: &Account) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pending WHERE account_id=?1",
+            params![account.id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Queued actions, oldest first, each with the id to clear it by.
+    pub(crate) fn pending(&self, account_id: i64) -> Result<Vec<(i64, Action)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, kind, uid, value FROM pending WHERE account_id=?1 ORDER BY id")?;
+        let rows = st.query_map(params![account_id], |r| {
+            let kind: String = r.get(1)?;
+            let uid: u32 = r.get(2)?;
+            let value: bool = r.get(3)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                match kind.as_str() {
+                    "seen" => Action::SetSeen { uid, seen: value },
+                    "flagged" => Action::SetFlagged { uid, flagged: value },
+                    "archive" => Action::Archive { uid },
+                    _ => Action::Delete { uid },
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn clear_pending(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_all_pending(&self, account_id: i64) -> Result<u32> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM pending WHERE account_id=?1", params![account_id])? as u32)
     }
 
     // ----- messages -----
