@@ -12,7 +12,8 @@ Stage 1, reading:
 
 - First sync copies the inbox (sender, subject, date, read and flagged state).
 - Later syncs pick up new mail, deletions and read/flag changes made elsewhere.
-- A message body is downloaded on first open, then kept for offline reading.
+- Message text is downloaded during sync, so mail can be read and searched
+  offline. Messages over 512 KB are downloaded when first opened instead.
 - Opening a message does not mark it read on the server.
 - If the server resets the mailbox, the local copy is rebuilt.
 
@@ -27,18 +28,30 @@ Stage 2, acting on mail:
   original so mail apps show them in the same thread.
 - A copy of each sent message is saved in the Sent folder, marked read.
 
+Stage 3 so far, browsing:
+
+- All Inboxes: every account's inbox merged into one list by date.
+- Conversations: replies are grouped with the message they answer.
+- Search: by words in the subject, sender or message text, across all
+  accounts. Results appear for an unfinished last word, for search-as-you-type.
+- A store created by an earlier version is upgraded in place when opened.
+
 Passwords are asked for in the terminal and never written to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 9 tests). They run on this computer only and use a
+  the tests (`cargo test`, 13 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
   server names its Archive, Trash and Sent folders. The first real sign-in is
   the test.
-- Not built yet: these actions need a connection. Doing them offline and
+- Conversations follow the reply headers mail apps add. A reply written by
+  an app that leaves those headers out shows as its own conversation.
+- Conversations and search cover the inbox only for now. Your own replies
+  live in Sent, so they do not appear in a conversation yet.
+- Not built yet: the actions in stage 2 need a connection. Doing them offline and
   catching up later comes in a later stage.
 
 ## Try it
@@ -72,6 +85,12 @@ offers the iCloud step.
 
 The local store is `~/.local/share/hato/hato.db`. Delete that file to start over.
 
+To browse:
+
+    ./target/release/hato inbox                 # all accounts in one list
+    ./target/release/hato threads               # grouped into conversations
+    ./target/release/hato search cabin weekend
+
 To act on mail and send:
 
     ./target/release/hato read icloud <number>
@@ -93,9 +112,9 @@ GNOME keyring comes with the app.
 - `src/send.rs`: sending over SMTP and saving the copy in Sent.
 - `src/bin/hato.rs`: the command-line test tool.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
-- `tests/sync.rs`, `tests/actions.rs`: end-to-end tests.
+- `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`: end-to-end tests.
 
 ## Next
 
-Stage 3: Gmail through the GNOME Settings account, several accounts in one
-inbox, conversations, search and new-mail notifications.
+The rest of stage 3: Gmail through the GNOME Settings account, new-mail
+notifications, and doing actions offline to catch up later.

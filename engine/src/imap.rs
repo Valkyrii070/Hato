@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::store::{is_loopback, Account, MessageBody, Security, Store};
 use async_imap::types::{Flag, NameAttribute};
 use futures::TryStreamExt;
-use mail_parser::MessageParser;
+use mail_parser::{HeaderValue, MessageParser};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -24,7 +24,14 @@ pub struct SyncReport {
     /// True when the server reset the mailbox and the local copy was rebuilt.
     pub rebuilt: bool,
     pub total_on_server: u32,
+    /// New messages whose text was downloaded for offline reading and search.
+    pub bodies_downloaded: u32,
 }
+
+/// Messages larger than this are downloaded when first opened, not during sync.
+pub const BODY_DOWNLOAD_MAX_BYTES: u32 = 512 * 1024;
+/// At most this many message bodies are downloaded in one sync, newest first.
+pub const BODY_DOWNLOAD_MAX_COUNT: usize = 200;
 
 type Session<S> = async_imap::Session<S>;
 
@@ -321,6 +328,7 @@ where
     }
 
     // 2. Messages that arrived since the last sync.
+    let mut new_uids: Vec<(u32, u32)> = Vec::new();
     if mailbox.exists > 0 {
         let fetches: Vec<_> = s
             .uid_fetch(
@@ -339,7 +347,7 @@ where
             let (seen, flagged) = flags_of(f);
             let header = f.header().unwrap_or_default();
             let parsed = MessageParser::default().parse_headers(header);
-            let (subject, from_name, from_addr, date, message_id) = match &parsed {
+            let (subject, from_name, from_addr, date, message_id, root) = match &parsed {
                 Some(m) => {
                     let from = m.from().and_then(|l| l.first());
                     (
@@ -348,10 +356,16 @@ where
                         from.as_ref().and_then(|a| a.address()).unwrap_or("").to_string(),
                         m.date().map(|d| d.to_timestamp()),
                         m.message_id().map(|s| s.to_string()),
+                        // The first entry in References is the message that started
+                        // the conversation; In-Reply-To is the fallback.
+                        first_id(m.references()).or_else(|| first_id(m.in_reply_to())),
                     )
                 }
-                None => (String::new(), String::new(), String::new(), None, None),
+                None => (String::new(), String::new(), String::new(), None, None, None),
             };
+            let thread_key = root
+                .or_else(|| message_id.clone())
+                .unwrap_or_else(|| format!("uid:{mailbox_id}:{uid}"));
             let date = date
                 .or_else(|| f.internal_date().map(|d| d.timestamp()))
                 .unwrap_or(0);
@@ -366,8 +380,31 @@ where
                 flagged,
                 f.size.unwrap_or(0),
                 message_id.as_deref(),
+                &thread_key,
             )?;
             report.added += 1;
+            new_uids.push((uid, f.size.unwrap_or(0)));
+        }
+    }
+
+    // 3. Download the text of new messages, newest first, so they can be read
+    //    and searched offline. Very large ones wait until they are opened.
+    new_uids.retain(|(_, size)| *size <= BODY_DOWNLOAD_MAX_BYTES);
+    new_uids.sort_by(|a, b| b.0.cmp(&a.0));
+    new_uids.truncate(BODY_DOWNLOAD_MAX_COUNT);
+    for chunk in new_uids.chunks(50) {
+        let set = chunk.iter().map(|(u, _)| u.to_string()).collect::<Vec<_>>().join(",");
+        let fetches: Vec<_> = s
+            .uid_fetch(set, "(UID BODY.PEEK[])")
+            .await?
+            .try_collect()
+            .await?;
+        for f in &fetches {
+            if let (Some(uid), Some(raw)) = (f.uid, f.body()) {
+                let (text, html) = parse_body(raw);
+                store.save_body(mailbox_id, uid, &text, html.as_deref(), raw)?;
+                report.bodies_downloaded += 1;
+            }
         }
     }
 
@@ -402,13 +439,32 @@ where
         .and_then(|f| f.body())
         .ok_or_else(|| Error::Other(format!("message {uid} is no longer on the server")))?
         .to_vec();
-    let (text, html) = match MessageParser::default().parse(&raw) {
+    let (text, html) = parse_body(&raw);
+    store.save_body(mailbox_id, uid, &text, html.as_deref(), &raw)?;
+    Ok(MessageBody { text, html, raw })
+}
+
+fn parse_body(raw: &[u8]) -> (String, Option<String>) {
+    match MessageParser::default().parse(raw) {
         Some(m) => (
             m.body_text(0).map(|c| c.into_owned()).unwrap_or_default(),
             m.body_html(0).map(|c| c.into_owned()),
         ),
-        None => (String::from_utf8_lossy(&raw).into_owned(), None),
-    };
-    store.save_body(mailbox_id, uid, &text, html.as_deref(), &raw)?;
-    Ok(MessageBody { text, html, raw })
+        None => (String::from_utf8_lossy(raw).into_owned(), None),
+    }
+}
+
+/// The first message ID in a References or In-Reply-To header, without brackets.
+fn first_id(v: &HeaderValue<'_>) -> Option<String> {
+    let id = match v {
+        HeaderValue::Text(t) => t.split_whitespace().next().map(|s| s.to_string()),
+        HeaderValue::TextList(l) => l.first().map(|s| s.to_string()),
+        _ => None,
+    }?;
+    let id = id.trim_matches(|c| c == '<' || c == '>').to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
 }

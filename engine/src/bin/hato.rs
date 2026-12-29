@@ -2,8 +2,11 @@
 //!
 //!   hato add <name> <host> <user> [--port N] [--local-test]
 //!   hato smtp <name> <host> <from-address> [--port N] [--tls] [--display "Name"] [--local-test]
-//!   hato sync <name>
+//!   hato sync [name]                             (every account when no name is given)
 //!   hato list <name> [--limit N]
+//!   hato inbox [--limit N]                       (all accounts in one list)
+//!   hato threads [name] [--limit N]              (mail grouped into conversations)
+//!   hato search <words>
 //!   hato show <name> <uid> [--offline]
 //!   hato read|unread|flag|unflag|archive|delete <name> <uid>
 //!   hato reply <name> <uid>                      (message text from standard input)
@@ -62,6 +65,20 @@ fn when(ts: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+fn print_row(m: &hato_engine::MessageSummary, with_account: bool) {
+    let who = if m.from_name.is_empty() { &m.from_addr } else { &m.from_name };
+    let account = if with_account { format!("{:<8.8} ", m.account) } else { String::new() };
+    println!(
+        "{}{} {account}{:>6}  {}  {:<24.24}  {}",
+        if m.seen { ' ' } else { '*' },
+        if m.flagged { '!' } else { ' ' },
+        m.uid,
+        when(m.date),
+        who,
+        m.subject
+    );
 }
 
 fn uid_arg(s: &str) -> Result<u32> {
@@ -171,18 +188,73 @@ async fn run(args: Vec<String>) -> Result<()> {
                 println!("{}  {} on {}:{}", a.name, a.username, a.host, a.port);
             }
         }
-        Some("sync") if positional.len() == 2 => {
-            let account = need_account(&store, positional[1])?;
-            let password = password_for(&account)?;
-            let r = sync_inbox(&store, &account, &password).await?;
-            println!(
-                "Inbox in step: {} on server, {} new, {} removed, {} flag changes{}",
-                r.total_on_server,
-                r.added,
-                r.removed,
-                r.flags_changed,
-                if r.rebuilt { " (local copy rebuilt)" } else { "" }
-            );
+        Some("sync") if positional.len() <= 2 => {
+            let accounts = match positional.get(1) {
+                Some(name) => vec![need_account(&store, name)?],
+                None => store.accounts()?,
+            };
+            if accounts.is_empty() {
+                println!("No accounts yet. Add one with: hato add");
+            }
+            let mut failed = false;
+            for account in accounts {
+                let password = password_for(&account)?;
+                // One account failing does not stop the others.
+                match sync_inbox(&store, &account, &password).await {
+                    Ok(r) => println!(
+                        "{}: in step. {} on server, {} new ({} downloaded), {} removed, {} flag changes{}",
+                        account.name,
+                        r.total_on_server,
+                        r.added,
+                        r.bodies_downloaded,
+                        r.removed,
+                        r.flags_changed,
+                        if r.rebuilt { " (local copy rebuilt)" } else { "" }
+                    ),
+                    Err(e) => {
+                        failed = true;
+                        eprintln!("{}: {e}", account.name);
+                    }
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+        }
+        Some("inbox") if positional.len() == 1 => {
+            let limit = flag_value(&args, "--limit").and_then(|p| p.parse().ok()).unwrap_or(25);
+            for m in store.all_inboxes(limit)? {
+                print_row(&m, true);
+            }
+        }
+        Some("threads") if positional.len() <= 2 => {
+            let account = match positional.get(1) {
+                Some(name) => Some(need_account(&store, name)?),
+                None => None,
+            };
+            let limit = flag_value(&args, "--limit").and_then(|p| p.parse().ok()).unwrap_or(25);
+            for c in store.conversations(account.as_ref(), limit)? {
+                println!(
+                    "{}{} {:<8.8}  {}  {:<28.28}  {}{}",
+                    if c.unread > 0 { '*' } else { ' ' },
+                    if c.flagged { '!' } else { ' ' },
+                    c.account,
+                    when(c.latest_date),
+                    c.participants.join(", "),
+                    c.subject,
+                    if c.count > 1 { format!("  ({})", c.count) } else { String::new() }
+                );
+            }
+        }
+        Some("search") if positional.len() >= 2 => {
+            let words = positional[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+            let found = store.search(&words, 50)?;
+            if found.is_empty() {
+                println!("Nothing found for \"{words}\"");
+            }
+            for m in found {
+                print_row(&m, true);
+            }
         }
         Some("list") if positional.len() == 2 => {
             let account = need_account(&store, positional[1])?;
@@ -193,16 +265,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 None => println!("Not synced yet. Run: hato sync {}", account.name),
             }
             for m in store.inbox(&account, limit)? {
-                let who = if m.from_name.is_empty() { &m.from_addr } else { &m.from_name };
-                println!(
-                    "{}{} {:>6}  {}  {:<24.24}  {}",
-                    if m.seen { ' ' } else { '*' },
-                    if m.flagged { '!' } else { ' ' },
-                    m.uid,
-                    when(m.date),
-                    who,
-                    m.subject
-                );
+                print_row(&m, false);
             }
         }
         Some("show") if positional.len() == 3 => {
@@ -226,7 +289,8 @@ async fn run(args: Vec<String>) -> Result<()> {
             eprintln!(
                 "hato add <name> <host> <user> [--port N] [--local-test]\n\
                  hato smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
-                 hato sync <name>\nhato list <name> [--limit N]\n\
+                 hato sync [name]\nhato list <name> [--limit N]\n\
+                 hato inbox [--limit N]\nhato threads [name] [--limit N]\nhato search <words>\n\
                  hato show <name> <uid> [--offline]\n\
                  hato read|unread|flag|unflag|archive|delete <name> <uid>\n\
                  hato reply <name> <uid>   (text from standard input)\n\

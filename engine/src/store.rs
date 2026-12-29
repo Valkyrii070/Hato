@@ -59,6 +59,25 @@ pub struct MessageSummary {
     pub size: u32,
     pub has_body: bool,
     pub message_id: Option<String>,
+    /// The name of the account this message belongs to.
+    pub account: String,
+    /// Messages that share this key belong to one conversation.
+    pub thread_key: String,
+}
+
+/// A group of messages that reply to one another, as one row in the list.
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub account: String,
+    pub thread_key: String,
+    /// The subject of the newest message.
+    pub subject: String,
+    /// Everyone who wrote in it, newest writer last.
+    pub participants: Vec<String>,
+    pub count: u32,
+    pub unread: u32,
+    pub latest_date: i64,
+    pub flagged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,13 +119,22 @@ CREATE TABLE IF NOT EXISTS message (
   flagged INTEGER NOT NULL,
   size INTEGER NOT NULL,
   message_id TEXT,
+  thread_key TEXT,
   body_text TEXT,
   body_html TEXT,
   raw BLOB,
   PRIMARY KEY (mailbox_id, uid)
 );
 CREATE INDEX IF NOT EXISTS message_by_date ON message(mailbox_id, date DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+  subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
 ";
+
+const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged,
+  m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key
+  FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
@@ -258,6 +286,8 @@ impl Store {
     pub(crate) fn clear_mailbox(&self, mailbox_id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
+        self.conn
+            .execute("DELETE FROM message_fts WHERE mailbox_id=?1", params![mailbox_id])?;
         Ok(())
     }
 
@@ -284,12 +314,21 @@ impl Store {
         flagged: bool,
         size: u32,
         message_id: Option<&str>,
+        thread_key: &str,
     ) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO message
-             (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id],
+             (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key],
+        )?;
+        self.conn.execute(
+            "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
+            params![mailbox_id, uid],
+        )?;
+        self.conn.execute(
+            "INSERT INTO message_fts(subject, sender, body, mailbox_id, uid) VALUES (?1,?2,'',?3,?4)",
+            params![subject, format!("{from_name} {from_addr}"), mailbox_id, uid],
         )?;
         Ok(())
     }
@@ -307,6 +346,10 @@ impl Store {
             "DELETE FROM message WHERE mailbox_id=?1 AND uid=?2",
             params![mailbox_id, uid],
         )?;
+        self.conn.execute(
+            "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
+            params![mailbox_id, uid],
+        )?;
         Ok(())
     }
 
@@ -322,17 +365,30 @@ impl Store {
             "UPDATE message SET body_text=?3, body_html=?4, raw=?5 WHERE mailbox_id=?1 AND uid=?2",
             params![mailbox_id, uid, text, html, raw],
         )?;
+        self.conn.execute(
+            "UPDATE message_fts SET body=?3 WHERE mailbox_id=?1 AND uid=?2",
+            params![mailbox_id, uid, text],
+        )?;
         Ok(())
     }
 
-    /// Newest first. Works with no connection: it only reads the store.
+    /// One account's inbox, newest first. Works with no connection: it only
+    /// reads the store.
     pub fn inbox(&self, account: &Account, limit: u32) -> Result<Vec<MessageSummary>> {
         let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
-        let mut st = self.conn.prepare(
-            "SELECT uid, subject, from_name, from_addr, date, seen, flagged, size, raw IS NOT NULL, message_id
-             FROM message WHERE mailbox_id=?1 ORDER BY date DESC, uid DESC LIMIT ?2",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE m.mailbox_id=?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
+        ))?;
         let rows = st.query_map(params![mailbox_id, limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Every account's inbox merged into one list, newest first.
+    pub fn all_inboxes(&self, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE b.name='INBOX' ORDER BY m.date DESC, m.uid DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit], row_to_summary)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -342,12 +398,105 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT uid, subject, from_name, from_addr, date, seen, flagged, size, raw IS NOT NULL, message_id
-                 FROM message WHERE mailbox_id=?1 AND uid=?2",
+                &format!("{SUMMARY} WHERE m.mailbox_id=?1 AND m.uid=?2"),
                 params![mailbox_id, uid],
                 row_to_summary,
             )
             .optional()?)
+    }
+
+    /// Inbox mail grouped into conversations, newest activity first.
+    /// Pass an account to see only its mail, or `None` for all accounts.
+    pub fn conversations(&self, account: Option<&Account>, limit: u32) -> Result<Vec<Conversation>> {
+        let mut st = self.conn.prepare(
+            "SELECT a.name, m.thread_key, COUNT(*), SUM(m.seen = 0), MAX(m.date), MAX(m.flagged), m.mailbox_id
+             FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id
+             WHERE b.name='INBOX' AND (?1 IS NULL OR a.id = ?1)
+             GROUP BY m.mailbox_id, m.thread_key
+             ORDER BY MAX(m.date) DESC LIMIT ?2",
+        )?;
+        let groups = st
+            .query_map(params![account.map(|a| a.id), limit], |r| {
+                Ok((
+                    Conversation {
+                        account: r.get(0)?,
+                        thread_key: r.get(1)?,
+                        subject: String::new(),
+                        participants: Vec::new(),
+                        count: r.get(2)?,
+                        unread: r.get(3)?,
+                        latest_date: r.get(4)?,
+                        flagged: r.get(5)?,
+                    },
+                    r.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(groups.len());
+        let mut members = self.conn.prepare(
+            "SELECT subject, CASE WHEN from_name != '' THEN from_name ELSE from_addr END
+             FROM message WHERE mailbox_id=?1 AND thread_key=?2 ORDER BY date, uid",
+        )?;
+        for (mut c, mailbox_id) in groups {
+            let rows = members
+                .query_map(params![mailbox_id, c.thread_key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (subject, who) in rows {
+                c.subject = subject;
+                c.participants.retain(|p| p != &who);
+                c.participants.push(who);
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    /// The messages of one conversation, oldest first.
+    pub fn conversation(&self, account: &Account, thread_key: &str) -> Result<Vec<MessageSummary>> {
+        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE m.mailbox_id=?1 AND m.thread_key=?2 ORDER BY m.date, m.uid"
+        ))?;
+        let rows = st.query_map(params![mailbox_id, thread_key], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Finds mail in all accounts by words in the subject, sender or text,
+    /// newest first. Every word must match; the last one may be unfinished,
+    /// so results appear while typing. Message text is searched once it has
+    /// been downloaded.
+    pub fn search(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        // Split the way the index does: letters and digits are words,
+        // everything else separates them. Nothing typed can act as a command.
+        let tokens: Vec<String> = words
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_string())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i + 1 == tokens.len() {
+                    format!("\"{t}\"*")
+                } else {
+                    format!("\"{t}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE (m.mailbox_id, m.uid) IN
+               (SELECT mailbox_id, uid FROM message_fts WHERE message_fts MATCH ?1)
+             ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![query, limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn unread_count(&self, account: &Account) -> Result<u32> {
@@ -397,6 +546,25 @@ fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("ALTER TABLE account ADD COLUMN {name} {kind};"))?;
         }
     }
+
+    // Conversations and search were added later still.
+    let mut st = conn.prepare("PRAGMA table_info(message)")?;
+    let cols: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "thread_key") {
+        conn.execute_batch("ALTER TABLE message ADD COLUMN thread_key TEXT;")?;
+    }
+    // Older rows have no conversation yet: each starts as its own.
+    conn.execute_batch(
+        "UPDATE message SET thread_key = COALESCE(message_id, 'uid:' || mailbox_id || ':' || uid)
+         WHERE thread_key IS NULL;
+         CREATE INDEX IF NOT EXISTS message_by_thread ON message(mailbox_id, thread_key);
+         INSERT INTO message_fts(subject, sender, body, mailbox_id, uid)
+           SELECT subject, from_name || ' ' || from_addr, COALESCE(body_text, ''), mailbox_id, uid
+           FROM message
+           WHERE NOT EXISTS (SELECT 1 FROM message_fts LIMIT 1);",
+    )?;
     Ok(())
 }
 
@@ -412,6 +580,8 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
         size: r.get(7)?,
         has_body: r.get(8)?,
         message_id: r.get(9)?,
+        account: r.get(10)?,
+        thread_key: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
     })
 }
 

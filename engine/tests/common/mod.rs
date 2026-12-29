@@ -61,6 +61,23 @@ pub fn message(uid: u32, flags: &str, from: &str, subject: &str, date: &str, bod
     }
 }
 
+/// A reply: like `message`, with the headers that link it to earlier mail.
+pub fn reply(uid: u32, flags: &str, from: &str, subject: &str, date: &str, body: &str, references: &[u32]) -> Msg {
+    let refs: Vec<String> = references.iter().map(|r| format!("<{r}@example.test>")).collect();
+    let raw = format!(
+        "From: {from}\r\nTo: You <you@example.test>\r\nSubject: {subject}\r\nDate: {date}\r\n\
+         Message-ID: <{uid}@example.test>\r\nIn-Reply-To: {}\r\nReferences: {}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n",
+        refs.last().cloned().unwrap_or_default(),
+        refs.join(" ")
+    );
+    Msg {
+        uid,
+        flags: flags.split_whitespace().map(|s| s.to_string()).collect(),
+        raw: raw.into_bytes(),
+    }
+}
+
 fn in_set(set: &str, uid: u32, max: u32) -> bool {
     set.split(',').any(|part| {
         let num = |s: &str| if s == "*" { max } else { s.parse().unwrap_or(0) };

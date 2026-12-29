@@ -6,10 +6,10 @@ its own Rust mail engine.
 
 ## Status
 
-- `engine/`: the mail engine. Stage 1 (an inbox that syncs to a local store
-  and reads offline) and stage 2 (mark read, flag, archive, delete, send) are
-  written and tested against built-in test servers, not yet against a real
-  mail server. See `engine/README.md`.
+- `engine/`: the mail engine. It syncs inboxes to a local store, reads and
+  searches offline, groups mail into conversations, and can mark read, flag,
+  archive, delete and send. All of it is tested against built-in test servers,
+  not yet against a real mail server. See `engine/README.md`.
 - The GTK app is not started yet.
 
 ## Licence

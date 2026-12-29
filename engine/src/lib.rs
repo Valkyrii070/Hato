@@ -5,6 +5,7 @@
 //! is read from the store, so mail stays readable offline.
 //!
 //! Stage 1: read-only inbox. Stage 2: mark read, flag, archive, delete, send.
+//! Stage 3 so far: all inboxes in one list, conversations and search.
 
 pub mod error;
 pub mod imap;
@@ -14,4 +15,6 @@ pub mod store;
 pub use error::{Error, Result};
 pub use imap::{archive, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
 pub use send::{send_message, Outgoing, SendReport};
-pub use store::{Account, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store};
+pub use store::{
+    Account, Conversation, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
+};
