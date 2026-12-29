@@ -14,6 +14,8 @@ pub enum Error {
     Store(#[from] rusqlite::Error),
     #[error("input or output error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the message could not be sent: {0}")]
+    Send(String),
     #[error("{0}")]
     Other(String),
 }

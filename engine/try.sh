@@ -37,8 +37,8 @@ cp -r "$SRC/Cargo.toml" "$SRC/Cargo.lock" "$SRC/src" "$SRC/tests" "$WORK/"
 cd "$WORK" || exit 1
 
 say "== cargo test =="
-if cargo test 2>&1 | tee -a "$LOG" | grep -E "^test |test result|^error|warning: unused" ; then :; fi
-if ! grep -q "4 passed" "$LOG"; then
+cargo test 2>&1 | tee -a "$LOG" | grep -E "^test |^error|FAILED"
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   say "RESULT: tests did not all pass. Stopping here."
   exit 1
 fi
@@ -59,7 +59,7 @@ read -r -p "Continue with iCloud now? [y/N] " go
 case "$go" in y|Y|yes) ;; *) say "iCloud step skipped"; exit 0;; esac
 
 if ! "$HATO" accounts | grep -q "^icloud "; then
-  read -r -p "iCloud user name (try the part before the @ first): " user
+  read -r -p "Your full iCloud Mail address: " user
   "$HATO" add icloud imap.mail.me.com "$user" >/dev/null || { say "RESULT: could not add the account"; exit 1; }
 fi
 
@@ -71,8 +71,9 @@ if "$HATO" sync icloud 2> >(tee -a "$LOG" >&2) | tee -a "$LOG"; then
   "$HATO" list icloud --limit 10
   echo
   echo "Open one with:  $HATO show icloud <number>"
+  echo "Other commands (read, flag, archive, delete, reply, send): see engine/README.md"
 else
   say "RESULT: sync failed (the line above says why)"
-  echo "If the sign-in was refused, remove the store and try the full address:"
+  echo "If the sign-in was refused, check the app-specific password, or start over with:"
   echo "  rm ~/.local/share/hato/hato.db && bash $0"
 fi

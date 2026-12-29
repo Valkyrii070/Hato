@@ -1,14 +1,17 @@
 //! Hato mail engine.
 //!
-//! Stage 1: a read-only inbox. The engine signs in over IMAP, copies the
-//! inbox into a local SQLite store, and keeps that copy in step with the
-//! server. Everything the interface shows is read from the store, so mail
-//! stays readable offline.
+//! The engine signs in over IMAP, copies the inbox into a local SQLite store,
+//! and keeps that copy in step with the server. Everything the interface shows
+//! is read from the store, so mail stays readable offline.
+//!
+//! Stage 1: read-only inbox. Stage 2: mark read, flag, archive, delete, send.
 
 pub mod error;
 pub mod imap;
+pub mod send;
 pub mod store;
 
 pub use error::{Error, Result};
-pub use imap::{fetch_body, sync_inbox, SyncReport};
-pub use store::{Account, MessageBody, MessageSummary, Security, Store};
+pub use imap::{archive, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
+pub use send::{send_message, Outgoing, SendReport};
+pub use store::{Account, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store};

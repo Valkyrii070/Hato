@@ -1,12 +1,20 @@
 //! A small command-line front end for trying the engine before the app exists.
 //!
 //!   hato add <name> <host> <user> [--port N] [--local-test]
+//!   hato smtp <name> <host> <from-address> [--port N] [--tls] [--display "Name"] [--local-test]
 //!   hato sync <name>
 //!   hato list <name> [--limit N]
 //!   hato show <name> <uid> [--offline]
+//!   hato read|unread|flag|unflag|archive|delete <name> <uid>
+//!   hato reply <name> <uid>                      (message text from standard input)
+//!   hato send <name> <to> --subject "Subject"    (message text from standard input)
 //!   hato accounts
 
-use hato_engine::{fetch_body, sync_inbox, Account, Error, Result, Security, Store};
+use hato_engine::{
+    archive, delete, fetch_body, send_message, set_flagged, set_seen, sync_inbox, Account, Error,
+    Outgoing, Result, Security, SmtpSecurity, Store,
+};
+use std::io::Read;
 use std::path::PathBuf;
 
 fn db_path() -> PathBuf {
@@ -56,6 +64,11 @@ fn when(ts: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
+fn uid_arg(s: &str) -> Result<u32> {
+    s.parse()
+        .map_err(|_| Error::Other("the message number must be a whole number".into()))
+}
+
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
 }
@@ -70,7 +83,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 skip = false;
                 continue;
             }
-            if a == "--port" || a == "--limit" {
+            if matches!(a.as_str(), "--port" | "--limit" | "--subject" | "--display") {
                 skip = true;
                 continue;
             }
@@ -90,6 +103,68 @@ async fn run(args: Vec<String>) -> Result<()> {
             let security = if local { Security::PlainLocalOnly } else { Security::Tls };
             let a = store.add_account(positional[1], positional[2], port, positional[3], security)?;
             println!("Added {} ({} on {}:{})", a.name, a.username, a.host, a.port);
+        }
+        Some("smtp") if positional.len() == 4 => {
+            let local = args.iter().any(|a| a == "--local-test");
+            let tls = args.iter().any(|a| a == "--tls");
+            let security = if local {
+                SmtpSecurity::PlainLocalOnly
+            } else if tls {
+                SmtpSecurity::Tls
+            } else {
+                SmtpSecurity::StartTls
+            };
+            let port = flag_value(&args, "--port")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(if tls { 465 } else { 587 });
+            let display = flag_value(&args, "--display").unwrap_or_default();
+            store.set_smtp(positional[1], positional[2], port, security, positional[3], &display)?;
+            println!("Sending for {} goes through {}:{} as {}", positional[1], positional[2], port, positional[3]);
+        }
+        Some(cmd @ ("read" | "unread" | "flag" | "unflag" | "archive" | "delete")) if positional.len() == 3 => {
+            let account = need_account(&store, positional[1])?;
+            let uid = uid_arg(positional[2])?;
+            let password = password_for(&account)?;
+            match cmd {
+                "read" => set_seen(&store, &account, &password, uid, true).await?,
+                "unread" => set_seen(&store, &account, &password, uid, false).await?,
+                "flag" => set_flagged(&store, &account, &password, uid, true).await?,
+                "unflag" => set_flagged(&store, &account, &password, uid, false).await?,
+                "archive" => {
+                    let folder = archive(&store, &account, &password, uid).await?;
+                    println!("Moved to {folder}");
+                }
+                _ => {
+                    let folder = delete(&store, &account, &password, uid).await?;
+                    println!("Moved to {folder}");
+                }
+            }
+            println!("Done");
+        }
+        Some(cmd @ ("reply" | "send")) if positional.len() == 3 => {
+            let account = need_account(&store, positional[1])?;
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body)?;
+            let out = if cmd == "reply" {
+                let original = store
+                    .message(&account, uid_arg(positional[2])?)?
+                    .ok_or_else(|| Error::Other("that message is not in the inbox".into()))?;
+                Outgoing::reply_to(&original, &body)
+            } else {
+                Outgoing {
+                    to: vec![positional[2].clone()],
+                    subject: flag_value(&args, "--subject").unwrap_or_default(),
+                    body,
+                    ..Default::default()
+                }
+            };
+            let password = password_for(&account)?;
+            let report = send_message(&account, &password, &out).await?;
+            println!("Sent to {}", out.to.join(", "));
+            match report.saved_copy {
+                Ok(folder) => println!("Copy saved in {folder}"),
+                Err(why) => println!("Sent, but the copy could not be saved: {why}"),
+            }
         }
         Some("accounts") => {
             for a in store.accounts()? {
@@ -132,9 +207,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         Some("show") if positional.len() == 3 => {
             let account = need_account(&store, positional[1])?;
-            let uid: u32 = positional[2]
-                .parse()
-                .map_err(|_| Error::Other("the message number must be a whole number".into()))?;
+            let uid = uid_arg(positional[2])?;
             let body = match store.body(&account, uid)? {
                 Some(b) => b,
                 None if args.iter().any(|a| a == "--offline") => {
@@ -152,8 +225,13 @@ async fn run(args: Vec<String>) -> Result<()> {
         _ => {
             eprintln!(
                 "hato add <name> <host> <user> [--port N] [--local-test]\n\
+                 hato smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
                  hato sync <name>\nhato list <name> [--limit N]\n\
-                 hato show <name> <uid> [--offline]\nhato accounts"
+                 hato show <name> <uid> [--offline]\n\
+                 hato read|unread|flag|unflag|archive|delete <name> <uid>\n\
+                 hato reply <name> <uid>   (text from standard input)\n\
+                 hato send <name> <to> --subject \"Subject\"   (text from standard input)\n\
+                 hato accounts"
             );
             std::process::exit(2);
         }

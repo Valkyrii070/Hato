@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::store::{is_loopback, Account, MessageBody, Security, Store};
-use async_imap::types::Flag;
+use async_imap::types::{Flag, NameAttribute};
 use futures::TryStreamExt;
 use mail_parser::MessageParser;
 use std::collections::HashMap;
@@ -28,24 +28,33 @@ pub struct SyncReport {
 
 type Session<S> = async_imap::Session<S>;
 
+/// Signs in, runs `$body` with the session bound to `$s`, then signs out.
+/// Written as a macro because the encrypted and local-test connections are
+/// different types.
+macro_rules! with_session {
+    ($account:expr, $password:expr, |$s:ident| $body:expr) => {
+        match $account.security {
+            Security::Tls => {
+                let mut $s = sign_in(tls_stream($account).await?, $account, $password).await?;
+                let r = $body;
+                let _ = $s.logout().await;
+                r
+            }
+            Security::PlainLocalOnly => {
+                let mut $s = sign_in(plain_stream($account).await?, $account, $password).await?;
+                let r = $body;
+                let _ = $s.logout().await;
+                r
+            }
+        }
+    };
+}
+
 /// Brings the local copy of the inbox in step with the server.
 ///
 /// The password is used for this one sign-in and is not kept anywhere.
 pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Result<SyncReport> {
-    match account.security {
-        Security::Tls => {
-            let mut s = sign_in(tls_stream(account).await?, account, password).await?;
-            let r = sync_session(store, account, &mut s).await;
-            let _ = s.logout().await;
-            r
-        }
-        Security::PlainLocalOnly => {
-            let mut s = sign_in(plain_stream(account).await?, account, password).await?;
-            let r = sync_session(store, account, &mut s).await;
-            let _ = s.logout().await;
-            r
-        }
-    }
+    with_session!(account, password, |s| sync_session(store, account, &mut s).await)
 }
 
 /// Downloads one message in full and saves it, so it can be read offline.
@@ -55,20 +64,141 @@ pub async fn fetch_body(
     password: &str,
     uid: u32,
 ) -> Result<MessageBody> {
-    match account.security {
-        Security::Tls => {
-            let mut s = sign_in(tls_stream(account).await?, account, password).await?;
-            let r = fetch_body_session(store, account, &mut s, uid).await;
-            let _ = s.logout().await;
-            r
-        }
-        Security::PlainLocalOnly => {
-            let mut s = sign_in(plain_stream(account).await?, account, password).await?;
-            let r = fetch_body_session(store, account, &mut s, uid).await;
-            let _ = s.logout().await;
-            r
+    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, uid).await)
+}
+
+/// Marks a message read or unread, on the server and in the local copy.
+pub async fn set_seen(store: &Store, account: &Account, password: &str, uid: u32, seen: bool) -> Result<()> {
+    with_session!(account, password, |s| set_flag_session(store, account, &mut s, uid, "\\Seen", seen).await)
+}
+
+/// Flags or unflags a message, on the server and in the local copy.
+pub async fn set_flagged(store: &Store, account: &Account, password: &str, uid: u32, flagged: bool) -> Result<()> {
+    with_session!(account, password, |s| set_flag_session(store, account, &mut s, uid, "\\Flagged", flagged).await)
+}
+
+/// Moves a message out of the inbox into the account's Archive folder.
+/// Returns the folder it went to.
+pub async fn archive(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
+    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Special::Archive).await)
+}
+
+/// Moves a message to the account's Trash folder. Nothing is erased for good.
+/// Returns the folder it went to.
+pub async fn delete(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
+    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Special::Trash).await)
+}
+
+/// Saves a copy of a sent message in the account's Sent folder, marked read.
+/// Returns the folder it went to.
+pub(crate) async fn save_to_sent(account: &Account, password: &str, raw: &[u8]) -> Result<String> {
+    with_session!(account, password, |s| {
+        let folder = special_folder(&mut s, Special::Sent).await?;
+        s.append(&folder, Some("(\\Seen)"), None, raw).await?;
+        Ok(folder)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Special {
+    Archive,
+    Trash,
+    Sent,
+}
+
+/// Finds a special folder: first by the role the server reports, then by the
+/// names servers commonly use.
+async fn special_folder<S>(s: &mut Session<S>, which: Special) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
+    let by_role = names.iter().find(|n| {
+        n.attributes().iter().any(|a| {
+            matches!(
+                (which, a),
+                (Special::Archive, NameAttribute::Archive)
+                    | (Special::Trash, NameAttribute::Trash)
+                    | (Special::Sent, NameAttribute::Sent)
+            )
+        })
+    });
+    if let Some(n) = by_role {
+        return Ok(n.name().to_string());
+    }
+    let (candidates, label): (&[&str], &str) = match which {
+        Special::Archive => (&["Archive", "Archives", "[Gmail]/All Mail"], "Archive"),
+        Special::Trash => (&["Deleted Messages", "Trash", "Deleted Items", "[Gmail]/Trash"], "Trash"),
+        Special::Sent => (&["Sent Messages", "Sent", "Sent Items", "[Gmail]/Sent Mail"], "Sent"),
+    };
+    for c in candidates {
+        if let Some(n) = names.iter().find(|n| n.name().eq_ignore_ascii_case(c)) {
+            return Ok(n.name().to_string());
         }
     }
+    Err(Error::Other(format!("this account has no {label} folder")))
+}
+
+async fn set_flag_session<S>(
+    store: &Store,
+    account: &Account,
+    s: &mut Session<S>,
+    uid: u32,
+    flag: &str,
+    on: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    s.select("INBOX").await?;
+    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    let Some((_, seen, flagged)) = store.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
+        return Err(Error::Other(format!("message {uid} is not in the inbox")));
+    };
+    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
+    let _: Vec<_> = s.uid_store(uid.to_string(), query).await?.try_collect().await?;
+    let (seen, flagged) = if flag == "\\Seen" { (on, flagged) } else { (seen, on) };
+    store.set_flags(mailbox_id, uid, seen, flagged)?;
+    Ok(())
+}
+
+async fn move_session<S>(
+    store: &Store,
+    account: &Account,
+    s: &mut Session<S>,
+    uid: u32,
+    to: Special,
+) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    if !store.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
+        return Err(Error::Other(format!("message {uid} is not in the inbox")));
+    }
+    let folder = special_folder(s, to).await?;
+    let caps = s.capabilities().await?;
+    s.select("INBOX").await?;
+    let set = uid.to_string();
+    if caps.has_str("MOVE") {
+        s.uid_mv(&set, &folder).await?;
+    } else {
+        // Older servers: copy, mark the original deleted, then remove it.
+        s.uid_copy(&set, &folder).await?;
+        let _: Vec<_> = s
+            .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
+            .await?
+            .try_collect()
+            .await?;
+        if caps.has_str("UIDPLUS") {
+            // Removes only this message.
+            let _: Vec<_> = s.uid_expunge(&set).await?.try_collect().await?;
+        } else {
+            let _: Vec<_> = s.expunge().await?.try_collect().await?;
+        }
+    }
+    store.remove_message(mailbox_id, uid)?;
+    Ok(folder)
 }
 
 async fn tcp(account: &Account) -> Result<TcpStream> {

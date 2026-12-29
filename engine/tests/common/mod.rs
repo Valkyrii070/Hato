@@ -1,0 +1,395 @@
+//! Small IMAP and SMTP servers that run inside the tests, on this computer
+//! only. No real account or password is involved.
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+pub const TEST_PASSWORD: &str = "test-pass";
+
+#[derive(Clone, Debug)]
+pub struct Msg {
+    pub uid: u32,
+    pub flags: Vec<String>,
+    pub raw: Vec<u8>,
+}
+
+impl Msg {
+    pub fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
+    }
+}
+
+pub struct Folder {
+    pub name: &'static str,
+    /// The role the server reports, such as "\\Archive", or "" for none.
+    pub role: &'static str,
+    pub messages: Vec<Msg>,
+}
+
+pub struct Server {
+    pub uid_validity: u32,
+    pub folders: Vec<Folder>,
+    pub has_move: bool,
+    pub has_uidplus: bool,
+    pub next_uid: u32,
+}
+
+impl Server {
+    pub fn folder(&self, name: &str) -> &Folder {
+        self.folders.iter().find(|f| f.name == name).expect("folder exists")
+    }
+    pub fn folder_mut(&mut self, name: &str) -> &mut Folder {
+        self.folders.iter_mut().find(|f| f.name == name).expect("folder exists")
+    }
+    pub fn inbox(&mut self) -> &mut Vec<Msg> {
+        &mut self.folder_mut("INBOX").messages
+    }
+}
+
+pub fn message(uid: u32, flags: &str, from: &str, subject: &str, date: &str, body: &str) -> Msg {
+    let raw = format!(
+        "From: {from}\r\nTo: You <you@example.test>\r\nSubject: {subject}\r\nDate: {date}\r\n\
+         Message-ID: <{uid}@example.test>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+    );
+    Msg {
+        uid,
+        flags: flags.split_whitespace().map(|s| s.to_string()).collect(),
+        raw: raw.into_bytes(),
+    }
+}
+
+fn in_set(set: &str, uid: u32, max: u32) -> bool {
+    set.split(',').any(|part| {
+        let num = |s: &str| if s == "*" { max } else { s.parse().unwrap_or(0) };
+        match part.split_once(':') {
+            Some((a, b)) => {
+                let (a, b) = (num(a), num(b));
+                uid >= a.min(b) && uid <= a.max(b)
+            }
+            None => uid == num(part),
+        }
+    })
+}
+
+fn unquote(s: &str) -> String {
+    s.trim().trim_matches('"').to_string()
+}
+
+async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>) {
+    let (rd, mut wr) = sock.into_split();
+    let mut rd = BufReader::new(rd);
+    let mut selected = String::from("INBOX");
+    let _ = wr.write_all(b"* OK mock server ready\r\n").await;
+    loop {
+        let mut line = String::new();
+        match rd.read_line(&mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = line.trim_end_matches(['\r', '\n']).to_string();
+        let mut parts = line.splitn(2, ' ');
+        let tag = parts.next().unwrap_or("").to_string();
+        let rest = parts.next().unwrap_or("").to_string();
+        let upper = rest.to_uppercase();
+        let mut out: Vec<u8> = Vec::new();
+
+        if upper.starts_with("APPEND") {
+            // APPEND "folder" (flags) {n}  then the message itself.
+            let n: usize = rest
+                .rsplit_once('{')
+                .and_then(|(_, n)| n.trim_end_matches('}').parse().ok())
+                .unwrap_or(0);
+            let after = rest[6..].trim();
+            let (name, tail) = if let Some(stripped) = after.strip_prefix('"') {
+                let end = stripped.find('"').unwrap_or(0);
+                (stripped[..end].to_string(), stripped[end + 1..].to_string())
+            } else {
+                let mut it = after.splitn(2, ' ');
+                (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
+            };
+            let flags: Vec<String> = match (tail.find('('), tail.find(')')) {
+                (Some(a), Some(b)) => tail[a + 1..b].split_whitespace().map(|s| s.to_string()).collect(),
+                _ => Vec::new(),
+            };
+            let _ = wr.write_all(b"+ go ahead\r\n").await;
+            let mut raw = vec![0u8; n];
+            if rd.read_exact(&mut raw).await.is_err() {
+                return;
+            }
+            let mut crlf = String::new();
+            let _ = rd.read_line(&mut crlf).await;
+            let mut s = state.lock().unwrap();
+            let uid = s.next_uid;
+            s.next_uid += 1;
+            match s.folders.iter_mut().find(|f| f.name == name) {
+                Some(f) => {
+                    f.messages.push(Msg { uid, flags, raw });
+                    out.extend(format!("{tag} OK appended\r\n").bytes());
+                }
+                None => out.extend(format!("{tag} NO [TRYCREATE] no such folder\r\n").bytes()),
+            }
+        } else if upper.starts_with("CAPABILITY") {
+            let s = state.lock().unwrap();
+            out.extend(
+                format!(
+                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}\r\n{tag} OK done\r\n",
+                    if s.has_move { " MOVE" } else { "" },
+                    if s.has_uidplus { " UIDPLUS" } else { "" }
+                )
+                .bytes(),
+            );
+        } else if upper.starts_with("LOGIN") {
+            if rest.contains(TEST_PASSWORD) {
+                out.extend(format!("{tag} OK signed in\r\n").bytes());
+            } else {
+                out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n").bytes());
+            }
+        } else if upper.starts_with("LIST") {
+            let s = state.lock().unwrap();
+            for f in &s.folders {
+                out.extend(
+                    format!(
+                        "* LIST (\\HasNoChildren{}{}) \"/\" \"{}\"\r\n",
+                        if f.role.is_empty() { "" } else { " " },
+                        f.role,
+                        f.name
+                    )
+                    .bytes(),
+                );
+            }
+            out.extend(format!("{tag} OK list done\r\n").bytes());
+        } else if upper.starts_with("SELECT") {
+            selected = unquote(&rest[6..]);
+            let s = state.lock().unwrap();
+            match s.folders.iter().find(|f| f.name == selected) {
+                Some(f) => out.extend(
+                    format!(
+                        "* {} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Flagged \\Deleted)\r\n\
+                         * OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n\
+                         {tag} OK [READ-WRITE] selected\r\n",
+                        f.messages.len(),
+                        s.uid_validity,
+                        s.next_uid
+                    )
+                    .bytes(),
+                ),
+                None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
+            }
+        } else if upper.starts_with("UID FETCH") {
+            let s = state.lock().unwrap();
+            let mut it = rest.splitn(4, ' ');
+            let set = it.nth(2).unwrap_or("");
+            let items = it.next().unwrap_or("").to_uppercase();
+            let msgs = &s.folder(&selected).messages;
+            let max = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+            for (i, m) in msgs.iter().enumerate() {
+                if !in_set(set, m.uid, max) {
+                    continue;
+                }
+                out.extend(
+                    format!("* {} FETCH (UID {} FLAGS ({})", i + 1, m.uid, m.flags.join(" ")).bytes(),
+                );
+                if items.contains("INTERNALDATE") {
+                    out.extend(b" INTERNALDATE \"18-Dec-2026 09:42:00 +0000\"");
+                }
+                if items.contains("RFC822.SIZE") {
+                    out.extend(format!(" RFC822.SIZE {}", m.raw.len()).bytes());
+                }
+                if items.contains("BODY.PEEK[HEADER]") {
+                    let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    out.extend(format!(" BODY[HEADER] {{{end}}}\r\n").bytes());
+                    out.extend(&m.raw[..end]);
+                }
+                if items.contains("BODY.PEEK[]") {
+                    out.extend(format!(" BODY[] {{{}}}\r\n", m.raw.len()).bytes());
+                    out.extend(&m.raw);
+                }
+                out.extend(b")\r\n");
+            }
+            out.extend(format!("{tag} OK fetch done\r\n").bytes());
+        } else if upper.starts_with("UID STORE") {
+            // UID STORE <set> +FLAGS.SILENT (\Flag)
+            let mut it = rest.splitn(5, ' ');
+            let set = it.nth(2).unwrap_or("").to_string();
+            let op = it.next().unwrap_or("").to_string();
+            let flag = it.next().unwrap_or("").trim_matches(|c| c == '(' || c == ')').to_string();
+            let mut s = state.lock().unwrap();
+            let msgs = &mut s.folder_mut(&selected).messages;
+            let max = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+            for m in msgs.iter_mut().filter(|m| in_set(&set, m.uid, max)) {
+                m.flags.retain(|f| !f.eq_ignore_ascii_case(&flag));
+                if op.starts_with('+') {
+                    m.flags.push(flag.clone());
+                }
+            }
+            out.extend(format!("{tag} OK store done\r\n").bytes());
+        } else if upper.starts_with("UID MOVE") || upper.starts_with("UID COPY") {
+            let is_move = upper.starts_with("UID MOVE");
+            let mut it = rest.splitn(4, ' ');
+            let set = it.nth(2).unwrap_or("").to_string();
+            let dest = unquote(it.next().unwrap_or(""));
+            let mut s = state.lock().unwrap();
+            if is_move && !s.has_move {
+                out.extend(format!("{tag} BAD unknown command\r\n").bytes());
+            } else if !s.folders.iter().any(|f| f.name == dest) {
+                out.extend(format!("{tag} NO [TRYCREATE] no such folder\r\n").bytes());
+            } else {
+                let max = s.folder(&selected).messages.iter().map(|m| m.uid).max().unwrap_or(0);
+                let picked: Vec<Msg> = s
+                    .folder(&selected)
+                    .messages
+                    .iter()
+                    .filter(|m| in_set(&set, m.uid, max))
+                    .cloned()
+                    .collect();
+                if is_move {
+                    s.folder_mut(&selected).messages.retain(|m| !in_set(&set, m.uid, max));
+                }
+                for mut m in picked {
+                    m.uid = s.next_uid;
+                    s.next_uid += 1;
+                    s.folder_mut(&dest).messages.push(m);
+                }
+                out.extend(format!("{tag} OK done\r\n").bytes());
+            }
+        } else if upper.starts_with("UID EXPUNGE") || upper.starts_with("EXPUNGE") {
+            let set = if upper.starts_with("UID") {
+                Some(rest.splitn(3, ' ').nth(2).unwrap_or("").to_string())
+            } else {
+                None
+            };
+            let mut s = state.lock().unwrap();
+            if set.is_some() && !s.has_uidplus {
+                out.extend(format!("{tag} BAD unknown command\r\n").bytes());
+            } else {
+                let msgs = &mut s.folder_mut(&selected).messages;
+                let max = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+                let mut seq = 1;
+                msgs.retain(|m| {
+                    let go = m.has("\\Deleted") && set.as_ref().is_none_or(|st| in_set(st, m.uid, max));
+                    if go {
+                        out.extend(format!("* {seq} EXPUNGE\r\n").bytes());
+                    } else {
+                        seq += 1;
+                    }
+                    !go
+                });
+                out.extend(format!("{tag} OK expunge done\r\n").bytes());
+            }
+        } else if upper.starts_with("LOGOUT") {
+            out.extend(format!("* BYE bye\r\n{tag} OK done\r\n").bytes());
+            let _ = wr.write_all(&out).await;
+            return;
+        } else {
+            out.extend(format!("{tag} OK done\r\n").bytes());
+        }
+        if wr.write_all(&out).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Starts the test IMAP server with three messages in the inbox.
+pub async fn start() -> (u16, Arc<Mutex<Server>>) {
+    let state = Arc::new(Mutex::new(Server {
+        uid_validity: 7,
+        has_move: true,
+        has_uidplus: true,
+        next_uid: 4,
+        folders: vec![
+            Folder {
+                name: "INBOX",
+                role: "",
+                messages: vec![
+                    message(1, "\\Seen", "Jonas Weber <jonas@example.test>", "Lunch next week?",
+                        "Mon, 14 Dec 2026 16:10:00 -0600", "I am in town Wednesday through Friday."),
+                    message(2, "", "Mateo Rivera <mateo@example.test>", "Re: Build fails on the new runner",
+                        "Fri, 18 Dec 2026 08:15:00 -0600", "Found it. The cache key was stale."),
+                    message(3, "\\Flagged", "Ingrid Solheim <ingrid@example.test>",
+                        "=?UTF-8?Q?Cabin_weekend=2C_final_plan_=E2=9C=93?=",
+                        "Fri, 18 Dec 2026 09:42:00 -0600", "The cabin is booked from Friday to Sunday."),
+                ],
+            },
+            Folder { name: "Archive", role: "\\Archive", messages: vec![] },
+            // No role reported: found by its common name, as on iCloud.
+            Folder { name: "Deleted Messages", role: "", messages: vec![] },
+            Folder { name: "Sent Messages", role: "\\Sent", messages: vec![] },
+        ],
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let st = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            tokio::spawn(imap_connection(sock, st.clone()));
+        }
+    });
+    (port, state)
+}
+
+/// One message as the test SMTP server received it.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub from: String,
+    pub recipients: Vec<String>,
+    pub data: String,
+}
+
+/// Starts the test SMTP server. It accepts any sign-in and records what it is given.
+pub async fn start_smtp() -> (u16, Arc<Mutex<Vec<Sent>>>) {
+    let sent: Arc<Mutex<Vec<Sent>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = sent.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let store = store.clone();
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let _ = wr.write_all(b"220 mock ESMTP\r\n").await;
+                let mut cur = Sent { from: String::new(), recipients: vec![], data: String::new() };
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let upper = line.to_uppercase();
+                    let reply: &[u8] = if upper.starts_with("EHLO") {
+                        b"250-mock\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n"
+                    } else if upper.starts_with("AUTH") {
+                        b"235 signed in\r\n"
+                    } else if upper.starts_with("MAIL FROM") {
+                        cur.from = line[10..].to_string();
+                        b"250 ok\r\n"
+                    } else if upper.starts_with("RCPT TO") {
+                        cur.recipients.push(line[8..].to_string());
+                        b"250 ok\r\n"
+                    } else if upper.starts_with("DATA") {
+                        let _ = wr.write_all(b"354 go ahead\r\n").await;
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            if l == "." {
+                                break;
+                            }
+                            cur.data.push_str(&l);
+                            cur.data.push('\n');
+                        }
+                        store.lock().unwrap().push(cur.clone());
+                        cur = Sent { from: String::new(), recipients: vec![], data: String::new() };
+                        b"250 queued\r\n"
+                    } else if upper.starts_with("QUIT") {
+                        let _ = wr.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    if wr.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, sent)
+}

@@ -1,6 +1,6 @@
 # Hato engine
 
-The mail engine for Hato, written in Rust. This is stage 1: a read-only inbox.
+The mail engine for Hato, written in Rust.
 
 It signs in over IMAP, copies the inbox into a local SQLite file, and keeps
 that copy in step with the server. Reading always uses the local copy, so mail
@@ -8,19 +8,38 @@ stays readable offline.
 
 ## What works
 
+Stage 1, reading:
+
 - First sync copies the inbox (sender, subject, date, read and flagged state).
 - Later syncs pick up new mail, deletions and read/flag changes made elsewhere.
 - A message body is downloaded on first open, then kept for offline reading.
 - Opening a message does not mark it read on the server.
 - If the server resets the mailbox, the local copy is rebuilt.
-- Passwords are asked for in the terminal and never written to disk.
+
+Stage 2, acting on mail:
+
+- Mark read or unread, flag or unflag.
+- Archive: moves the message to the account's Archive folder.
+- Delete: moves the message to Trash. Nothing is erased for good.
+- Archive and delete also work on older servers that cannot move messages
+  in one step.
+- Send a new plain-text message or a reply. Replies are linked to the
+  original so mail apps show them in the same thread.
+- A copy of each sent message is saved in the Sent folder, marked read.
+
+Passwords are asked for in the terminal and never written to disk.
 
 ## What has and has not been tested
 
-- Tested: all of the above, against a small IMAP server built into the tests
-  (`cargo test`). It runs on this computer only and uses a made-up password.
-- Not tested yet: the encrypted (TLS) connection to a real server such as
-  iCloud. The code is there; the first real sign-in is the test.
+- Tested: all of the above, against small IMAP and SMTP servers built into
+  the tests (`cargo test`, 9 tests). They run on this computer only and use a
+  made-up password.
+- Not tested yet: anything against a real server such as iCloud. That covers
+  the encrypted (TLS) connections for both reading and sending, and how a real
+  server names its Archive, Trash and Sent folders. The first real sign-in is
+  the test.
+- Not built yet: these actions need a connection. Doing them offline and
+  catching up later comes in a later stage.
 
 ## Try it
 
@@ -39,10 +58,10 @@ offers the iCloud step.
 ## Try it with iCloud
 
 1. Create an app-specific password at account.apple.com (Sign-In and Security).
-2. Add the account. Apple's pages disagree on the user name: try the part
-   before the @ first, and the full address if that is refused.
+2. Add the account, with your full iCloud Mail address as the user name.
+   Sending needs the full address, so use it from the start.
 
-       ./target/release/hato add icloud imap.mail.me.com yourname
+       ./target/release/hato add icloud imap.mail.me.com you@icloud.com
 
 3. Sync. Type the app-specific password when asked; nothing is shown as you type.
 
@@ -53,13 +72,30 @@ offers the iCloud step.
 
 The local store is `~/.local/share/hato/hato.db`. Delete that file to start over.
 
+To act on mail and send:
+
+    ./target/release/hato read icloud <number>
+    ./target/release/hato flag icloud <number>
+    ./target/release/hato archive icloud <number>
+    ./target/release/hato delete icloud <number>
+
+    ./target/release/hato smtp icloud smtp.mail.me.com you@icloud.com --display "Your Name"
+    echo "Thanks, see you then." | ./target/release/hato reply icloud <number>
+    echo "Hello" | ./target/release/hato send icloud someone@example.com --subject "Hi"
+
+Each of these asks for the app-specific password again; storing it in the
+GNOME keyring comes with the app.
+
 ## Layout
 
 - `src/store.rs`: the local SQLite store.
-- `src/imap.rs`: sign-in, sync and body download.
+- `src/imap.rs`: sign-in, sync, body download, flags, archive and delete.
+- `src/send.rs`: sending over SMTP and saving the copy in Sent.
 - `src/bin/hato.rs`: the command-line test tool.
-- `tests/sync.rs`: end-to-end tests with a built-in test server.
+- `tests/common/`: the built-in IMAP and SMTP test servers.
+- `tests/sync.rs`, `tests/actions.rs`: end-to-end tests.
 
 ## Next
 
-Stage 2: mark read, flag, archive, delete, and sending mail.
+Stage 3: Gmail through the GNOME Settings account, several accounts in one
+inbox, conversations, search and new-mail notifications.

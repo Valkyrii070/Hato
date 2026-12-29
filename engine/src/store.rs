@@ -13,6 +13,27 @@ pub enum Security {
     PlainLocalOnly,
 }
 
+/// How the connection to the outgoing (SMTP) server is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpSecurity {
+    /// Starts unencrypted and upgrades before signing in (usually port 587).
+    StartTls,
+    /// TLS from the first byte (usually port 465).
+    Tls,
+    /// No encryption. Accepted only for a server on this computer, for tests.
+    PlainLocalOnly,
+}
+
+/// Where and as whom this account sends mail.
+#[derive(Debug, Clone)]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    pub security: SmtpSecurity,
+    pub from_addr: String,
+    pub from_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Account {
     pub id: i64,
@@ -21,6 +42,8 @@ pub struct Account {
     pub port: u16,
     pub username: String,
     pub security: Security,
+    /// Sending settings, once they have been set.
+    pub smtp: Option<Smtp>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +58,7 @@ pub struct MessageSummary {
     pub flagged: bool,
     pub size: u32,
     pub has_body: bool,
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +116,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
@@ -99,6 +124,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
@@ -134,17 +160,49 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, host, port, username, security FROM account WHERE name=?1",
+                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name FROM account WHERE name=?1",
                 params![name],
                 row_to_account,
             )
             .optional()?)
     }
 
+    /// Sets where and as whom the account sends mail.
+    pub fn set_smtp(
+        &self,
+        account_name: &str,
+        host: &str,
+        port: u16,
+        security: SmtpSecurity,
+        from_addr: &str,
+        from_name: &str,
+    ) -> Result<Account> {
+        if security == SmtpSecurity::PlainLocalOnly && !is_loopback(host) {
+            return Err(Error::Other(
+                "an unencrypted connection is only allowed to a server on this computer".into(),
+            ));
+        }
+        let sec = match security {
+            SmtpSecurity::StartTls => "starttls",
+            SmtpSecurity::Tls => "tls",
+            SmtpSecurity::PlainLocalOnly => "plain-local",
+        };
+        let changed = self.conn.execute(
+            "UPDATE account SET smtp_host=?2, smtp_port=?3, smtp_security=?4, from_addr=?5, from_name=?6
+             WHERE name=?1",
+            params![account_name, host, port, sec, from_addr, from_name],
+        )?;
+        if changed == 0 {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        }
+        self.account(account_name)?
+            .ok_or_else(|| Error::Other("account was not saved".into()))
+    }
+
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, name, host, port, username, security FROM account ORDER BY name")?;
+            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name FROM account ORDER BY name")?;
         let rows = st.query_map([], row_to_account)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -271,23 +329,25 @@ impl Store {
     pub fn inbox(&self, account: &Account, limit: u32) -> Result<Vec<MessageSummary>> {
         let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
         let mut st = self.conn.prepare(
-            "SELECT uid, subject, from_name, from_addr, date, seen, flagged, size, raw IS NOT NULL
+            "SELECT uid, subject, from_name, from_addr, date, seen, flagged, size, raw IS NOT NULL, message_id
              FROM message WHERE mailbox_id=?1 ORDER BY date DESC, uid DESC LIMIT ?2",
         )?;
-        let rows = st.query_map(params![mailbox_id, limit], |r| {
-            Ok(MessageSummary {
-                uid: r.get(0)?,
-                subject: r.get(1)?,
-                from_name: r.get(2)?,
-                from_addr: r.get(3)?,
-                date: r.get(4)?,
-                seen: r.get(5)?,
-                flagged: r.get(6)?,
-                size: r.get(7)?,
-                has_body: r.get(8)?,
-            })
-        })?;
+        let rows = st.query_map(params![mailbox_id, limit], row_to_summary)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// One message from the local copy of the inbox.
+    pub fn message(&self, account: &Account, uid: u32) -> Result<Option<MessageSummary>> {
+        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT uid, subject, from_name, from_addr, date, seen, flagged, size, raw IS NOT NULL, message_id
+                 FROM message WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+                row_to_summary,
+            )
+            .optional()?)
     }
 
     pub fn unread_count(&self, account: &Account) -> Result<u32> {
@@ -320,8 +380,61 @@ impl Store {
     }
 }
 
+fn migrate(conn: &Connection) -> Result<()> {
+    // Sending settings were added after the first version of the store.
+    let mut st = conn.prepare("PRAGMA table_info(account)")?;
+    let cols: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (name, kind) in [
+        ("smtp_host", "TEXT"),
+        ("smtp_port", "INTEGER"),
+        ("smtp_security", "TEXT"),
+        ("from_addr", "TEXT"),
+        ("from_name", "TEXT"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute_batch(&format!("ALTER TABLE account ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
+fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+    Ok(MessageSummary {
+        uid: r.get(0)?,
+        subject: r.get(1)?,
+        from_name: r.get(2)?,
+        from_addr: r.get(3)?,
+        date: r.get(4)?,
+        seen: r.get(5)?,
+        flagged: r.get(6)?,
+        size: r.get(7)?,
+        has_body: r.get(8)?,
+        message_id: r.get(9)?,
+    })
+}
+
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let sec: String = r.get(5)?;
+    let smtp_host: Option<String> = r.get(6)?;
+    let smtp = match smtp_host {
+        Some(host) => {
+            let s: Option<String> = r.get(8)?;
+            Some(Smtp {
+                host,
+                port: r.get::<_, Option<u16>>(7)?.unwrap_or(587),
+                security: match s.as_deref() {
+                    Some("tls") => SmtpSecurity::Tls,
+                    Some("plain-local") => SmtpSecurity::PlainLocalOnly,
+                    _ => SmtpSecurity::StartTls,
+                },
+                from_addr: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                from_name: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            })
+        }
+        None => None,
+    };
     Ok(Account {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -333,6 +446,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         } else {
             Security::Tls
         },
+        smtp,
     })
 }
 
