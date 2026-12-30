@@ -200,6 +200,31 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 );
             }
             out.extend(format!("{tag} OK list done\r\n").bytes());
+        } else if upper.starts_with("STATUS") {
+            let name = unquote(rest[6..].split('(').next().unwrap_or(""));
+            let s = state.lock().unwrap();
+            match s.folders.iter().find(|f| f.name == name) {
+                Some(f) => {
+                    let unseen = f.messages.iter().filter(|m| !m.has("\\Seen")).count();
+                    out.extend(
+                        format!("* STATUS \"{name}\" (MESSAGES {} UNSEEN {unseen})\r\n{tag} OK status done\r\n", f.messages.len())
+                            .bytes(),
+                    );
+                }
+                None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
+            }
+        } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID") {
+            let wanted = rest[28..].trim().trim_matches('"').to_string();
+            let s = state.lock().unwrap();
+            let needle = format!("Message-ID: {wanted}").to_lowercase();
+            let uids: Vec<String> = s
+                .folder(&selected)
+                .messages
+                .iter()
+                .filter(|m| String::from_utf8_lossy(&m.raw).to_lowercase().contains(&needle))
+                .map(|m| m.uid.to_string())
+                .collect();
+            out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
         } else if upper.starts_with("FETCH ") {
             // FETCH <sequence set> (UID): positions in the folder, not UIDs.
             let s = state.lock().unwrap();
@@ -435,6 +460,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
             // No role reported: found by its common name, as on iCloud.
             Folder { name: "Deleted Messages", role: "", messages: vec![] },
             Folder { name: "Sent Messages", role: "\\Sent", messages: vec![] },
+            Folder { name: "Drafts", role: "", messages: vec![] },
+            Folder { name: "Projects", role: "", messages: vec![] },
         ],
     }));
     let listener = TcpListener::bind(("127.0.0.1", fixed_port("HATO_TEST_IMAP_PORT"))).await.unwrap();

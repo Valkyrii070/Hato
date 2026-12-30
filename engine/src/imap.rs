@@ -134,8 +134,22 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
             let _ = sync_mailbox(store, account, &mut s, &folder).await;
         }
         let report = sync_mailbox(store, account, &mut s, "INBOX").await?;
+        let mut synced: Vec<String> = vec!["INBOX".to_string()];
         for folder in sent {
             let _ = sync_mailbox(store, account, &mut s, &folder).await;
+            synced.push(folder);
+        }
+        // Drafts: upload what changed here, then read what other devices left.
+        if let Some(drafts) = folders.iter().find(|f| f.1 == Role::Drafts).map(|f| f.0.clone()) {
+            let _ = push_drafts(store, account, &mut s, &drafts).await;
+            let _ = sync_mailbox(store, account, &mut s, &drafts).await;
+            synced.push(drafts);
+        }
+        // Counts for the folders that have not been opened here.
+        for (name, _) in folders.iter().filter(|f| !synced.contains(&f.0)) {
+            if let Ok(m) = s.status(name, "(MESSAGES UNSEEN)").await {
+                store.set_folder_counts(account.id, name, m.exists, m.unseen.unwrap_or(0))?;
+            }
         }
         Ok(report)
     })
@@ -239,6 +253,56 @@ pub(crate) async fn save_to_sent(account: &Account, password: &str, raw: &[u8]) 
         s.append(&folder, Some("(\\Seen)"), None, raw).await?;
         Ok(folder)
     })
+}
+
+/// Uploads the account's changed drafts to its Drafts folder and removes
+/// the copies that are no longer wanted.
+async fn push_drafts<S>(store: &Store, account: &Account, s: &mut Session<S>, folder: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let caps = s.capabilities().await?;
+    let uidplus = caps.has_str("UIDPLUS");
+    for gone in store.drafts_gone(&account.name)? {
+        remove_by_message_id(s, folder, &gone, uidplus).await?;
+        store.draft_gone_done(&account.name, &gone)?;
+    }
+    for draft in store.changed_drafts(&account.name)? {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let copy_id = crate::drafts::new_copy_id(account, &draft, now.as_nanos());
+        let raw = crate::drafts::draft_raw(account, &draft, &copy_id, now.as_secs() as i64);
+        s.append(folder, Some("(\\Draft \\Seen)"), None, &raw).await?;
+        if let Some(old) = &draft.remote_id {
+            remove_by_message_id(s, folder, old, uidplus).await?;
+        }
+        store.draft_uploaded(draft.id, &copy_id, draft.updated)?;
+    }
+    Ok(())
+}
+
+/// Removes the messages with this Message-ID from a folder for good.
+async fn remove_by_message_id<S>(s: &mut Session<S>, folder: &str, message_id: &str, uidplus: bool) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    // Only ever built from ids the engine stored; quotes would break the query.
+    if message_id.contains(['"', '\\', '\r', '\n']) {
+        return Ok(());
+    }
+    s.select(folder).await?;
+    let found = s.uid_search(format!("HEADER Message-ID \"<{message_id}>\"")).await?;
+    for uid in found {
+        let set = uid.to_string();
+        let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+        if uidplus {
+            let _: Vec<_> = s.uid_expunge(&set).await?.try_collect().await?;
+        } else {
+            let _: Vec<_> = s.expunge().await?.try_collect().await?;
+        }
+    }
+    Ok(())
 }
 
 type Special = Role;
