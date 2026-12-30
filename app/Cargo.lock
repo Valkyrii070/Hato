@@ -710,9 +710,11 @@ dependencies = [
 name = "hato"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "gtk4",
  "hato-engine",
  "libadwaita",
+ "tokio",
 ]
 
 [[package]]

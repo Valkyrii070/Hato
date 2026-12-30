@@ -7,10 +7,14 @@
 //!   hato            opens your mail (the store the engine keeps)
 //!   hato --demo     opens made-up sample mail, with no account needed
 
+mod compose;
+mod worker;
+
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
-use hato_engine::{Action, MessageSummary, Store};
+use hato_engine::{sync_inbox, Account, Action, MessageSummary, Store};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -27,6 +31,13 @@ enum View {
 
 struct Ui {
     store: Store,
+    /// Where the mail store is on disk. `None` for the sample mail.
+    db: Option<PathBuf>,
+    /// Passwords typed this session, by account name. Never written to disk.
+    passwords: RefCell<HashMap<String, String>>,
+    window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    sync_button: gtk::Button,
     view: RefCell<View>,
     search: RefCell<String>,
     messages: RefCell<Vec<MessageSummary>>,
@@ -48,6 +59,17 @@ struct Ui {
     body: gtk::Label,
     flag_button: gtk::Button,
     actions: gtk::Box,
+}
+
+/// A short, plain explanation of an engine error for a toast.
+pub(crate) fn plain(e: &hato_engine::Error) -> String {
+    use hato_engine::Error;
+    match e {
+        Error::SignIn(_) => "The user name or password was not accepted".into(),
+        Error::Connect(_) => "Could not reach the mail server".into(),
+        Error::Send(_) => "The mail server did not accept the message".into(),
+        other => other.to_string(),
+    }
 }
 
 fn db_path() -> PathBuf {
@@ -87,6 +109,174 @@ fn who(m: &MessageSummary) -> &str {
 }
 
 impl Ui {
+    fn toast(&self, text: &str) {
+        self.toasts.add_toast(adw::Toast::new(text));
+    }
+
+    /// Calls `then` with the account's password, asking for it the first
+    /// time. It is kept in memory until Hato closes and never written down.
+    fn with_password(self: &Rc<Self>, account: &Account, then: impl FnOnce(String) + 'static) {
+        if let Some(p) = self.passwords.borrow().get(&account.name).cloned() {
+            then(p);
+            return;
+        }
+        let entry = gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .activates_default(true)
+            .build();
+        entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("Password for {}", account.name))
+            .body(format!(
+                "Signing in as {} on {}. Hato keeps the password until you close it, and never writes it to disk.",
+                account.username, account.host
+            ))
+            .extra_child(&entry)
+            .default_response("connect")
+            .close_response("cancel")
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("connect", "Sign In");
+        dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
+        // Sign In is available once something has been typed.
+        dialog.set_response_enabled("connect", false);
+        {
+            let dialog = dialog.clone();
+            entry.connect_changed(move |e| {
+                dialog.set_response_enabled("connect", !e.text().is_empty());
+            });
+        }
+        dialog.set_focus(Some(&entry));
+        let ui = self.clone();
+        let name = account.name.clone();
+        let then = RefCell::new(Some(then));
+        dialog.connect_response(None, move |_, response| {
+            if response != "connect" {
+                return;
+            }
+            let password = entry.text().to_string();
+            if password.is_empty() {
+                return;
+            }
+            ui.passwords.borrow_mut().insert(name.clone(), password.clone());
+            if let Some(then) = then.borrow_mut().take() {
+                then(password);
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Asks for the passwords of `accounts` one at a time, then calls `then`.
+    fn with_passwords(
+        self: &Rc<Self>,
+        mut accounts: Vec<Account>,
+        mut have: Vec<(Account, String)>,
+        then: Box<dyn FnOnce(Vec<(Account, String)>)>,
+    ) {
+        if accounts.is_empty() {
+            then(have);
+            return;
+        }
+        let account = accounts.remove(0);
+        let ui = self.clone();
+        let this = account.clone();
+        self.with_password(&account, move |password| {
+            have.push((this, password));
+            ui.with_passwords(accounts, have, then);
+        });
+    }
+
+    /// Syncs the accounts in view with their servers. Queued actions go out first.
+    fn sync(self: &Rc<Self>) {
+        let Some(db) = self.db.clone() else {
+            self.toast("Sample mail cannot be synced");
+            return;
+        };
+        let mut accounts = self.store.accounts().unwrap_or_default();
+        if let View::Account(name) = &*self.view.borrow() {
+            accounts.retain(|a| &a.name == name);
+        }
+        if accounts.is_empty() {
+            self.toast("There are no accounts to sync yet");
+            return;
+        }
+        let ui = self.clone();
+        self.with_passwords(
+            accounts,
+            Vec::new(),
+            Box::new(move |signed_in| {
+                ui.sync_button.set_sensitive(false);
+                ui.list_title.set_subtitle("Checking for mail…");
+                let ui2 = ui.clone();
+                worker::run(
+                    db,
+                    move |store, rt| {
+                        signed_in
+                            .into_iter()
+                            .map(|(account, password)| {
+                                let r = rt
+                                    .block_on(sync_inbox(store, &account, &password))
+                                    .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
+                                (account.name, r)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    move |results| {
+                        ui2.sync_button.set_sensitive(true);
+                        let mut new = 0;
+                        let mut undone = 0;
+                        let mut problems: Vec<String> = Vec::new();
+                        match results {
+                            Ok(results) => {
+                                for (name, r) in results {
+                                    match r {
+                                        Ok(r) => {
+                                            new += r.added;
+                                            undone += r.actions_failed;
+                                        }
+                                        Err((sign_in, why)) => {
+                                            if sign_in {
+                                                // Ask again next time instead of repeating a wrong password.
+                                                ui2.passwords.borrow_mut().remove(&name);
+                                            }
+                                            problems.push(format!("{name}: {why}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(why) => problems.push(why),
+                        }
+                        ui2.refresh();
+                        if let Some(p) = problems.first() {
+                            ui2.toast(p);
+                        } else if undone > 0 {
+                            ui2.toast(&format!("{undone} changes were refused by the server and undone"));
+                        } else if new == 1 {
+                            ui2.toast("1 new message");
+                        } else if new > 1 {
+                            ui2.toast(&format!("{new} new messages"));
+                        } else {
+                            ui2.toast("Up to date");
+                        }
+                    },
+                );
+            }),
+        );
+    }
+
+    fn reply(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let text = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.body(&a, m.uid).ok().flatten())
+            .map(|b| b.text)
+            .unwrap_or_default();
+        compose::open(self, Some((m, text)));
+    }
+
     fn now(&self) -> glib::DateTime {
         glib::DateTime::now_local().expect("the system clock is readable")
     }
@@ -324,14 +514,15 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
 }
 
 fn build(app: &adw::Application, demo: bool, open_first: bool) {
-    let store = if demo {
+    let (store, db) = if demo {
         let s = Store::open_in_memory().expect("an in-memory store opens");
         let now = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
         s.fill_with_demo_mail(now).expect("sample mail loads");
-        s
+        (s, None)
     } else {
-        match Store::open(&db_path()) {
-            Ok(s) => s,
+        let path = db_path();
+        match Store::open(&path) {
+            Ok(s) => (s, Some(path)),
             Err(e) => {
                 eprintln!("hato: could not open the mail store: {e}");
                 return;
@@ -362,8 +553,6 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .margin_end(10)
         .margin_top(2)
         .margin_bottom(8)
-        .tooltip_text("Writing mail is not built yet")
-        .sensitive(false)
         .build();
 
     let nav = gtk::ListBox::builder()
@@ -421,6 +610,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .active(true)
         .build();
     list_header.pack_start(&sidebar_toggle);
+    let sync_button = icon_button("view-refresh-symbolic", "Check for Mail");
+    list_header.pack_end(&sync_button);
 
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search mail")
@@ -453,8 +644,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list_view.add_top_bar(&list_header);
 
     // ----- reading pane -----
-    let reply = icon_button("mail-reply-sender-symbolic", "Reply (not built yet)");
-    reply.set_sensitive(false);
+    let reply = icon_button("mail-reply-sender-symbolic", "Reply");
     let archive = icon_button("folder-symbolic", "Archive");
     let delete = icon_button("user-trash-symbolic", "Move to Trash");
     let flag_button = icon_button("non-starred-symbolic", "Flag");
@@ -541,6 +731,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .sync_create()
         .build();
 
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&outer));
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Hato")
@@ -548,7 +740,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .default_height(800)
         .width_request(360)
         .height_request(480)
-        .content(&outer)
+        .content(&toasts)
         .build();
     // Added, not set: setting the list would drop the window's own classes.
     window.add_css_class("hato");
@@ -572,6 +764,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
 
     let ui = Rc::new(Ui {
         store,
+        db,
+        passwords: RefCell::new(HashMap::new()),
+        window: window.clone(),
+        toasts,
+        sync_button: sync_button.clone(),
         view: RefCell::new(View::AllInboxes),
         search: RefCell::new(String::new()),
         messages: RefCell::new(Vec::new()),
@@ -644,6 +841,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             *ui.search.borrow_mut() = e.text().to_string();
             ui.refresh();
         });
+    }
+    {
+        let ui = ui.clone();
+        sync_button.connect_clicked(move |_| ui.sync());
+    }
+    {
+        let ui = ui.clone();
+        new_message.connect_clicked(move |_| compose::open(&ui, None));
+    }
+    {
+        let ui = ui.clone();
+        reply.connect_clicked(move |_| ui.reply());
     }
     {
         let ui = ui.clone();

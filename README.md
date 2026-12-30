@@ -11,8 +11,9 @@ its own Rust mail engine.
   archive, delete and send. All of it is tested against built-in test servers,
   not yet against a real mail server. See `engine/README.md`.
 - `app/`: the GTK4 and libadwaita window. It browses, searches and triages
-  mail from the engine's store. Writing mail and syncing from inside the app
-  are not built yet. Try it with `cargo run -- --demo`. See `app/README.md`.
+  mail, checks for new mail, and writes and replies. Adding an account from
+  inside the app and saving passwords in the keyring are not built yet. Try
+  it with `cargo run -- --demo`. See `app/README.md`.
 
 ![Hato main window](app/screenshots/main-light.png)
 
