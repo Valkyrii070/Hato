@@ -102,14 +102,20 @@ impl Role {
 /// A folder on the server, as last seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
-    /// The folder's name on the server, for example "Sent Messages".
+    /// The folder's name as the server spells it, for example "Sent Messages".
+    /// This is the name to pass back to the engine.
     pub name: String,
+    /// The name made readable, for showing: "Entwürfe" for "Entw&APw-rfe".
+    pub display: String,
     pub role: Role,
     /// Messages in the local copy. 0 until the folder has been synced.
     pub total: u32,
     pub unread: u32,
     /// When it was last brought in step with the server, if ever.
     pub last_sync: Option<i64>,
+    /// True when only the newer part of the folder has been brought in and
+    /// `load_older` can fetch more.
+    pub partial: bool,
 }
 
 /// Someone mail has been exchanged with.
@@ -148,6 +154,8 @@ pub struct Draft {
     pub subject: String,
     pub body: String,
     pub in_reply_to: Option<String>,
+    /// The Message-IDs of the conversation being replied in, oldest first.
+    pub references: Vec<String>,
     pub updated: i64,
 }
 
@@ -284,6 +292,7 @@ CREATE TABLE IF NOT EXISTS outbox_file (
   mime TEXT NOT NULL,
   data BLOB NOT NULL
 );
+CREATE INDEX IF NOT EXISTS message_by_id ON message(message_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
   tokenize = 'unicode61 remove_diacritics 2'
@@ -424,16 +433,16 @@ impl Store {
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
         if d.id == 0 {
             self.conn.execute(
-                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now],
+                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n")],
             )?;
             Ok(self.conn.last_insert_rowid())
         } else {
             self.conn.execute(
-                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9
                  WHERE id=?1",
-                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now],
+                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n")],
             )?;
             Ok(d.id)
         }
@@ -442,7 +451,7 @@ impl Store {
     /// Saved drafts, most recently changed first.
     pub fn drafts(&self) -> Result<Vec<Draft>> {
         let mut st = self.conn.prepare(
-            "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated, COALESCE(refs, '')
              FROM draft ORDER BY updated DESC, id DESC",
         )?;
         let rows = st.query_map([], |r| {
@@ -455,6 +464,12 @@ impl Store {
                 body: r.get(5)?,
                 in_reply_to: r.get(6)?,
                 updated: r.get(7)?,
+                references: r
+                    .get::<_, String>(8)?
+                    .split('\n')
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.to_string())
+                    .collect(),
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -651,6 +666,93 @@ impl Store {
 
     // ----- folders -----
 
+    /// The lowest message number the local copy of a folder reaches down
+    /// to. 1 means all of it.
+    pub(crate) fn floor_uid(&self, mailbox_id: i64) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("SELECT floor_uid FROM mailbox WHERE id=?1", params![mailbox_id], |r| {
+                r.get::<_, Option<u32>>(0)
+            })?
+            .unwrap_or(1)
+            .max(1))
+    }
+
+    pub(crate) fn set_floor_uid(&self, mailbox_id: i64, floor: u32) -> Result<()> {
+        self.conn
+            .execute("UPDATE mailbox SET floor_uid=?2 WHERE id=?1", params![mailbox_id, floor])?;
+        Ok(())
+    }
+
+    /// The conversation a message with this Message-ID belongs to, if the
+    /// account has that message.
+    pub(crate) fn thread_of(&self, account_id: i64, message_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT m.thread_key FROM message m JOIN mailbox b ON b.id=m.mailbox_id
+                 WHERE b.account_id=?1 AND m.message_id=?2 LIMIT 1",
+                params![account_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Replies that arrived before the message they answer were filed under
+    /// that message's own id. Now that it is here, they join its conversation.
+    pub(crate) fn adopt_thread(&self, account_id: i64, message_id: &str, thread_key: &str) -> Result<()> {
+        if message_id != thread_key {
+            self.conn.execute(
+                "UPDATE message SET thread_key=?3 WHERE thread_key=?2
+                 AND mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account_id, message_id, thread_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a folder's local copy under its new name after a rename.
+    pub(crate) fn rename_mailbox(&self, account_id: i64, from: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2",
+            params![account_id, from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE pending SET mailbox=?3 WHERE account_id=?1 AND mailbox=?2",
+            params![account_id, from, to],
+        )?;
+        Ok(())
+    }
+
+    /// Queues the removal of everything in the Trash or Junk folder. From
+    /// the Trash that is for good; from Junk it goes to the Trash. Returns
+    /// how many messages were queued.
+    pub fn queue_empty(&self, account: &Account, folder: &str) -> Result<u32> {
+        let role = self.folders(account)?.into_iter().find(|f| f.name == folder).map(|f| f.role);
+        if !matches!(role, Some(Role::Trash) | Some(Role::Junk)) {
+            return Err(Error::Other("only the Trash and Junk folders can be emptied".into()));
+        }
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let uids = self.uids(mailbox_id)?;
+        for (uid, _, _) in &uids {
+            self.queue_in(account, folder, Action::Delete { uid: *uid })?;
+        }
+        Ok(uids.len() as u32)
+    }
+
+    /// Marks everything in a folder read. Returns how many were unread.
+    pub fn queue_all_seen(&self, account: &Account, folder: &str) -> Result<u32> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let mut n = 0;
+        for (uid, seen, _) in self.uids(mailbox_id)? {
+            if !seen {
+                self.queue_in(account, folder, Action::SetSeen { uid, seen: true })?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Records the folders the server has. Folders that are gone from the
     /// server are dropped here with their local copies.
     pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<()> {
@@ -679,7 +781,7 @@ impl Store {
     pub fn folders(&self, account: &Account) -> Result<Vec<Folder>> {
         self.mailbox_id(account.id, "INBOX")?;
         let mut st = self.conn.prepare(
-            "SELECT b.name, b.role, b.last_sync,
+            "SELECT b.name, b.role, b.last_sync, COALESCE(b.floor_uid, 1),
                     (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id),
                     (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id AND m.seen=0)
              FROM mailbox b WHERE b.account_id=?1",
@@ -692,7 +794,15 @@ impl Store {
                 } else {
                     Role::parse(r.get::<_, Option<String>>(1)?.as_deref())
                 };
-                Ok(Folder { name, role, last_sync: r.get(2)?, total: r.get(3)?, unread: r.get(4)? })
+                Ok(Folder {
+                    display: crate::names::decode(&name),
+                    name,
+                    role,
+                    last_sync: r.get(2)?,
+                    partial: r.get::<_, u32>(3)? > 1,
+                    total: r.get(4)?,
+                    unread: r.get(5)?,
+                })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         out.sort_by(|a, b| {
@@ -802,9 +912,9 @@ impl Store {
     /// Puts a message in the outbox, to be sent when there is a connection.
     pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now],
+            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n")],
         )?;
         let id = self.conn.last_insert_rowid();
         for (i, a) in out.attachments.iter().enumerate() {
@@ -822,7 +932,7 @@ impl Store {
             s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
         };
         let mut st = self.conn.prepare(
-            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, '')
              FROM outbox ORDER BY id",
         )?;
         let mut items = st
@@ -836,6 +946,7 @@ impl Store {
                         subject: r.get(4)?,
                         body: r.get(5)?,
                         in_reply_to: r.get(6)?,
+                        references: lines(r.get(9)?),
                         attachments: Vec::new(),
                     },
                     created: r.get(7)?,
@@ -1154,6 +1265,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     // Folders beyond the inbox came later.
     for (table, name, kind) in [
         ("mailbox", "role", "TEXT"),
+        ("mailbox", "floor_uid", "INTEGER"),
+        ("outbox", "refs", "TEXT"),
+        ("draft", "refs", "TEXT"),
         ("message", "recipients", "TEXT"),
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
         ("pending", "target", "TEXT"),

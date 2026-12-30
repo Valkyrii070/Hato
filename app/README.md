@@ -16,6 +16,10 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
   Under each account are its other folders: Sent, Archive, Trash and any of
   your own. A folder is brought up to date when you open it.
 - Move to Folder in the toolbar moves the open conversation to any folder.
+- A large mailbox comes in newest first: the first thousand messages, with a
+  Load Older Mail button under the list for the rest.
+- Move to Trash on something already in the Trash deletes it for good, after
+  asking.
 - Conversations: a message and its replies are one row with a count. In the
   reading pane each message of the conversation has a pill to switch to it,
   your own replies included (from the Sent folder).
@@ -86,7 +90,9 @@ and are queued for the server, so they work offline.
 
 - Drafts on the server: drafts stay on this computer.
 - Formatting when writing: messages are sent as plain text.
-- Creating, renaming and deleting folders.
+- Creating, renaming and deleting folders, emptying the Trash and marking a
+  whole folder read: the engine can do these, the window has no buttons for
+  them yet.
 - Changing the signature when you switch the From account in a message
   already open.
 - Printing, and keyboard shortcuts beyond Ctrl+comma for Preferences.
@@ -109,6 +115,9 @@ clicks and typing:
   message, address suggestions, a signature, sending with the outgoing
   server unreachable and the message going out once it was back, and a new
   message appearing by itself seconds after the server received it.
+- With 1200 extra messages on the test server: the newest thousand came in,
+  Load Older Mail brought in the rest, and deleting from the Trash asked
+  first.
 - With a real GNOME Keyring service running headless: the password was saved,
   used again after closing and reopening Hato without asking, and removed
   with the account.

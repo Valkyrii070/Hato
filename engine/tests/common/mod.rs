@@ -38,6 +38,8 @@ pub struct Server {
     pub has_move: bool,
     pub has_uidplus: bool,
     pub has_idle: bool,
+    /// When set, the server stops answering, like a connection gone dead.
+    pub stall: bool,
     pub next_uid: u32,
 }
 
@@ -198,7 +200,53 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 );
             }
             out.extend(format!("{tag} OK list done\r\n").bytes());
+        } else if upper.starts_with("FETCH ") {
+            // FETCH <sequence set> (UID): positions in the folder, not UIDs.
+            let s = state.lock().unwrap();
+            let set = rest.split(' ').nth(1).unwrap_or("");
+            let msgs = &s.folder(&selected).messages;
+            for (i, m) in msgs.iter().enumerate() {
+                if in_set(set, i as u32 + 1, msgs.len() as u32) {
+                    out.extend(format!("* {} FETCH (UID {})\r\n", i + 1, m.uid).bytes());
+                }
+            }
+            out.extend(format!("{tag} OK fetch done\r\n").bytes());
+        } else if upper.starts_with("CREATE") {
+            let name = unquote(&rest[6..]);
+            let mut s = state.lock().unwrap();
+            if s.folders.iter().any(|f| f.name == name) {
+                out.extend(format!("{tag} NO that folder exists\r\n").bytes());
+            } else {
+                s.folders.push(Folder { name: Box::leak(name.into_boxed_str()), role: "", messages: vec![] });
+                out.extend(format!("{tag} OK created\r\n").bytes());
+            }
+        } else if upper.starts_with("SUBSCRIBE") {
+            out.extend(format!("{tag} OK subscribed\r\n").bytes());
+        } else if upper.starts_with("RENAME") {
+            let names: Vec<String> = rest[6..].trim().split("\" \"").map(|p| p.trim_matches('"').to_string()).collect();
+            let names: Vec<String> = if names.len() == 2 { names } else { rest[6..].split_whitespace().map(unquote).collect() };
+            let mut s = state.lock().unwrap();
+            match s.folders.iter_mut().find(|f| names.len() == 2 && f.name == names[0]) {
+                Some(f) => {
+                    f.name = Box::leak(names[1].clone().into_boxed_str());
+                    out.extend(format!("{tag} OK renamed\r\n").bytes());
+                }
+                None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
+            }
+        } else if upper.starts_with("DELETE") {
+            let name = unquote(&rest[6..]);
+            let mut s = state.lock().unwrap();
+            let before = s.folders.len();
+            s.folders.retain(|f| f.name != name);
+            if s.folders.len() < before {
+                out.extend(format!("{tag} OK deleted\r\n").bytes());
+            } else {
+                out.extend(format!("{tag} NO no such folder\r\n").bytes());
+            }
         } else if upper.starts_with("SELECT") {
+            if state.lock().unwrap().stall {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
             selected = unquote(&rest[6..]);
             let s = state.lock().unwrap();
             match s.folders.iter().find(|f| f.name == selected) {
@@ -367,6 +415,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_move: true,
         has_uidplus: true,
         has_idle: true,
+        stall: false,
         next_uid: 4,
         folders: vec![
             Folder {

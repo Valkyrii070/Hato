@@ -218,6 +218,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     // True when closing must always ask, because the text exists nowhere else.
     let mut unsaved = false;
     let mut in_reply_to = None;
+    // The conversation's history, so a long exchange stays together.
+    let mut references: Vec<String> = Vec::new();
     let mut cursor_at_top = false;
     let title = match &start {
         Start::New => {
@@ -242,9 +244,14 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             } else {
                 Outgoing::reply_to(m, "")
             };
+            let out = match &body {
+                Some(b) => out.in_conversation(&b.raw),
+                None => out,
+            };
             to.set_text(&out.to.join(", "));
             cc.set_text(&out.cc.join(", "));
             subject.set_text(&out.subject);
+            references = out.references;
             in_reply_to = out.in_reply_to;
             pick_account(&m.account);
             text.buffer().set_text(&quote);
@@ -279,6 +286,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             subject.set_text(&d.subject);
             text.buffer().set_text(&d.body);
             in_reply_to = d.in_reply_to.clone();
+            references = d.references.clone();
             "Draft"
         }
         Start::Outbox(item) => {
@@ -288,6 +296,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             subject.set_text(&item.message.subject);
             text.buffer().set_text(&item.message.body);
             in_reply_to = item.message.in_reply_to.clone();
+            references = item.message.references.clone();
             *attached.borrow_mut() = item.message.attachments.clone();
             unsaved = true;
             "Message"
@@ -400,6 +409,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let accounts = accounts.clone();
         let draft_id = draft_id.clone();
         let in_reply_to = in_reply_to.clone();
+        let references = references.clone();
         Rc::new(move || {
             let b = text.buffer();
             Draft {
@@ -410,6 +420,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
                 in_reply_to: in_reply_to.clone(),
+                references: references.clone(),
                 updated: 0,
             }
         })
@@ -541,6 +552,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     b.text(&b.start_iter(), &b.end_iter(), false).to_string()
                 },
                 in_reply_to: in_reply_to.clone(),
+                references: references.clone(),
                 attachments: attached.borrow().clone(),
             };
             if out.to.is_empty() {

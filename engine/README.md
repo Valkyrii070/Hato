@@ -78,12 +78,32 @@ Stage 5, beyond the inbox:
 - A signature per account, and address suggestions drawn from mail received
   and sent, with people you have written to first.
 
+Stage 6, hardening for real servers:
+
+- Time limits: connecting and signing in get a minute, a whole operation ten
+  (changeable with `set_time_limit`). A server that stops answering gives a
+  connection error and leaves the local copy as it was, and no longer hangs.
+- Large folders: the first sync of a folder brings in its newest 1000
+  messages; `load_older` fetches more on request. Ordinary syncs keep to the
+  loaded part, so a 30,000-message inbox costs the same as a small one.
+- Conversations hold together better. A reply written here names the whole
+  history (`Outgoing::in_conversation`), a reply whose history was cut short
+  is followed through its parent, and a reply that arrives before the
+  message it answers joins it when that message turns up.
+- Deleting a message that is already in the Trash removes it for good, and
+  `queue_empty` empties the Trash or Junk folder. `queue_all_seen` marks a
+  whole folder read.
+- Folders can be created, renamed and deleted. The folders a mail service
+  needs (Inbox, Sent, Trash and so on) are protected.
+- Folder names outside plain ASCII are read and written in the server's
+  spelling (modified UTF-7), and shown readable (`Folder::display`).
+
 The engine never writes a password or token to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 28 tests). They run on this computer only and use a
+  the tests (`cargo test`, 35 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -159,11 +179,11 @@ GNOME keyring comes with the app.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
-  `tests/folders.rs`,
+  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`,
   `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
 A first run against a real mail server. After that: drafts kept on the
-server, creating and renaming folders, and fetching only recent mail from
-very large folders.
+server, unread counts for folders that have not been opened yet, and
+fetching only what changed since the last sync where the server can say.

@@ -74,6 +74,9 @@ pub(crate) struct Ui {
     outbox: RefCell<Vec<OutboxItem>>,
     /// The folder the open conversation was opened from.
     thread_base: RefCell<String>,
+    /// Set once the user has agreed to delete from the Trash for good.
+    confirmed_forever: Cell<bool>,
+    older_button: gtk::Button,
     /// Accounts whose inbox is being watched for instant delivery.
     watching: RefCell<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     changed: async_channel::Sender<String>,
@@ -795,7 +798,78 @@ impl Ui {
         self.update_titles();
     }
 
+    /// The folders in view of which only the newer part has been brought in.
+    fn partial_folders(&self) -> Vec<(Account, String)> {
+        let accounts = self.store.accounts().unwrap_or_default();
+        let wanted: Vec<(Account, String)> = match &*self.view.borrow() {
+            View::AllInboxes => accounts.into_iter().map(|a| (a, "INBOX".to_string())).collect(),
+            View::Account(name) => accounts.into_iter().filter(|a| &a.name == name).map(|a| (a, "INBOX".to_string())).collect(),
+            View::Folder(name, folder) => {
+                accounts.into_iter().filter(|a| &a.name == name).map(|a| (a, folder.clone())).collect()
+            }
+            _ => Vec::new(),
+        };
+        wanted
+            .into_iter()
+            .filter(|(a, folder)| {
+                self.store
+                    .folders(a)
+                    .map(|f| f.iter().any(|f| &f.name == folder && f.partial))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Brings in the next thousand older messages of the folders in view.
+    fn load_older(self: &Rc<Self>) {
+        let Some(db) = self.db.clone() else { return };
+        let targets = self.partial_folders();
+        let accounts: Vec<Account> = targets.iter().map(|t| t.0.clone()).collect();
+        let ui = self.clone();
+        self.credentials(
+            accounts,
+            true,
+            Vec::new(),
+            Box::new(move |signed_in| {
+                if signed_in.is_empty() {
+                    return;
+                }
+                ui.older_button.set_sensitive(false);
+                ui.older_button.set_label("Loading…");
+                let ui2 = ui.clone();
+                worker::run(
+                    db,
+                    move |store, rt| {
+                        let mut added = 0;
+                        let mut problem = None;
+                        for (account, secret) in signed_in {
+                            for (_, folder) in targets.iter().filter(|t| t.0.name == account.name) {
+                                match rt.block_on(hato_engine::load_older(store, &account, &secret, folder, 1000)) {
+                                    Ok(n) => added += n,
+                                    Err(e) => problem = Some(plain(&e)),
+                                }
+                            }
+                        }
+                        (added, problem)
+                    },
+                    move |result| {
+                        ui2.older_button.set_sensitive(true);
+                        ui2.older_button.set_label("Load Older Mail");
+                        ui2.refresh();
+                        match result {
+                            Ok((_, Some(why))) | Err(why) => ui2.toast(&why),
+                            Ok((0, None)) => ui2.toast("There is no older mail"),
+                            Ok((n, None)) => ui2.toast(&format!("{n} older messages loaded")),
+                        }
+                    },
+                );
+            }),
+        );
+    }
+
     fn update_titles(&self) {
+        self.older_button
+            .set_visible(self.search.borrow().trim().is_empty() && !self.partial_folders().is_empty());
         let unread_total = self.store.unread_total().unwrap_or(0);
         let all = self.store.all_inboxes(5000).unwrap_or_default();
         let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0);
@@ -1175,8 +1249,29 @@ impl Ui {
                 .ok()
                 .flatten()
         });
-        if already.as_deref() == Some(base.as_str()) {
-            self.toast(if archive { "This is already in the Archive" } else { "This is already in the Trash" });
+        if already.as_deref() == Some(base.as_str()) && archive {
+            self.toast("This is already in the Archive");
+            return;
+        }
+        if already.as_deref() == Some(base.as_str()) && !self.confirmed_forever.replace(false) {
+            // In the Trash, deleting is for good: ask first.
+            let ask = adw::AlertDialog::builder()
+                .heading("Delete for Good?")
+                .body("This removes it from the Trash on the mail server too. It cannot be brought back.")
+                .default_response("cancel")
+                .close_response("cancel")
+                .build();
+            ask.add_response("cancel", "Cancel");
+            ask.add_response("delete", "Delete");
+            ask.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            let ui = self.clone();
+            ask.connect_response(None, move |_, response| {
+                if response == "delete" {
+                    ui.confirmed_forever.set(true);
+                    ui.remove_current(false);
+                }
+            });
+            ask.present(Some(&self.window));
             return;
         }
         for t in &here {
@@ -1278,7 +1373,7 @@ fn folder_label(f: &hato_engine::Folder) -> &str {
         Role::Archive => "Archive",
         Role::Trash => "Trash",
         Role::Junk => "Junk",
-        _ => &f.name,
+        _ => &f.display,
     }
 }
 
@@ -1413,9 +1508,20 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .vexpand(true)
         .child(&list)
         .build();
+    let older_button = gtk::Button::builder()
+        .label("Load Older Mail")
+        .tooltip_text("Only the newest mail has been brought in so far")
+        .margin_start(10)
+        .margin_end(10)
+        .margin_top(6)
+        .margin_bottom(8)
+        .visible(false)
+        .css_classes(["pill"])
+        .build();
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_box.append(&search);
     list_box.append(&list_scroll);
+    list_box.append(&older_button);
     let list_view = adw::ToolbarView::builder().content(&list_box).build();
     list_view.add_top_bar(&list_header);
 
@@ -1637,6 +1743,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         drafts: RefCell::new(Vec::new()),
         outbox: RefCell::new(Vec::new()),
         thread_base: RefCell::new(String::from("INBOX")),
+        confirmed_forever: Cell::new(false),
+        older_button: older_button.clone(),
         watching: RefCell::new(HashMap::new()),
         changed: changed_tx,
         move_button: move_button.clone(),
@@ -1751,6 +1859,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         sync_button.connect_clicked(move |_| ui.sync());
+    }
+    {
+        let ui = ui.clone();
+        older_button.connect_clicked(move |_| ui.load_older());
     }
     {
         let ui = ui.clone();

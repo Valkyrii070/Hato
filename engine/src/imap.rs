@@ -31,6 +31,8 @@ pub struct SyncReport {
     /// Queued actions the server refused. They are dropped, and the sync
     /// puts the local copy back in line with the server.
     pub actions_failed: u32,
+    /// Older messages on the server that have not been brought in yet.
+    pub not_loaded: u32,
 }
 
 /// Messages larger than this are downloaded when first opened, not during sync.
@@ -38,7 +40,53 @@ pub const BODY_DOWNLOAD_MAX_BYTES: u32 = 512 * 1024;
 /// At most this many message bodies are downloaded in one sync, newest first.
 pub const BODY_DOWNLOAD_MAX_COUNT: usize = 200;
 
+/// The first sync of a folder brings in this many of its newest messages.
+/// Older ones are fetched with `load_older`.
+pub const FIRST_SYNC_WINDOW: u32 = 1000;
+
 type Session<S> = async_imap::Session<S>;
+
+/// How long one whole operation may take before the server is treated as
+/// having stopped responding. Ten minutes unless changed.
+static TIME_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600_000);
+
+/// Changes how long one operation (a sync, a download) may take before it
+/// is given up with a connection error. Waiting for new mail is not limited
+/// by this.
+pub fn set_time_limit(limit: std::time::Duration) {
+    TIME_LIMIT_MS.store(limit.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn time_limit() -> std::time::Duration {
+    std::time::Duration::from_millis(TIME_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Connecting and signing in get a minute at most.
+fn sign_in_limit() -> std::time::Duration {
+    time_limit().min(std::time::Duration::from_secs(60))
+}
+
+fn stalled() -> Error {
+    Error::Connect("the mail server stopped responding".into())
+}
+
+/// Runs `$body` with a signed-in session, giving up if the server stalls.
+macro_rules! limited {
+    ($s:ident, $connect:expr, $body:expr) => {{
+        let mut $s = match tokio::time::timeout(sign_in_limit(), $connect).await {
+            Ok(session) => session?,
+            Err(_) => return Err(stalled()),
+        };
+        match tokio::time::timeout(time_limit(), async { $body }).await {
+            Ok(r) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), $s.logout()).await;
+                r
+            }
+            // The connection is dead: drop it without the goodbye.
+            Err(_) => Err(stalled()),
+        }
+    }};
+}
 
 /// Signs in, runs `$body` with the session bound to `$s`, then signs out.
 /// Written as a macro because the encrypted and local-test connections are
@@ -46,18 +94,16 @@ type Session<S> = async_imap::Session<S>;
 macro_rules! with_session {
     ($account:expr, $password:expr, |$s:ident| $body:expr) => {
         match $account.security {
-            Security::Tls => {
-                let mut $s = sign_in(tls_stream($account).await?, $account, $password).await?;
-                let r = $body;
-                let _ = $s.logout().await;
-                r
-            }
-            Security::PlainLocalOnly => {
-                let mut $s = sign_in(plain_stream($account).await?, $account, $password).await?;
-                let r = $body;
-                let _ = $s.logout().await;
-                r
-            }
+            Security::Tls => limited!(
+                $s,
+                async { sign_in(tls_stream($account).await?, $account, $password).await },
+                $body
+            ),
+            Security::PlainLocalOnly => limited!(
+                $s,
+                async { sign_in(plain_stream($account).await?, $account, $password).await },
+                $body
+            ),
         }
     };
 }
@@ -107,10 +153,17 @@ pub async fn sync_folder(store: &Store, account: &Account, password: &str, folde
 /// Servers drop idle connections after about half an hour; keep `max_wait`
 /// under that and call again.
 pub async fn wait_for_change(account: &Account, password: &str, max_wait: std::time::Duration) -> Result<bool> {
+    let late = |_| stalled();
     match account.security {
-        Security::Tls => idle_once(sign_in(tls_stream(account).await?, account, password).await?, max_wait).await,
+        Security::Tls => {
+            let connect = async { sign_in(tls_stream(account).await?, account, password).await };
+            let s = tokio::time::timeout(sign_in_limit(), connect).await.map_err(late)??;
+            idle_once(s, max_wait).await
+        }
         Security::PlainLocalOnly => {
-            idle_once(sign_in(plain_stream(account).await?, account, password).await?, max_wait).await
+            let connect = async { sign_in(plain_stream(account).await?, account, password).await };
+            let s = tokio::time::timeout(sign_in_limit(), connect).await.map_err(late)??;
+            idle_once(s, max_wait).await
         }
     }
 }
@@ -317,6 +370,111 @@ where
     Ok(())
 }
 
+/// Removes one message from a folder for good.
+async fn server_expunge<S>(s: &mut Session<S>, folder: &str, uid: u32) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let caps = s.capabilities().await?;
+    s.select(folder).await?;
+    let set = uid.to_string();
+    let found: Vec<_> = s.uid_fetch(&set, "(UID)").await?.try_collect().await?;
+    if !found.iter().any(|f| f.uid == Some(uid)) {
+        return Err(Error::Other(format!("message {uid} is no longer in {folder}")));
+    }
+    let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+    if caps.has_str("UIDPLUS") {
+        let _: Vec<_> = s.uid_expunge(&set).await?.try_collect().await?;
+    } else {
+        let _: Vec<_> = s.expunge().await?.try_collect().await?;
+    }
+    Ok(())
+}
+
+/// Creates a folder on the server and records it locally.
+pub async fn create_folder(store: &Store, account: &Account, password: &str, name: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Other("a folder needs a name".into()));
+    }
+    let encoded = crate::names::encode(name);
+    with_session!(account, password, |s| {
+        s.create(&encoded).await?;
+        let _ = s.subscribe(&encoded).await;
+        let folders = list_folders(&mut s).await?;
+        store.set_folders(account.id, &folders)?;
+        Ok(())
+    })
+}
+
+/// Renames a folder on the server. The local copy keeps its mail.
+pub async fn rename_folder(store: &Store, account: &Account, password: &str, from: &str, to: &str) -> Result<()> {
+    let to = to.trim();
+    if to.is_empty() {
+        return Err(Error::Other("a folder needs a name".into()));
+    }
+    ordinary_folder(store, account, from)?;
+    let encoded = crate::names::encode(to);
+    with_session!(account, password, |s| {
+        s.rename(from, &encoded).await?;
+        store.rename_mailbox(account.id, from, &encoded)?;
+        let folders = list_folders(&mut s).await?;
+        store.set_folders(account.id, &folders)?;
+        Ok(())
+    })
+}
+
+/// Deletes a folder and the mail in it from the server and this computer.
+/// Only folders of your own can be deleted, never the inbox, Sent, Trash
+/// and the like.
+pub async fn delete_folder(store: &Store, account: &Account, password: &str, name: &str) -> Result<()> {
+    ordinary_folder(store, account, name)?;
+    with_session!(account, password, |s| {
+        s.delete(name).await?;
+        let folders = list_folders(&mut s).await?;
+        store.set_folders(account.id, &folders)?;
+        Ok(())
+    })
+}
+
+fn ordinary_folder(store: &Store, account: &Account, name: &str) -> Result<()> {
+    match store.folders(account)?.into_iter().find(|f| f.name == name) {
+        Some(f) if f.role == Role::Other => Ok(()),
+        Some(_) => Err(Error::Other(format!("{name} is a folder the mail service needs"))),
+        None => Err(Error::Other(format!("there is no folder called {name}"))),
+    }
+}
+
+/// Brings in up to `count` more of a folder's older messages, for a folder
+/// whose first sync took only the newest ones. Returns how many were added.
+pub async fn load_older(store: &Store, account: &Account, password: &str, folder: &str, count: u32) -> Result<u32> {
+    let mailbox_id = store.mailbox_id(account.id, folder)?;
+    let floor = store.floor_uid(mailbox_id)?;
+    if floor <= 1 || count == 0 {
+        return Ok(0);
+    }
+    with_session!(account, password, |s| {
+        s.select(folder).await?;
+        // Where the oldest loaded message sits in the folder.
+        let at: Vec<_> = s.uid_fetch(format!("{floor}:*"), "(UID)").await?.try_collect().await?;
+        let Some(position) = at.iter().map(|f| f.message).min() else { return Ok(0) };
+        if position <= 1 {
+            store.set_floor_uid(mailbox_id, 1)?;
+            return Ok(0);
+        }
+        let from = position.saturating_sub(count).max(1);
+        let older: Vec<_> = s
+            .fetch(format!("{from}:{}", position - 1), "(UID)")
+            .await?
+            .try_collect()
+            .await?;
+        let Some(new_floor) = older.iter().filter_map(|f| f.uid).min() else { return Ok(0) };
+        store.set_floor_uid(mailbox_id, if from == 1 { 1 } else { new_floor })?;
+        // The sync fills in everything between the new floor and the old.
+        Ok(sync_mailbox(store, account, &mut s, folder).await?.added)
+    })
+}
+
 /// Moves one message from `from` to the folder `folder` on the server.
 async fn server_move<S>(s: &mut Session<S>, from: &str, uid: u32, folder: &str) -> Result<()>
 where
@@ -381,6 +539,8 @@ where
                 Err(e) => Err(e),
             },
             Pending::Act(Action::Delete { uid }) => match special_folder(s, Role::Trash).await {
+                // Deleting from the Trash itself removes the message for good.
+                Ok(to) if to == folder => server_expunge(s, folder, uid).await,
                 Ok(to) => server_move(s, folder, uid, &to).await,
                 Err(e) => Err(e),
             },
@@ -544,12 +704,27 @@ where
     // 1. Messages already stored: pick up flag changes and deletions.
     let known = store.uids(mailbox_id)?;
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
+    // A large folder seen for the first time: take only its newest part.
+    if known.is_empty() && report.rebuilt {
+        store.set_floor_uid(mailbox_id, 1)?;
+    }
+    if known.is_empty() && mailbox.exists > FIRST_SYNC_WINDOW && store.floor_uid(mailbox_id)? <= 1 {
+        let first: Vec<_> = s
+            .fetch((mailbox.exists - FIRST_SYNC_WINDOW + 1).to_string(), "(UID)")
+            .await?
+            .try_collect()
+            .await?;
+        if let Some(uid) = first.iter().find_map(|f| f.uid) {
+            store.set_floor_uid(mailbox_id, uid)?;
+        }
+    }
+    let floor = store.floor_uid(mailbox_id)?;
     // Messages the server has in the known range that the local copy lacks,
     // for example after a queued archive or delete was refused.
     let mut missing: Vec<u32> = Vec::new();
     if max_uid > 0 {
         let fetches: Vec<_> = s
-            .uid_fetch(format!("1:{max_uid}"), "(UID FLAGS)")
+            .uid_fetch(format!("{floor}:{max_uid}"), "(UID FLAGS)")
             .await?
             .try_collect()
             .await?;
@@ -581,7 +756,7 @@ where
     let mut new_uids: Vec<(u32, u32)> = Vec::new();
     let mut sets: Vec<String> = Vec::new();
     if mailbox.exists > 0 {
-        sets.push(format!("{}:*", max_uid + 1));
+        sets.push(format!("{}:*", (max_uid + 1).max(floor)));
     }
     for chunk in missing.chunks(100) {
         sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
@@ -595,7 +770,7 @@ where
         for f in &fetches {
             let Some(uid) = f.uid else { continue };
             // "n:*" always includes the newest message, even when it is older than n.
-            if uid <= max_uid && !missing.contains(&uid) {
+            if (uid <= max_uid && !missing.contains(&uid)) || uid < floor {
                 continue;
             }
             let (seen, flagged) = flags_of(f);
@@ -622,9 +797,12 @@ where
                 }
                 None => (String::new(), String::new(), String::new(), None, None, None),
             };
-            let thread_key = root
-                .or_else(|| message_id.clone())
-                .unwrap_or_else(|| format!("uid:{mailbox_id}:{uid}"));
+            // A reply whose References were cut short still names its parent:
+            // follow the parent into the conversation it belongs to.
+            let thread_key = match root {
+                Some(root) => store.thread_of(account.id, &root)?.unwrap_or(root),
+                None => message_id.clone().unwrap_or_else(|| format!("uid:{mailbox_id}:{uid}")),
+            };
             let date = date
                 .or_else(|| f.internal_date().map(|d| d.timestamp()))
                 .unwrap_or(0);
@@ -642,6 +820,9 @@ where
                 &thread_key,
                 &recipients,
             )?;
+            if let Some(id) = &message_id {
+                store.adopt_thread(account.id, id, &thread_key)?;
+            }
             report.added += 1;
             new_uids.push((uid, f.size.unwrap_or(0)));
         }
@@ -673,6 +854,7 @@ where
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     store.mark_synced(mailbox_id, now)?;
+    report.not_loaded = mailbox.exists.saturating_sub(store.uids(mailbox_id)?.len() as u32);
     Ok(report)
 }
 

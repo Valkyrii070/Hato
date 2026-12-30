@@ -930,6 +930,7 @@ name = "hato-engine"
 version = "0.1.0"
 dependencies = [
  "async-imap",
+ "base64",
  "futures",
  "lettre",
  "mail-parser",

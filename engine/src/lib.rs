@@ -11,13 +11,14 @@
 
 pub mod error;
 pub mod imap;
+pub mod names;
 pub mod parts;
 pub mod send;
 pub mod store;
 
 pub use error::{Error, Result};
 pub use imap::{
-    archive, check_sign_in, delete, fetch_body, fetch_body_in, set_flagged, set_seen, sync_folder, sync_inbox,
+    archive, check_sign_in, create_folder, delete, delete_folder, load_older, rename_folder, set_time_limit, fetch_body, fetch_body_in, set_flagged, set_seen, sync_folder, sync_inbox,
     wait_for_change, SyncReport,
 };
 pub use parts::{attachment_data, attachments, recipients, AttachmentInfo, Recipients};

@@ -16,6 +16,17 @@ async fn main() {
         // Extra mail for trying the app: a conversation, a formatted
         // message with a remote picture, and one with a file attached.
         let mut s = state.lock().unwrap();
+        // HATO_TEST_BIG=1 puts 1200 older messages first, to try a large inbox.
+        if std::env::var_os("HATO_TEST_BIG").is_some() {
+            for m in s.inbox().iter_mut() {
+                m.uid += 1200;
+            }
+            s.next_uid += 1200;
+            let old: Vec<common::Msg> = (1..=1200u32)
+                .map(|n| common::message(n, "\\Seen", "Old List <list@example.test>", &format!("Digest {n}"), "Tue, 01 Dec 2026 08:00:00 +0000", "An older message."))
+                .collect();
+            s.inbox().splice(0..0, old);
+        }
         let mut uid = s.next_uid;
         let mut push = |s: &mut common::Server, mut m: common::Msg| {
             m.uid = uid;

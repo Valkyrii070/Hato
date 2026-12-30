@@ -77,6 +77,18 @@ pub fn recipients(raw: &[u8]) -> Recipients {
     Recipients { to: list(m.to()), cc: list(m.cc()) }
 }
 
+/// The Message-IDs in a message's References header, oldest first, without
+/// angle brackets.
+pub fn references(raw: &[u8]) -> Vec<String> {
+    let Some(m) = MessageParser::default().parse_headers(raw) else { return Vec::new() };
+    let clean = |s: &str| s.trim_matches(|c| c == '<' || c == '>').to_string();
+    match m.references() {
+        mail_parser::HeaderValue::Text(t) => t.split_whitespace().map(clean).collect(),
+        mail_parser::HeaderValue::TextList(l) => l.iter().map(|s| clean(s)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::safe_name;

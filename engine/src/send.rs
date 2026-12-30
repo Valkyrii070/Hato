@@ -19,6 +19,10 @@ pub struct Outgoing {
     pub body: String,
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
+    /// The Message-IDs of the whole conversation so far, oldest first, ending
+    /// with the one being replied to. This is what keeps a long conversation
+    /// together in every mail program. Fill it with `in_conversation`.
+    pub references: Vec<String>,
     pub attachments: Vec<Attachment>,
 }
 
@@ -51,8 +55,21 @@ impl Outgoing {
             subject: prefixed(&original.subject, &["re:"], "Re:"),
             body: body.to_string(),
             in_reply_to: original.message_id.clone(),
+            references: original.message_id.iter().cloned().collect(),
             attachments: Vec::new(),
         }
+    }
+
+    /// Carries the original's own conversation history into a reply, read
+    /// from the original's saved copy. Without it a reply to a reply names
+    /// only its parent, and some mail programs then split the conversation.
+    pub fn in_conversation(mut self, original_raw: &[u8]) -> Outgoing {
+        let Some(parent) = self.in_reply_to.clone() else { return self };
+        let mut ids = crate::parts::references(original_raw);
+        ids.retain(|id| id != &parent);
+        ids.push(parent);
+        self.references = ids;
+        self
     }
 
     /// A reply to everyone: the sender, plus everyone the original went to,
@@ -136,8 +153,13 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         b = b.cc(mailbox(cc, "")?);
     }
     if let Some(id) = &out.in_reply_to {
-        let id = format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
-        b = b.in_reply_to(id.clone()).references(id);
+        let bracket = |id: &str| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
+        let chain = if out.references.is_empty() {
+            bracket(id)
+        } else {
+            out.references.iter().map(|r| bracket(r)).collect::<Vec<_>>().join(" ")
+        };
+        b = b.in_reply_to(bracket(id)).references(chain);
     }
     let message = if out.attachments.is_empty() {
         b.header(ContentType::TEXT_PLAIN).body(out.body.clone())
