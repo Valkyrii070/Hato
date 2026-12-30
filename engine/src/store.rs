@@ -44,6 +44,23 @@ pub struct Account {
     pub security: Security,
     /// Sending settings, once they have been set.
     pub smtp: Option<Smtp>,
+    /// True when the account signs in with a short-lived OAuth2 access token
+    /// (as Google accounts do) and not with a password.
+    pub oauth: bool,
+}
+
+/// A message being written, kept on this computer until it is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// 0 for a draft that has not been saved yet.
+    pub id: i64,
+    pub account: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub updated: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +164,16 @@ CREATE TABLE IF NOT EXISTS pending (
   uid INTEGER NOT NULL,
   value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS draft (
+  id INTEGER PRIMARY KEY,
+  account TEXT NOT NULL,
+  recipients TEXT NOT NULL,
+  cc TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  in_reply_to TEXT,
+  updated INTEGER NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
   tokenize = 'unicode61 remove_diacritics 2'
@@ -209,7 +236,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name FROM account WHERE name=?1",
+                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth FROM account WHERE name=?1",
                 params![name],
                 row_to_account,
             )
@@ -248,10 +275,88 @@ impl Store {
             .ok_or_else(|| Error::Other("account was not saved".into()))
     }
 
+    /// Sets whether the account signs in with an OAuth2 access token.
+    pub fn set_oauth(&self, account_name: &str, oauth: bool) -> Result<Account> {
+        self.conn.execute(
+            "UPDATE account SET auth=?2 WHERE name=?1",
+            params![account_name, if oauth { Some("oauth2") } else { None }],
+        )?;
+        self.account(account_name)?
+            .ok_or_else(|| Error::Other(format!("no account called \"{account_name}\"")))
+    }
+
+    /// Removes an account and its mail from this computer. Nothing on the
+    /// server is touched.
+    pub fn remove_account(&self, account_name: &str) -> Result<()> {
+        let Some(account) = self.account(account_name)? else {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        };
+        self.conn.execute(
+            "DELETE FROM message_fts WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+            params![account.id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+            params![account.id],
+        )?;
+        self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
+        self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
+        self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
+        self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
+        Ok(())
+    }
+
+    // ----- drafts -----
+
+    /// Saves a draft and returns its id. A draft with id 0 is saved as new.
+    pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
+        if d.id == 0 {
+            self.conn.execute(
+                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now],
+            )?;
+            Ok(self.conn.last_insert_rowid())
+        } else {
+            self.conn.execute(
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8
+                 WHERE id=?1",
+                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now],
+            )?;
+            Ok(d.id)
+        }
+    }
+
+    /// Saved drafts, most recently changed first.
+    pub fn drafts(&self) -> Result<Vec<Draft>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated
+             FROM draft ORDER BY updated DESC, id DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(Draft {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                to: r.get(2)?,
+                cc: r.get(3)?,
+                subject: r.get(4)?,
+                body: r.get(5)?,
+                in_reply_to: r.get(6)?,
+                updated: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_draft(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM draft WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name FROM account ORDER BY name")?;
+            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth FROM account ORDER BY name")?;
         let rows = st.query_map([], row_to_account)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -654,6 +759,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("smtp_security", "TEXT"),
         ("from_addr", "TEXT"),
         ("from_name", "TEXT"),
+        ("auth", "TEXT"),
     ] {
         if !cols.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE account ADD COLUMN {name} {kind};"))?;
@@ -735,6 +841,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             Security::Tls
         },
         smtp,
+        oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),
     })
 }
 

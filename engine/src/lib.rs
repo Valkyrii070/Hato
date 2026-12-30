@@ -9,12 +9,14 @@
 
 pub mod error;
 pub mod imap;
+pub mod parts;
 pub mod send;
 pub mod store;
 
 pub use error::{Error, Result};
-pub use imap::{archive, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
-pub use send::{send_message, Outgoing, SendReport};
+pub use imap::{archive, check_sign_in, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
+pub use parts::{attachment_data, attachments, recipients, AttachmentInfo, Recipients};
+pub use send::{send_message, Attachment, Outgoing, SendReport};
 pub use store::{
-    Account, Action, Conversation, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
+    Account, Action, Conversation, Draft, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
 };

@@ -3,9 +3,10 @@
 use crate::error::{Error, Result};
 use crate::imap::save_to_sent;
 use crate::store::{is_loopback, Account, MessageSummary, SmtpSecurity};
+use crate::parts::Recipients;
 use lettre::message::header::ContentType;
-use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::message::{Attachment as MimeAttachment, Mailbox, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,23 +19,71 @@ pub struct Outgoing {
     pub body: String,
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file to send with a message.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub name: String,
+    /// For example "application/pdf". Anything unrecognised is sent as a
+    /// plain download.
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+fn prefixed(subject: &str, prefixes: &[&str], add: &str) -> String {
+    let lower = subject.trim_start().to_lowercase();
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        subject.to_string()
+    } else {
+        format!("{add} {subject}")
+    }
 }
 
 impl Outgoing {
     /// A reply to a message in the inbox: addressed to its sender, with
     /// "Re:" added once, and linked so mail apps show it in the same thread.
     pub fn reply_to(original: &MessageSummary, body: &str) -> Outgoing {
-        let subject = if original.subject.to_lowercase().starts_with("re:") {
-            original.subject.clone()
-        } else {
-            format!("Re: {}", original.subject)
-        };
         Outgoing {
             to: vec![original.from_addr.clone()],
             cc: Vec::new(),
-            subject,
+            subject: prefixed(&original.subject, &["re:"], "Re:"),
             body: body.to_string(),
             in_reply_to: original.message_id.clone(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A reply to everyone: the sender, plus everyone the original went to,
+    /// leaving out `my_addr` and anyone listed twice.
+    pub fn reply_all(original: &MessageSummary, sent_to: &Recipients, my_addr: &str, body: &str) -> Outgoing {
+        let mut out = Outgoing::reply_to(original, body);
+        let mut seen: Vec<String> = vec![my_addr.to_lowercase(), original.from_addr.to_lowercase()];
+        let mut fresh = |list: &[String]| -> Vec<String> {
+            let mut keep = Vec::new();
+            for a in list {
+                let key = a.to_lowercase();
+                if !key.is_empty() && !seen.contains(&key) {
+                    seen.push(key);
+                    keep.push(a.clone());
+                }
+            }
+            keep
+        };
+        let extra_to = fresh(&sent_to.to);
+        out.cc = fresh(&sent_to.cc);
+        out.to.extend(extra_to);
+        out
+    }
+
+    /// A message passing the original on to someone else: no recipient yet,
+    /// "Fwd:" added once, and not linked to the original's conversation.
+    pub fn forward(original: &MessageSummary, body: &str) -> Outgoing {
+        Outgoing {
+            subject: prefixed(&original.subject, &["fwd:", "fw:"], "Fwd:"),
+            body: body.to_string(),
+            ..Outgoing::default()
         }
     }
 }
@@ -90,10 +139,18 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         let id = format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
         b = b.in_reply_to(id.clone()).references(id);
     }
-    let message = b
-        .header(ContentType::TEXT_PLAIN)
-        .body(out.body.clone())
-        .map_err(|e| Error::Send(e.to_string()))?;
+    let message = if out.attachments.is_empty() {
+        b.header(ContentType::TEXT_PLAIN).body(out.body.clone())
+    } else {
+        let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone()));
+        for a in &out.attachments {
+            let kind = ContentType::parse(&a.mime)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid type"));
+            parts = parts.singlepart(MimeAttachment::new(a.name.clone()).body(a.data.clone(), kind));
+        }
+        b.multipart(parts)
+    }
+    .map_err(|e| Error::Send(e.to_string()))?;
     let raw = message.formatted();
 
     let builder = match smtp.security {
@@ -111,10 +168,13 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host)
         }
     };
-    let transport = builder
+    let mut builder = builder
         .port(smtp.port)
-        .credentials(Credentials::new(account.username.clone(), password.to_string()))
-        .build();
+        .credentials(Credentials::new(account.username.clone(), password.to_string()));
+    if account.oauth {
+        builder = builder.authentication(vec![Mechanism::Xoauth2]);
+    }
+    let transport = builder.build();
     transport
         .send(message)
         .await

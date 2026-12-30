@@ -324,10 +324,47 @@ where
         .read_response()
         .await?
         .ok_or_else(|| Error::Connect("the server closed the connection".into()))?;
+    if account.oauth {
+        // Here the "password" is a short-lived access token.
+        let auth = XOAuth2 {
+            response: format!("user={}\x01auth=Bearer {}\x01\x01", account.username, password),
+            sent: false,
+        };
+        return client
+            .authenticate("XOAUTH2", auth)
+            .await
+            .map_err(|(e, _)| Error::SignIn(e.to_string()));
+    }
     client
         .login(&account.username, password)
         .await
         .map_err(|(e, _)| Error::SignIn(e.to_string()))
+}
+
+struct XOAuth2 {
+    response: String,
+    sent: bool,
+}
+
+impl async_imap::Authenticator for XOAuth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        // A second challenge means the server refused the token and is
+        // waiting for an empty line before it says so.
+        if self.sent {
+            return String::new();
+        }
+        self.sent = true;
+        self.response.clone()
+    }
+}
+
+/// Signs in and straight out again, to check an account's settings.
+pub async fn check_sign_in(account: &Account, password: &str) -> Result<()> {
+    with_session!(account, password, |s| {
+        let _ = &mut s;
+        Ok(())
+    })
 }
 
 fn flags_of(f: &async_imap::types::Fetch) -> (bool, bool) {

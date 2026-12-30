@@ -7,6 +7,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 pub const TEST_PASSWORD: &str = "test-pass";
+/// The access token the test server accepts from the user "you".
+#[allow(dead_code)]
+pub const TEST_TOKEN: &str = "test-token";
+const TEST_TOKEN_REPLY: &str = "dXNlcj15b3UBYXV0aD1CZWFyZXIgdGVzdC10b2tlbgEB";
 
 #[derive(Clone, Debug)]
 pub struct Msg {
@@ -158,6 +162,20 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 )
                 .bytes(),
             );
+        } else if upper.starts_with("AUTHENTICATE XOAUTH2") {
+            let _ = wr.write_all(b"+ \r\n").await;
+            let mut reply = String::new();
+            let _ = rd.read_line(&mut reply).await;
+            // "user=you\x01auth=Bearer test-token\x01\x01" in base64.
+            if reply.trim() == TEST_TOKEN_REPLY {
+                out.extend(format!("{tag} OK signed in\r\n").bytes());
+            } else {
+                // A real server sends an error and waits for an empty line.
+                let _ = wr.write_all(b"+ eyJzdGF0dXMiOiI0MDEifQ==\r\n").await;
+                let mut empty = String::new();
+                let _ = rd.read_line(&mut empty).await;
+                out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] bad token\r\n").bytes());
+            }
         } else if upper.starts_with("LOGIN") {
             if rest.contains(TEST_PASSWORD) {
                 out.extend(format!("{tag} OK signed in\r\n").bytes());
@@ -354,6 +372,8 @@ pub struct Sent {
     pub from: String,
     pub recipients: Vec<String>,
     pub data: String,
+    /// The sign-in method the client used, for example "PLAIN".
+    pub auth: String,
 }
 
 /// Starts the test SMTP server. It accepts any sign-in and records what it is given.
@@ -370,12 +390,14 @@ pub async fn start_smtp() -> (u16, Arc<Mutex<Vec<Sent>>>) {
                 let (rd, mut wr) = sock.into_split();
                 let mut lines = BufReader::new(rd).lines();
                 let _ = wr.write_all(b"220 mock ESMTP\r\n").await;
-                let mut cur = Sent { from: String::new(), recipients: vec![], data: String::new() };
+                let cur_auth = String::new();
+                let mut cur = Sent { from: String::new(), recipients: vec![], data: String::new(), auth: cur_auth.clone() };
                 while let Ok(Some(line)) = lines.next_line().await {
                     let upper = line.to_uppercase();
                     let reply: &[u8] = if upper.starts_with("EHLO") {
-                        b"250-mock\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n"
+                        b"250-mock\r\n250-AUTH PLAIN XOAUTH2\r\n250 8BITMIME\r\n"
                     } else if upper.starts_with("AUTH") {
+                        cur.auth = line.split_whitespace().nth(1).unwrap_or("").to_string();
                         b"235 signed in\r\n"
                     } else if upper.starts_with("MAIL FROM") {
                         cur.from = line[10..].to_string();
@@ -393,7 +415,7 @@ pub async fn start_smtp() -> (u16, Arc<Mutex<Vec<Sent>>>) {
                             cur.data.push('\n');
                         }
                         store.lock().unwrap().push(cur.clone());
-                        cur = Sent { from: String::new(), recipients: vec![], data: String::new() };
+                        cur = Sent { from: String::new(), recipients: vec![], data: String::new(), auth: cur.auth.clone() };
                         b"250 queued\r\n"
                     } else if upper.starts_with("QUIT") {
                         let _ = wr.write_all(b"221 bye\r\n").await;
