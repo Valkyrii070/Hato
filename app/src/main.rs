@@ -89,6 +89,8 @@ pub(crate) struct Ui {
     /// Set while lists are being rebuilt, so selection signals are ignored.
     busy: Cell<bool>,
     syncing: Cell<bool>,
+    /// Maximum messages loaded into the list view; grows as Load Older Mail fetches more.
+    list_limit: Cell<u32>,
     last_check: Cell<i64>,
     /// Remote pictures were allowed for the message being shown.
     pictures_allowed: Cell<bool>,
@@ -176,23 +178,150 @@ fn who(m: &MessageSummary) -> &str {
     }
 }
 
-/// Wraps a message's HTML so that it cannot run scripts or fetch anything
-/// from the internet, except pictures once they have been allowed.
+/// Finds the end index (past `>`) of an HTML tag starting at `start`,
+/// respecting single- and double-quoted attribute values.
+fn find_tag_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return i + 1,
+            None => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Strips dangerous HTML elements (such as `<meta http-equiv="refresh">`,
+/// `<base>`, `<link>`, `<script>`, `<iframe>`, `<object>`, `<embed>`,
+/// `<applet>`) and outer document wrappers (`<!DOCTYPE>`, `<html>`, `<head>`,
+/// `<body>`) so the email sits safely inside one strict CSP wrapper.
+fn sanitize_email_html(html: &str) -> String {
+    const BLOCK_TAGS: &[&str] = &["script", "iframe", "object", "applet"];
+    const STRIP_TAGS: &[&str] = &["meta", "base", "link", "embed", "html", "head", "body"];
+
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Strip HTML comments (which could smuggle conditional tags in weird parsers).
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(rel) = html[i + 4..].find("-->") {
+                    i = i + 4 + rel + 3;
+                    continue;
+                }
+                break;
+            }
+            // Strip <!DOCTYPE ...>
+            if bytes[i..].len() >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
+                i = find_tag_end(bytes, i);
+                continue;
+            }
+            let mut j = i + 1;
+            let closing = if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            let name_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let name = html[name_start..j].to_ascii_lowercase();
+            let valid_delim = j >= bytes.len() || !bytes[j].is_ascii_alphabetic();
+            if valid_delim && !name.is_empty() {
+                if !closing && BLOCK_TAGS.contains(&name.as_str()) {
+                    let tag_end = find_tag_end(bytes, i);
+                    // Skip until matching </tag> (or EOF if unclosed).
+                    let close_needle = format!("</{name}");
+                    let rest_lower = html[tag_end..].to_ascii_lowercase();
+                    if let Some(rel) = rest_lower.find(&close_needle) {
+                        i = find_tag_end(bytes, tag_end + rel);
+                    } else {
+                        i = bytes.len();
+                    }
+                    continue;
+                }
+                if STRIP_TAGS.contains(&name.as_str()) || (closing && BLOCK_TAGS.contains(&name.as_str())) {
+                    i = find_tag_end(bytes, i);
+                    continue;
+                }
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Wraps a message's HTML so that it cannot run scripts, redirect via
+/// meta-refresh, or fetch anything from the internet, except pictures once
+/// they have been allowed.
 fn safe_page(html: &str, pictures: bool) -> String {
     let img = if pictures { "img-src data: cid: https: http:;" } else { "img-src data: cid:;" };
+    let cleaned = sanitize_email_html(html);
     format!(
-        "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-         style-src 'unsafe-inline'; {img}\"><meta name=\"color-scheme\" content=\"light\">\
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; {img}\">\
+         <meta name=\"color-scheme\" content=\"light\">\
          <style>body{{font-family:sans-serif;font-size:15px;margin:4px 2px;overflow-wrap:anywhere}}\
-         img{{max-width:100%;height:auto}}</style></head>{html}"
+         img{{max-width:100%;height:auto}}</style></head><body>{cleaned}</body></html>"
     )
 }
 
+/// True when `uri` is the internal `about:blank` document loaded by `load_html`.
+fn is_allowed_internal_navigation(uri: &str) -> bool {
+    uri.eq_ignore_ascii_case("about:blank")
+}
+
+/// True when `uri` uses an allowed external scheme (`http:`, `https:`, `mailto:`).
+fn is_allowed_external_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
 fn has_remote_pictures(html: &str) -> bool {
-    let lower = html.to_lowercase();
-    ["src=\"http", "src='http", "src=http", "url(http", "url(\"http", "url('http", "background=\"http"]
-        .iter()
-        .any(|p| lower.contains(p))
+    // Normalize whitespace so `src = "https://..."` and `url( https://... )` match.
+    let compact: String = html
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    [
+        "src=\"http",
+        "src='http",
+        "src=http",
+        "src=\"//",
+        "src='//",
+        "src=//",
+        "srcset=\"http",
+        "srcset='http",
+        "srcset=http",
+        "srcset=\"//",
+        "srcset='//",
+        "url(http",
+        "url(\"http",
+        "url('http",
+        "url(//",
+        "url(\"//",
+        "url('//",
+        "background=\"http",
+        "background='http",
+        "background=http",
+        "background=\"//",
+        "background='//",
+    ]
+    .iter()
+    .any(|p| compact.contains(p))
 }
 
 impl Ui {
@@ -320,18 +449,6 @@ impl Ui {
             }
             ui.passwords.borrow_mut().insert(account.name.clone(), password.clone());
             ui.rejected.borrow_mut().remove(&account.name);
-            if keyring {
-                let (a, p) = (account.clone(), password.clone());
-                let ui = ui.clone();
-                worker::run_plain(
-                    move |rt| rt.block_on(secrets::save(&a, &p)),
-                    move |r| {
-                        if r.and_then(|r| r).is_err() {
-                            ui.toast("The password could not be saved in the keyring");
-                        }
-                    },
-                );
-            }
             then(Some(password));
         });
         match over {
@@ -340,8 +457,36 @@ impl Ui {
         }
     }
 
+    /// Persists a password to the desktop keyring only after the server has
+    /// accepted it, so a mistyped password never overwrites a saved one.
+    pub(crate) fn save_verified_secret(self: &Rc<Self>, account: &Account, secret: &str) {
+        if !self.settings.borrow().keyring || account.oauth {
+            return;
+        }
+        let (a, p) = (account.clone(), secret.to_string());
+        let ui = self.clone();
+        worker::run_plain(
+            move |rt| rt.block_on(secrets::save(&a, &p)),
+            move |r| {
+                if r.and_then(|r| r).is_err() {
+                    ui.toast("The password could not be saved in the keyring");
+                }
+            },
+        );
+    }
+
+    /// Evicts a refused password from the session cache so the user is asked
+    /// again next time instead of retrying bad credentials.
+    pub(crate) fn mark_sign_in_rejected(&self, account: &Account) {
+        if !account.oauth {
+            self.passwords.borrow_mut().remove(&account.name);
+            self.rejected.borrow_mut().insert(account.name.clone());
+        }
+    }
+
     /// Collects what each account signs in with, one at a time. Accounts
     /// with nothing to sign in with are left out.
+    #[allow(clippy::type_complexity)]
     fn credentials(
         self: &Rc<Self>,
         mut accounts: Vec<Account>,
@@ -444,13 +589,12 @@ impl Ui {
                                         Ok(r) => {
                                             new += r.added;
                                             undone += r.actions_failed;
+                                            ui2.save_verified_secret(&account, &secret);
                                             ui2.watch(&account, secret);
                                         }
                                         Err((sign_in, why)) => {
-                                            if sign_in && !account.oauth {
-                                                // Ask again next time instead of repeating a refused password.
-                                                ui2.passwords.borrow_mut().remove(&account.name);
-                                                ui2.rejected.borrow_mut().insert(account.name.clone());
+                                            if sign_in {
+                                                ui2.mark_sign_in_rejected(&account);
                                             }
                                             problems.push(format!("{}: {why}", account.name));
                                         }
@@ -470,14 +614,16 @@ impl Ui {
                         } else if out_sent > 1 {
                             ui2.toast(&format!("{out_sent} messages waiting in the Outbox were sent"));
                         }
-                        if (!interactive && new == 0) || out_sent > 0 || out_refused > 0 {
-                            return;
-                        }
                         if let Some(p) = problems.first() {
                             if interactive {
                                 ui2.toast(p);
                             }
-                        } else if undone > 0 {
+                            return;
+                        }
+                        if (!interactive && new == 0) || out_sent > 0 || out_refused > 0 {
+                            return;
+                        }
+                        if undone > 0 {
                             ui2.toast(&format!("{undone} changes were refused by the server and undone"));
                         } else if new == 1 {
                             ui2.toast("1 new message");
@@ -516,14 +662,24 @@ impl Ui {
 
     /// Brings the folder being looked at in step with the server.
     fn sync_open_folder(self: &Rc<Self>) {
+        if self.syncing.get() {
+            return;
+        }
         let View::Folder(name, folder) = self.view.borrow().clone() else { return };
         let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&name)) else { return };
+        self.syncing.set(true);
         let ui = self.clone();
         self.credential(&account.clone(), true, None, move |secret| {
-            let Some(secret) = secret else { return };
+            let Some(secret) = secret else {
+                ui.syncing.set(false);
+                return;
+            };
+            ui.sync_button.set_sensitive(false);
             ui.list_title.set_subtitle("Checking…");
             let ui2 = ui.clone();
             let wanted = View::Folder(name, folder.clone());
+            let acct = account.clone();
+            let secret_copy = secret.clone();
             worker::run(
                 db,
                 move |store, rt| {
@@ -532,14 +688,25 @@ impl Ui {
                     if store.pending_count(&account).unwrap_or(0) > 0 {
                         let _ = rt.block_on(sync_inbox(store, &account, &secret));
                     }
-                    rt.block_on(sync_folder(store, &account, &secret, &folder)).map_err(|e| plain(&e))
+                    rt.block_on(sync_folder(store, &account, &secret, &folder))
+                        .map(|_| ())
+                        .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)))
                 },
                 move |result| {
+                    ui2.syncing.set(false);
+                    ui2.sync_button.set_sensitive(true);
+                    match result {
+                        Ok(Ok(())) => ui2.save_verified_secret(&acct, &secret_copy),
+                        Ok(Err((sign_in, why))) => {
+                            if sign_in {
+                                ui2.mark_sign_in_rejected(&acct);
+                            }
+                            ui2.toast(&why);
+                        }
+                        Err(why) => ui2.toast(&why),
+                    }
                     if *ui2.view.borrow() == wanted {
                         ui2.refresh();
-                    }
-                    if let Ok(Err(why)) | Err(why) = result {
-                        ui2.toast(&why);
                     }
                 },
             );
@@ -581,15 +748,23 @@ impl Ui {
         let search = self.search.borrow().clone();
         let view = self.view.borrow().clone();
         let searching = !search.trim().is_empty();
+        let limit = self.list_limit.get().max(1000);
         let all = if searching {
             self.store.search(&search, 300)
-        } else if let View::Folder(name, folder) = &view {
-            match self.store.account(name) {
-                Ok(Some(a)) => self.store.folder_messages(&a, folder, 500),
-                _ => Ok(Vec::new()),
-            }
         } else {
-            self.store.all_inboxes(500)
+            match &view {
+                View::Folder(name, folder) => match self.store.account(name) {
+                    Ok(Some(a)) => self.store.folder_messages(&a, folder, limit),
+                    _ => Ok(Vec::new()),
+                },
+                View::Account(name) => match self.store.account(name) {
+                    Ok(Some(a)) => self.store.inbox(&a, limit),
+                    _ => Ok(Vec::new()),
+                },
+                View::Unread => self.store.unread_inboxes(limit),
+                View::Flagged => self.store.flagged_inboxes(limit),
+                _ => self.store.all_inboxes(limit),
+            }
         }
         .unwrap_or_default();
         let wanted = all.into_iter().filter(|m| match &view {
@@ -836,9 +1011,13 @@ impl Ui {
 
     /// Brings in the next thousand older messages of the folders in view.
     fn load_older(self: &Rc<Self>) {
+        if self.syncing.get() {
+            return;
+        }
         let Some(db) = self.db.clone() else { return };
         let targets = self.partial_folders();
         let accounts: Vec<Account> = targets.iter().map(|t| t.0.clone()).collect();
+        self.syncing.set(true);
         let ui = self.clone();
         self.credentials(
             accounts,
@@ -846,8 +1025,10 @@ impl Ui {
             Vec::new(),
             Box::new(move |signed_in| {
                 if signed_in.is_empty() {
+                    ui.syncing.set(false);
                     return;
                 }
+                ui.sync_button.set_sensitive(false);
                 ui.older_button.set_sensitive(false);
                 ui.older_button.set_label("Loading…");
                 let ui2 = ui.clone();
@@ -856,24 +1037,53 @@ impl Ui {
                     move |store, rt| {
                         let mut added = 0;
                         let mut problem = None;
+                        let mut verified: Vec<(Account, String)> = Vec::new();
+                        let mut rejected: Vec<Account> = Vec::new();
                         for (account, secret) in signed_in {
                             for (_, folder) in targets.iter().filter(|t| t.0.name == account.name) {
                                 match rt.block_on(hato_engine::load_older(store, &account, &secret, folder, 1000)) {
-                                    Ok(n) => added += n,
-                                    Err(e) => problem = Some(plain(&e)),
+                                    Ok(n) => {
+                                        added += n;
+                                        verified.push((account.clone(), secret.clone()));
+                                    }
+                                    Err(e) => {
+                                        if matches!(e, hato_engine::Error::SignIn(_)) {
+                                            rejected.push(account.clone());
+                                        }
+                                        problem = Some(plain(&e));
+                                    }
                                 }
                             }
                         }
-                        (added, problem)
+                        (added, problem, verified, rejected)
                     },
                     move |result| {
+                        ui2.syncing.set(false);
+                        ui2.sync_button.set_sensitive(true);
                         ui2.older_button.set_sensitive(true);
                         ui2.older_button.set_label("Load Older Mail");
-                        ui2.refresh();
                         match result {
-                            Ok((_, Some(why))) | Err(why) => ui2.toast(&why),
-                            Ok((0, None)) => ui2.toast("There is no older mail"),
-                            Ok((n, None)) => ui2.toast(&format!("{n} older messages loaded")),
+                            Ok((added, problem, verified, rejected)) => {
+                                for (a, s) in verified {
+                                    ui2.save_verified_secret(&a, &s);
+                                }
+                                for a in rejected {
+                                    ui2.mark_sign_in_rejected(&a);
+                                }
+                                if added > 0 {
+                                    ui2.list_limit.set(ui2.list_limit.get().saturating_add(added.max(1000)));
+                                }
+                                ui2.refresh();
+                                match (added, problem) {
+                                    (_, Some(why)) => ui2.toast(&why),
+                                    (0, None) => ui2.toast("There is no older mail"),
+                                    (n, None) => ui2.toast(&format!("{n} older messages loaded")),
+                                }
+                            }
+                            Err(why) => {
+                                ui2.refresh();
+                                ui2.toast(&why);
+                            }
                         }
                     },
                 );
@@ -987,27 +1197,56 @@ impl Ui {
     }
 
     /// Runs a change to the account's folders on the server, then shows it.
-    fn change_folders<W>(self: &Rc<Self>, account: Account, done: &'static str, work: W)
+    fn change_folders<W>(self: &Rc<Self>, account: Account, done: &'static str, next_view: Option<View>, work: W)
     where
         W: FnOnce(&Store, &tokio::runtime::Runtime, &Account, &str) -> hato_engine::Result<()> + Send + 'static,
     {
+        if self.syncing.get() {
+            self.toast("Wait for the current check to finish first");
+            return;
+        }
         let Some(db) = self.db.clone() else {
             self.toast("The sample mail has no folders to change");
             return;
         };
+        self.syncing.set(true);
         let ui = self.clone();
         self.credential(&account.clone(), true, None, move |secret| {
-            let Some(secret) = secret else { return };
+            let Some(secret) = secret else {
+                ui.syncing.set(false);
+                return;
+            };
+            ui.sync_button.set_sensitive(false);
             let ui2 = ui.clone();
+            let acct = account.clone();
+            let secret_copy = secret.clone();
             worker::run(
                 db,
-                move |store, rt| work(store, rt, &account, &secret).map_err(|e| plain(&e)),
-                move |result| match result {
-                    Ok(Ok(())) => {
-                        ui2.rebuild_nav();
-                        ui2.toast(done);
+                move |store, rt| {
+                    work(store, rt, &account, &secret)
+                        .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)))
+                },
+                move |result| {
+                    ui2.syncing.set(false);
+                    ui2.sync_button.set_sensitive(true);
+                    match result {
+                        Ok(Ok(())) => {
+                            ui2.save_verified_secret(&acct, &secret_copy);
+                            if let Some(view) = next_view {
+                                *ui2.view.borrow_mut() = view;
+                                *ui2.current.borrow_mut() = None;
+                            }
+                            ui2.rebuild_nav();
+                            ui2.toast(done);
+                        }
+                        Ok(Err((sign_in, why))) => {
+                            if sign_in {
+                                ui2.mark_sign_in_rejected(&acct);
+                            }
+                            ui2.toast(&why);
+                        }
+                        Err(why) => ui2.toast(&why),
                     }
-                    Ok(Err(why)) | Err(why) => ui2.toast(&why),
                 },
             );
         });
@@ -1025,7 +1264,7 @@ impl Ui {
         };
         let ui = self.clone();
         self.ask_name(&format!("New Folder in {}", account.name), "", "Create", move |name| {
-            ui.change_folders(account.clone(), "Folder created", move |store, rt, a, secret| {
+            ui.change_folders(account.clone(), "Folder created", None, move |store, rt, a, secret| {
                 rt.block_on(hato_engine::create_folder(store, a, secret, &name))
             });
         });
@@ -1039,8 +1278,8 @@ impl Ui {
         let ui = self.clone();
         self.ask_name("Rename Folder", &folder.display, "Rename", move |name| {
             let from = folder.name.clone();
-            *ui.view.borrow_mut() = View::Account(account.name.clone());
-            ui.change_folders(account.clone(), "Folder renamed", move |store, rt, a, secret| {
+            let next = Some(View::Account(account.name.clone()));
+            ui.change_folders(account.clone(), "Folder renamed", next, move |store, rt, a, secret| {
                 rt.block_on(hato_engine::rename_folder(store, a, secret, &from, &name))
             });
         });
@@ -1066,8 +1305,8 @@ impl Ui {
                 return;
             }
             let name = folder.name.clone();
-            *ui.view.borrow_mut() = View::Account(account.name.clone());
-            ui.change_folders(account.clone(), "Folder deleted", move |store, rt, a, secret| {
+            let next = Some(View::Account(account.name.clone()));
+            ui.change_folders(account.clone(), "Folder deleted", next, move |store, rt, a, secret| {
                 rt.block_on(hato_engine::delete_folder(store, a, secret, &name))
             });
         });
@@ -1077,24 +1316,28 @@ impl Ui {
     fn update_titles(&self) {
         self.older_button
             .set_visible(self.search.borrow().trim().is_empty() && !self.partial_folders().is_empty());
-        let unread_total = self.store.unread_total().unwrap_or(0);
-        let all = self.store.all_inboxes(5000).unwrap_or_default();
+        let unread_total = self.store.unread_total().unwrap_or(0) as usize;
+        let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
+        let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
         let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0) + self.drafts_elsewhere().len();
-        let waiting = self.store.outbox().map(|d| d.len()).unwrap_or(0);
+        let waiting = self.store.outbox_count().unwrap_or(0) as usize;
+        // Cache folders per account once instead of querying per folder row.
+        let mut folders_by_account: HashMap<String, Vec<hato_engine::Folder>> = HashMap::new();
+        for a in self.store.accounts().unwrap_or_default() {
+            if let Ok(fs) = self.store.folders(&a) {
+                folders_by_account.insert(a.name, fs);
+            }
+        }
         for (view, label) in self.nav_counts.borrow().iter() {
             let n = match view {
-                View::AllInboxes | View::Unread => unread_total as usize,
-                View::Flagged => all.iter().filter(|m| m.flagged).count(),
+                View::AllInboxes | View::Unread => unread_total,
+                View::Flagged => flagged_total,
                 View::Drafts => drafts,
                 View::Outbox => waiting,
-                View::Account(name) => all.iter().filter(|m| &m.account == name && !m.seen).count(),
-                View::Folder(name, folder) => self
-                    .store
-                    .account(name)
-                    .ok()
-                    .flatten()
-                    .and_then(|a| self.store.folders(&a).ok())
-                    .and_then(|f| f.into_iter().find(|f| &f.name == folder))
+                View::Account(name) => unread_by_account.get(name).copied().unwrap_or(0) as usize,
+                View::Folder(name, folder) => folders_by_account
+                    .get(name)
+                    .and_then(|fs| fs.iter().find(|f| &f.name == folder))
                     .map(|f| f.unread as usize)
                     .unwrap_or(0),
             };
@@ -1108,14 +1351,10 @@ impl Ui {
             View::Drafts => "Drafts".to_string(),
             View::Outbox => "Outbox".to_string(),
             View::Account(name) => name.clone(),
-            View::Folder(name, folder) => self
-                .store
-                .account(name)
-                .ok()
-                .flatten()
-                .and_then(|a| self.store.folders(&a).ok())
-                .and_then(|f| f.into_iter().find(|f| &f.name == folder))
-                .map(|f| folder_label(&f).to_string())
+            View::Folder(name, folder) => folders_by_account
+                .get(name)
+                .and_then(|fs| fs.iter().find(|f| &f.name == folder))
+                .map(|f| folder_label(f).to_string())
                 .unwrap_or_else(|| folder.clone()),
         };
         let shown = self.messages.borrow().len();
@@ -1162,7 +1401,7 @@ impl Ui {
         add("starred-symbolic", "Flagged", View::Flagged);
         add("document-edit-symbolic", "Drafts", View::Drafts);
         // The Outbox shows only while something is waiting in it.
-        if self.store.outbox().map(|o| !o.is_empty()).unwrap_or(false) || *self.view.borrow() == View::Outbox {
+        if self.store.outbox_count().unwrap_or(0) > 0 || *self.view.borrow() == View::Outbox {
             add("mail-send-symbolic", "Outbox", View::Outbox);
         }
         let accounts = self.store.accounts().unwrap_or_default();
@@ -1665,6 +1904,22 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             Ok(s) => (s, Some(path), Settings::load()),
             Err(e) => {
                 eprintln!("hato: could not open the mail store: {e}");
+                let status = adw::StatusPage::builder()
+                    .icon_name("dialog-error-symbolic")
+                    .title("Could Not Open Mail Store")
+                    .description(format!("{e}"))
+                    .build();
+                let header = adw::HeaderBar::new();
+                let view = adw::ToolbarView::builder().content(&status).build();
+                view.add_top_bar(&header);
+                let win = adw::ApplicationWindow::builder()
+                    .application(app)
+                    .title("Hato")
+                    .default_width(480)
+                    .default_height(320)
+                    .content(&view)
+                    .build();
+                win.present();
                 return;
             }
         }
@@ -1885,14 +2140,25 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&body)
         .build();
-    let web = webkit::WebView::new();
+    let web_session = webkit::NetworkSession::new_ephemeral();
+    let web = webkit::WebView::builder().network_session(&web_session).build();
     if let Some(s) = webkit::prelude::WebViewExt::settings(&web) {
-        // Mail never needs scripts.
+        // Mail never needs scripts, DNS prefetch, link pings, storage, or media.
         s.set_enable_javascript(false);
         s.set_enable_javascript_markup(false);
         s.set_enable_html5_database(false);
         s.set_enable_html5_local_storage(false);
         s.set_enable_page_cache(false);
+        s.set_enable_dns_prefetching(false);
+        s.set_enable_hyperlink_auditing(false);
+        s.set_enable_webgl(false);
+        s.set_enable_webaudio(false);
+        s.set_enable_media(false);
+        s.set_enable_mediasource(false);
+        s.set_enable_media_stream(false);
+        s.set_enable_webrtc(false);
+        s.set_allow_file_access_from_file_urls(false);
+        s.set_allow_universal_access_from_file_urls(false);
     }
     let body_stack = gtk::Stack::builder().vexpand(true).build();
     body_stack.add_named(&body_scroll, Some("text"));
@@ -2022,6 +2288,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         thread: RefCell::new(Vec::new()),
         busy: Cell::new(false),
         syncing: Cell::new(false),
+        list_limit: Cell::new(1000),
         last_check: Cell::new(0),
         pictures_allowed: Cell::new(false),
         nav: nav.clone(),
@@ -2060,6 +2327,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                 let folder = matches!(view, View::Folder(..));
                 *ui.view.borrow_mut() = view;
                 *ui.current.borrow_mut() = None;
+                ui.list_limit.set(1000);
                 ui.refresh();
                 if folder {
                     ui.sync_open_folder();
@@ -2085,13 +2353,12 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         let ui = ui.clone();
         list.connect_row_activated(move |list, row| {
             if *ui.view.borrow() == View::Outbox {
-                // A waiting message opens for changes, out of the Outbox.
+                // Open the waiting message for editing without deleting it
+                // until the user sends, saves changes, or explicitly removes it.
                 let item = ui.outbox.borrow().get(row.index() as usize).cloned();
                 list.unselect_all();
                 if let Some(item) = item {
-                    let _ = ui.store.remove_outgoing(item.id);
                     compose::open(&ui, compose::Start::Outbox(item));
-                    ui.rebuild_nav();
                 }
                 return;
             }
@@ -2223,13 +2490,20 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                 decision.ignore();
                 return true;
             };
-            if action.navigation_type() == webkit::NavigationType::Other {
-                // The message itself being loaded.
-                return false;
+            let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+            if kind == webkit::PolicyDecisionType::NavigationAction
+                && action.navigation_type() == webkit::NavigationType::Other
+            {
+                // Only allow the internal `load_html` about:blank load; block
+                // programmatic redirects such as `<meta http-equiv="refresh">`.
+                if is_allowed_internal_navigation(&uri) {
+                    return false;
+                }
+                decision.ignore();
+                return true;
             }
             decision.ignore();
-            let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
-            if !(uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("mailto:")) {
+            if action.navigation_type() != webkit::NavigationType::LinkClicked || !is_allowed_external_uri(&uri) {
                 return true;
             }
             let ask = adw::AlertDialog::builder()
@@ -2258,8 +2532,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         action.connect_activate(move |_, _| run(&ui));
         window.add_action(&action);
     };
-    add_action("add-account", |ui| accounts::open_add(ui));
-    add_action("preferences", |ui| accounts::open_preferences(ui));
+    add_action("add-account", accounts::open_add);
+    add_action("preferences", accounts::open_preferences);
     add_action("about", |ui| ui.about());
     add_action("mark-all-read", |ui| ui.mark_all_read());
     add_action("empty-folder", |ui| ui.empty_folder());
@@ -2320,9 +2594,12 @@ fn main() -> glib::ExitCode {
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
-            // Lets the icon be found when running from the source folder.
-            let icons = gtk::IconTheme::for_display(&display);
-            icons.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
+            #[cfg(debug_assertions)]
+            {
+                // Lets the icon be found when running from the source folder.
+                let icons = gtk::IconTheme::for_display(&display);
+                icons.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
+            }
         }
     });
     app.connect_activate(move |app| {
@@ -2335,4 +2612,49 @@ fn main() -> glib::ExitCode {
     });
     // Our own flags are read above; GTK gets none.
     app.run_with_args::<&str>(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_remote_pictures, is_allowed_external_uri, is_allowed_internal_navigation, safe_page};
+
+    #[test]
+    fn safe_page_strips_meta_refresh_base_link_and_scripts() {
+        let evil = "<!DOCTYPE html><html><head>\
+            <META HTTP-EQUIV=\"refresh\" CONTENT=\"0;url=https://evil.example/track\">\
+            <base href=\"https://evil.example/\">\
+            <link rel=\"dns-prefetch\" href=\"https://evil.example\">\
+            <style>p{color:blue}</style>\
+            </head><body><p>Hello</p><script>alert(1)</script><iframe src=\"https://evil.example\">x</iframe></body></html>";
+        let page = safe_page(evil, false);
+        assert!(page.contains("base-uri 'none'"), "{page}");
+        assert!(page.contains("form-action 'none'"), "{page}");
+        assert!(!page.to_ascii_lowercase().contains("http-equiv=\"refresh\""), "{page}");
+        assert!(!page.to_ascii_lowercase().contains("<base "), "{page}");
+        assert!(!page.to_ascii_lowercase().contains("<link "), "{page}");
+        assert!(!page.to_ascii_lowercase().contains("<script"), "{page}");
+        assert!(!page.to_ascii_lowercase().contains("<iframe"), "{page}");
+        assert!(page.contains("<style>p{color:blue}</style>"), "{page}");
+        assert!(page.contains("<p>Hello</p>"), "{page}");
+    }
+
+    #[test]
+    fn navigation_policy_helpers_restrict_internal_and_external_uris() {
+        assert!(is_allowed_internal_navigation("about:blank"));
+        assert!(!is_allowed_internal_navigation("https://evil.example/track"));
+        assert!(!is_allowed_internal_navigation("file:///etc/passwd"));
+        assert!(is_allowed_external_uri("HTTPS://example.com"));
+        assert!(is_allowed_external_uri("mailto:a@example.com"));
+        assert!(!is_allowed_external_uri("javascript:alert(1)"));
+        assert!(!is_allowed_external_uri("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn remote_picture_detection_handles_spaces_srcset_and_protocol_relative() {
+        assert!(has_remote_pictures("<img src = \"https://example.com/a.png\">"));
+        assert!(has_remote_pictures("<img srcset=\"https://example.com/a.png 2x\">"));
+        assert!(has_remote_pictures("<img src=\"//cdn.example.com/a.png\">"));
+        assert!(has_remote_pictures("<div style=\"background: url( https://example.com/bg.jpg )\">"));
+        assert!(!has_remote_pictures("<img src=\"data:image/png;base64,AAAA\">"));
+    }
 }

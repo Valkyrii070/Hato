@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 hato-engine = { path = "../engine", features = ["demo"] }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 futures-channel = "0.3"
 async-channel = "2"
 webkit = { package = "webkit6", version = "0.5" }

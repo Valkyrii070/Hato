@@ -166,59 +166,98 @@ pub fn open_add(ui: &Rc<Ui>) {
     }
 
     // Checks the sign-in, and keeps the account only if it works.
+    let checking = std::rc::Rc::new(std::cell::Cell::new(false));
     let finish: Rc<dyn Fn(NewAccount, Option<String>)> = {
         let ui = ui.clone();
         let dialog = dialog.clone();
         let toasts = toasts.clone();
         let add = add.clone();
+        let checking = checking.clone();
         Rc::new(move |new: NewAccount, typed: Option<String>| {
-            let account = match save(&ui.store, &new) {
-                Ok(a) => a,
-                Err(e) => {
-                    let text = e.to_string();
-                    toasts.add_toast(adw::Toast::new(&if text.contains("UNIQUE") {
-                        format!("{} has already been added", new.name)
-                    } else {
-                        text
-                    }));
-                    return;
-                }
+            if checking.get() {
+                return;
+            }
+            if ui.store.account(&new.name).ok().flatten().is_some() {
+                toasts.add_toast(adw::Toast::new(&format!("{} has already been added", new.name)));
+                return;
+            }
+            let security = if is_local(&new.imap_host) { Security::PlainLocalOnly } else { Security::Tls };
+            let smtp_security = if is_local(&new.smtp_host) {
+                SmtpSecurity::PlainLocalOnly
+            } else if new.smtp_tls {
+                SmtpSecurity::Tls
+            } else {
+                SmtpSecurity::StartTls
             };
+            let probe = hato_engine::Account {
+                id: 0,
+                name: new.name.clone(),
+                host: new.imap_host.clone(),
+                port: new.imap_port,
+                username: new.username.clone(),
+                security,
+                smtp: Some(hato_engine::Smtp {
+                    host: new.smtp_host.clone(),
+                    port: new.smtp_port,
+                    security: smtp_security,
+                    from_addr: new.address.clone(),
+                    from_name: new.display_name.clone(),
+                }),
+                oauth: new.oauth,
+                signature: String::new(),
+                save_sent: true,
+            };
+            checking.set(true);
             add.set_sensitive(false);
             add.set_label("Checking…");
-            let keep = ui.settings.borrow().keyring && !account.oauth;
-            let (ui, dialog, toasts, add) = (ui.clone(), dialog.clone(), toasts.clone(), add.clone());
-            let name = account.name.clone();
+            let keep = ui.settings.borrow().keyring && !probe.oauth;
+            let (ui, dialog, toasts, add, checking) =
+                (ui.clone(), dialog.clone(), toasts.clone(), add.clone(), checking.clone());
+            let name = new.name.clone();
             worker::run(
                 db.clone(),
                 move |_store, rt| {
                     let secret = match typed {
                         Some(p) => p,
-                        None => goa::token(&account.host, &account.username)?,
+                        None => goa::token(&probe.host, &probe.username)?,
                     };
-                    rt.block_on(check_sign_in(&account, &secret)).map_err(|e| crate::plain(&e))?;
-                    let kept = if keep { rt.block_on(secrets::save(&account, &secret)).is_ok() } else { false };
+                    rt.block_on(check_sign_in(&probe, &secret)).map_err(|e| crate::plain(&e))?;
+                    let kept = if keep { rt.block_on(secrets::save(&probe, &secret)).is_ok() } else { false };
                     Ok::<_, String>((secret, kept))
                 },
-                move |result| match result.and_then(|r| r) {
-                    Ok((secret, kept)) => {
-                        if !new.oauth {
-                            ui.passwords.borrow_mut().insert(name.clone(), secret);
+                move |result| {
+                    checking.set(false);
+                    match result.and_then(|r| r) {
+                        Ok((secret, kept)) => match save(&ui.store, &new) {
+                            Ok(_) => {
+                                if !new.oauth {
+                                    ui.passwords.borrow_mut().insert(name.clone(), secret);
+                                }
+                                dialog.close();
+                                ui.rebuild_nav();
+                                ui.toast(&if new.oauth || kept || !keep {
+                                    format!("{name} added")
+                                } else {
+                                    format!("{name} added. The password could not be saved in the keyring")
+                                });
+                                ui.sync();
+                            }
+                            Err(e) => {
+                                add.set_sensitive(true);
+                                add.set_label("Add");
+                                let text = e.to_string();
+                                toasts.add_toast(adw::Toast::new(&if text.contains("UNIQUE") {
+                                    format!("{name} has already been added")
+                                } else {
+                                    text
+                                }));
+                            }
+                        },
+                        Err(why) => {
+                            add.set_sensitive(true);
+                            add.set_label("Add");
+                            toasts.add_toast(adw::Toast::new(&why));
                         }
-                        dialog.close();
-                        ui.rebuild_nav();
-                        ui.toast(&if new.oauth || kept || !keep {
-                            format!("{name} added")
-                        } else {
-                            format!("{name} added. The password could not be saved in the keyring")
-                        });
-                        ui.sync();
-                    }
-                    Err(why) => {
-                        let _ = ui.store.remove_account(&name);
-                        add.set_sensitive(true);
-                        add.set_label("Add");
-                        toasts.add_toast(adw::Toast::new(&why));
                     }
                 },
             );

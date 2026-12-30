@@ -76,6 +76,26 @@ impl Outgoing {
     pub fn in_conversation(mut self, original_raw: &[u8]) -> Outgoing {
         if let (Some(reply_to), Some(first)) = (crate::parts::reply_address(original_raw), self.to.first_mut()) {
             *first = reply_to;
+            // Deduplicate To and Cc in case Reply-To already appeared in Reply-All.
+            let mut seen: Vec<String> = Vec::new();
+            self.to.retain(|a| {
+                let key = a.to_lowercase();
+                if seen.contains(&key) {
+                    false
+                } else {
+                    seen.push(key);
+                    true
+                }
+            });
+            self.cc.retain(|a| {
+                let key = a.to_lowercase();
+                if seen.contains(&key) {
+                    false
+                } else {
+                    seen.push(key);
+                    true
+                }
+            });
         }
         let Some(parent) = self.in_reply_to.clone() else { return self };
         let mut ids = crate::parts::references(original_raw);
@@ -146,7 +166,7 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         .smtp
         .as_ref()
         .ok_or_else(|| Error::Other("this account has no sending settings yet".into()))?;
-    if out.to.is_empty() {
+    if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
         return Err(Error::Other("the message has no recipient".into()));
     }
 
@@ -220,20 +240,33 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     };
     let mut builder = builder
         .port(smtp.port)
+        .timeout(Some(crate::imap::sign_in_limit()))
         .credentials(Credentials::new(account.username.clone(), password.to_string()));
     if account.oauth {
         builder = builder.authentication(vec![Mechanism::Xoauth2]);
     }
     let transport = builder.build();
-    transport.send(message).await.map_err(|e| {
-        // The server answering "no" is a refusal; anything else means it
-        // could not be reached, and the message can be tried again later.
-        if e.is_permanent() || e.is_transient() || e.is_response() {
-            Error::Send(e.to_string())
-        } else {
-            Error::Connect(e.to_string())
-        }
-    })?;
+    tokio::time::timeout(crate::imap::time_limit(), transport.send(message))
+        .await
+        .map_err(|_| Error::Connect("the mail server stopped responding".into()))?
+        .map_err(|e| {
+            // Authentication failures (530/534/535) are sign-in problems.
+            if e.status()
+                .map(|c| matches!(c.to_string().as_str(), "530" | "534" | "535"))
+                .unwrap_or(false)
+            {
+                return Error::SignIn(e.to_string());
+            }
+            // Temporary 4xx responses (greylisting, rate limits) can be retried
+            // later; permanent 5xx responses mean the server refused the message.
+            if e.is_transient() {
+                Error::Connect(e.to_string())
+            } else if e.is_permanent() || e.is_response() {
+                Error::Send(e.to_string())
+            } else {
+                Error::Connect(e.to_string())
+            }
+        })?;
 
     // The message is out. A failed copy is reported, not treated as a failed send.
     // Gmail files its own copy of sent mail; a second one would show twice.

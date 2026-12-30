@@ -41,5 +41,6 @@ pub async fn save(account: &Account, password: &str) -> Result<(), String> {
 
 pub async fn forget(account: &Account) -> Result<(), String> {
     let keyring = oo7::Keyring::new().await.map_err(|e| e.to_string())?;
+    let _ = keyring.unlock().await;
     keyring.delete(&attributes(account)).await.map_err(|e| e.to_string())
 }
