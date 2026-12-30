@@ -330,10 +330,21 @@ const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
+            let existed = dir.exists();
             std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            if !existed || dir.file_name().and_then(|n| n.to_str()) == Some("hato") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Store { conn })
@@ -341,10 +352,39 @@ impl Store {
 
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Store { conn })
+    }
+
+    /// Runs `f` inside a SQLite transaction (`BEGIN IMMEDIATE` at top level,
+    /// or a `SAVEPOINT` if already inside a transaction), rolling back on error.
+    pub(crate) fn in_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let top = self.conn.is_autocommit();
+        if top {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT hato_nested")?;
+        }
+        match f() {
+            Ok(v) => {
+                if top {
+                    self.conn.execute_batch("COMMIT")?;
+                } else {
+                    self.conn.execute_batch("RELEASE SAVEPOINT hato_nested")?;
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if top {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                } else {
+                    let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT hato_nested; RELEASE SAVEPOINT hato_nested");
+                }
+                Err(e)
+            }
+        }
     }
 
     // ----- accounts -----
@@ -434,20 +474,27 @@ impl Store {
         let Some(account) = self.account(account_name)? else {
             return Err(Error::Other(format!("no account called \"{account_name}\"")));
         };
-        self.conn.execute(
-            "DELETE FROM message_fts WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
-            params![account.id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
-            params![account.id],
-        )?;
-        self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
-        self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
-        self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
-        self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
-        self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM undo_stash WHERE pending_id IN (SELECT id FROM pending WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
+            self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
+            self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM draft_gone WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
+            Ok(())
+        })
     }
 
     // ----- drafts -----
@@ -481,13 +528,32 @@ impl Store {
         self.drafts_where(account_name)
     }
 
-    pub(crate) fn draft_uploaded(&self, id: i64, remote_id: &str, as_saved_at: i64) -> Result<()> {
-        // Only if it has not been changed again in the meantime.
-        self.conn.execute(
-            "UPDATE draft SET remote_id=?2, dirty = CASE WHEN updated=?3 THEN 0 ELSE 1 END WHERE id=?1",
-            params![id, remote_id, as_saved_at],
-        )?;
-        Ok(())
+    /// Records a newly uploaded draft copy and queues any previous remote copy
+    /// for removal atomically, so an interrupted cleanup never leaks orphans.
+    pub(crate) fn draft_uploaded_replacing(
+        &self,
+        id: i64,
+        remote_id: &str,
+        as_saved_at: i64,
+        account_name: &str,
+        previous_remote_id: Option<&str>,
+    ) -> Result<()> {
+        self.in_transaction(|| {
+            // Only mark clean if it has not been changed again in the meantime.
+            self.conn.execute(
+                "UPDATE draft SET remote_id=?2, dirty = CASE WHEN updated=?3 THEN 0 ELSE 1 END WHERE id=?1",
+                params![id, remote_id, as_saved_at],
+            )?;
+            if let Some(old) = previous_remote_id {
+                if old != remote_id {
+                    self.conn.execute(
+                        "INSERT INTO draft_gone(account, message_id) VALUES (?1,?2)",
+                        params![account_name, old],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Message-IDs of draft copies to remove from the account's Drafts folder.
@@ -506,22 +572,24 @@ impl Store {
     }
 
     fn forget_draft(&self, id: i64, with_origin: bool) -> Result<()> {
-        let found: Option<(String, Option<String>, Option<String>)> = self
-            .conn
-            .query_row("SELECT account, remote_id, origin_id FROM draft WHERE id=?1", params![id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        if let Some((account, remote, origin)) = found {
-            for gone in [remote, if with_origin { origin } else { None }].into_iter().flatten() {
-                self.conn.execute(
-                    "INSERT INTO draft_gone(account, message_id) VALUES (?1,?2)",
-                    params![account, gone],
-                )?;
+        self.in_transaction(|| {
+            let found: Option<(String, Option<String>, Option<String>)> = self
+                .conn
+                .query_row("SELECT account, remote_id, origin_id FROM draft WHERE id=?1", params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((account, remote, origin)) = found {
+                for gone in [remote, if with_origin { origin } else { None }].into_iter().flatten() {
+                    self.conn.execute(
+                        "INSERT INTO draft_gone(account, message_id) VALUES (?1,?2)",
+                        params![account, gone],
+                    )?;
+                }
             }
-        }
-        self.conn.execute("DELETE FROM draft WHERE id=?1", params![id])?;
-        Ok(())
+            self.conn.execute("DELETE FROM draft WHERE id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     /// Removes a draft because its message has been sent. Its copies in the
@@ -648,11 +716,13 @@ impl Store {
     }
 
     pub(crate) fn clear_mailbox(&self, mailbox_id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
-        self.conn
-            .execute("DELETE FROM message_fts WHERE mailbox_id=?1", params![mailbox_id])?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn
+                .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
+            self.conn
+                .execute("DELETE FROM message_fts WHERE mailbox_id=?1", params![mailbox_id])?;
+            Ok(())
+        })
     }
 
     // ----- actions waiting for a connection -----
@@ -680,43 +750,42 @@ impl Store {
 
     /// Like `queue`, for a message in any folder.
     pub fn queue_in(&self, account: &Account, folder: &str, action: Action) -> Result<i64> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
-        let uid = match action {
-            Action::SetSeen { uid, .. }
-            | Action::SetFlagged { uid, .. }
-            | Action::Archive { uid }
-            | Action::Delete { uid } => uid,
-        };
-        let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
-            return Err(Error::Other(format!("message {uid} is not in {}", if folder == "INBOX" { "the inbox" } else { folder })));
-        };
-        let (kind, value) = match action {
-            Action::SetSeen { seen: v, .. } => {
-                self.set_flags(mailbox_id, uid, v, flagged)?;
-                ("seen", v)
-            }
-            Action::SetFlagged { flagged: v, .. } => {
-                self.set_flags(mailbox_id, uid, seen, v)?;
-                ("flagged", v)
-            }
-            Action::Archive { .. } => {
-                self.stash(mailbox_id, uid)?;
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            let uid = match action {
+                Action::SetSeen { uid, .. }
+                | Action::SetFlagged { uid, .. }
+                | Action::Archive { uid }
+                | Action::Delete { uid } => uid,
+            };
+            let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
+                return Err(Error::Other(format!(
+                    "message {uid} is not in {}",
+                    if folder == "INBOX" { "the inbox" } else { folder }
+                )));
+            };
+            let (kind, value, remove) = match action {
+                Action::SetSeen { seen: v, .. } => ("seen", v, false),
+                Action::SetFlagged { flagged: v, .. } => ("flagged", v, false),
+                Action::Archive { .. } => ("archive", true, true),
+                Action::Delete { .. } => ("delete", true, true),
+            };
+            let ticket = Self::new_ticket();
+            self.conn.execute(
+                "INSERT INTO pending(account_id, kind, uid, value, mailbox, token) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![account.id, kind, uid, value, folder, ticket],
+            )?;
+            let pending_id = self.conn.last_insert_rowid();
+            if remove {
+                self.stash(pending_id, mailbox_id, uid)?;
                 self.remove_message(mailbox_id, uid)?;
-                ("archive", true)
+            } else if kind == "seen" {
+                self.set_flags(mailbox_id, uid, value, flagged)?;
+            } else {
+                self.set_flags(mailbox_id, uid, seen, value)?;
             }
-            Action::Delete { .. } => {
-                self.stash(mailbox_id, uid)?;
-                self.remove_message(mailbox_id, uid)?;
-                ("delete", true)
-            }
-        };
-        let ticket = Self::new_ticket();
-        self.conn.execute(
-            "INSERT INTO pending(account_id, kind, uid, value, mailbox, token) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![account.id, kind, uid, value, folder, ticket],
-        )?;
-        self.claim_stash()?;
-        Ok(ticket)
+            Ok(ticket)
+        })
     }
 
     /// Moves a message to another folder: gone from `folder` locally at
@@ -725,41 +794,38 @@ impl Store {
         if folder == to {
             return Ok(0);
         }
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
-        if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
-            return Err(Error::Other(format!("message {uid} is not in {}", if folder == "INBOX" { "the inbox" } else { folder })));
-        }
-        self.stash(mailbox_id, uid)?;
-        self.remove_message(mailbox_id, uid)?;
-        let ticket = Self::new_ticket();
-        self.conn.execute(
-            "INSERT INTO pending(account_id, kind, uid, value, mailbox, target, token) VALUES (?1,'move',?2,1,?3,?4,?5)",
-            params![account.id, uid, folder, to, ticket],
-        )?;
-        self.claim_stash()?;
-        Ok(ticket)
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
+                return Err(Error::Other(format!(
+                    "message {uid} is not in {}",
+                    if folder == "INBOX" { "the inbox" } else { folder }
+                )));
+            }
+            let ticket = Self::new_ticket();
+            self.conn.execute(
+                "INSERT INTO pending(account_id, kind, uid, value, mailbox, target, token) VALUES (?1,'move',?2,1,?3,?4,?5)",
+                params![account.id, uid, folder, to, ticket],
+            )?;
+            let pending_id = self.conn.last_insert_rowid();
+            self.stash(pending_id, mailbox_id, uid)?;
+            self.remove_message(mailbox_id, uid)?;
+            Ok(ticket)
+        })
     }
 
     // ----- undo -----
 
     /// Keeps a copy of a message that is about to leave the local store, so
     /// the action can be undone until the server has carried it out.
-    fn stash(&self, mailbox_id: i64, uid: u32) -> Result<()> {
+    fn stash(&self, pending_id: i64, mailbox_id: i64, uid: u32) -> Result<()> {
         self.conn.execute(
             "INSERT INTO undo_stash
-             SELECT 0, mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size,
+             SELECT ?1, mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size,
                     message_id, thread_key, recipients, body_text, body_html, raw
-             FROM message WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid],
+             FROM message WHERE mailbox_id=?2 AND uid=?3",
+            params![pending_id, mailbox_id, uid],
         )?;
-        Ok(())
-    }
-
-    /// Ties the copy just kept to the action just queued.
-    fn claim_stash(&self) -> Result<()> {
-        let id = self.conn.last_insert_rowid();
-        self.conn
-            .execute("UPDATE undo_stash SET pending_id=?1 WHERE pending_id=0", params![id])?;
         Ok(())
     }
 
@@ -769,73 +835,76 @@ impl Store {
     /// reversed. Returns how many were taken back, which is fewer if a sync
     /// got there first.
     pub fn undo(&self, tickets: &[i64]) -> Result<u32> {
-        let mut st = self.conn.prepare(
-            "SELECT p.id, p.kind, p.uid, p.value, b.id FROM pending p
-             JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
-             WHERE p.token=?1",
-        )?;
-        let mut rows: Vec<(i64, String, u32, bool, i64)> = Vec::new();
-        // Newest first, so a message changed twice ends as it began.
-        for ticket in tickets.iter().rev() {
-            rows.extend(
-                st.query_map(params![ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
-            );
-        }
-        let mut undone = 0;
-        for (id, kind, uid, value, mailbox_id) in rows {
-            match kind.as_str() {
-                "seen" | "flagged" => {
-                    if let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) {
-                        if kind == "seen" {
-                            self.set_flags(mailbox_id, uid, !value, flagged)?;
-                        } else {
-                            self.set_flags(mailbox_id, uid, seen, !value)?;
+        self.in_transaction(|| {
+            let mut st = self.conn.prepare(
+                "SELECT p.id, p.kind, p.uid, p.value, b.id FROM pending p
+                 JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
+                 WHERE p.token=?1",
+            )?;
+            let mut rows: Vec<(i64, String, u32, bool, i64)> = Vec::new();
+            // Newest first, so a message changed twice ends as it began.
+            for ticket in tickets.iter().rev() {
+                rows.extend(
+                    st.query_map(params![ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                );
+            }
+            drop(st);
+            let mut undone = 0;
+            for (id, kind, uid, value, mailbox_id) in rows {
+                match kind.as_str() {
+                    "seen" | "flagged" => {
+                        if let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) {
+                            if kind == "seen" {
+                                self.set_flags(mailbox_id, uid, !value, flagged)?;
+                            } else {
+                                self.set_flags(mailbox_id, uid, seen, !value)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        let kept = self
+                            .conn
+                            .query_row(
+                                "SELECT subject, from_name, from_addr, date, seen, flagged, size, message_id,
+                                        thread_key, recipients, body_text, body_html, raw
+                                 FROM undo_stash WHERE pending_id=?1",
+                                params![id],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, i64>(3)?,
+                                        r.get::<_, bool>(4)?,
+                                        r.get::<_, bool>(5)?,
+                                        r.get::<_, u32>(6)?,
+                                        r.get::<_, Option<String>>(7)?,
+                                        r.get::<_, String>(8)?,
+                                        r.get::<_, Option<String>>(9)?,
+                                        r.get::<_, Option<String>>(10)?,
+                                        r.get::<_, Option<String>>(11)?,
+                                        r.get::<_, Option<Vec<u8>>>(12)?,
+                                    ))
+                                },
+                            )
+                            .optional()?;
+                        // Without the kept copy there is nothing to put back.
+                        let Some(k) = kept else { continue };
+                        self.insert_message(
+                            mailbox_id, uid, &k.0, &k.1, &k.2, k.3, k.4, k.5, k.6, k.7.as_deref(), &k.8,
+                            k.9.as_deref().unwrap_or(""),
+                        )?;
+                        if let Some(raw) = &k.12 {
+                            self.save_body(mailbox_id, uid, k.10.as_deref().unwrap_or(""), k.11.as_deref(), raw)?;
                         }
                     }
                 }
-                _ => {
-                    let kept = self
-                        .conn
-                        .query_row(
-                            "SELECT subject, from_name, from_addr, date, seen, flagged, size, message_id,
-                                    thread_key, recipients, body_text, body_html, raw
-                             FROM undo_stash WHERE pending_id=?1",
-                            params![id],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                    r.get::<_, bool>(4)?,
-                                    r.get::<_, bool>(5)?,
-                                    r.get::<_, u32>(6)?,
-                                    r.get::<_, Option<String>>(7)?,
-                                    r.get::<_, String>(8)?,
-                                    r.get::<_, Option<String>>(9)?,
-                                    r.get::<_, Option<String>>(10)?,
-                                    r.get::<_, Option<String>>(11)?,
-                                    r.get::<_, Option<Vec<u8>>>(12)?,
-                                ))
-                            },
-                        )
-                        .optional()?;
-                    // Without the kept copy there is nothing to put back.
-                    let Some(k) = kept else { continue };
-                    self.insert_message(
-                        mailbox_id, uid, &k.0, &k.1, &k.2, k.3, k.4, k.5, k.6, k.7.as_deref(), &k.8,
-                        k.9.as_deref().unwrap_or(""),
-                    )?;
-                    if let Some(raw) = &k.12 {
-                        self.save_body(mailbox_id, uid, k.10.as_deref().unwrap_or(""), k.11.as_deref(), raw)?;
-                    }
-                }
+                self.clear_pending(id)?;
+                undone += 1;
             }
-            self.clear_pending(id)?;
-            undone += 1;
-        }
-        Ok(undone)
+            Ok(undone)
+        })
     }
 
     /// Total unread across every account's inbox.
@@ -846,6 +915,29 @@ impl Store {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    /// Total flagged across every account's inbox.
+    pub fn flagged_total(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message m JOIN mailbox b ON b.id = m.mailbox_id
+             WHERE b.name='INBOX' AND m.flagged=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Unread inbox message count per account name.
+    pub fn account_unread_counts(&self) -> Result<std::collections::HashMap<String, u32>> {
+        let mut st = self.conn.prepare(
+            "SELECT a.name, COUNT(*) FROM message m
+             JOIN mailbox b ON b.id = m.mailbox_id
+             JOIN account a ON a.id = b.account_id
+             WHERE b.name='INBOX' AND m.seen=0
+             GROUP BY a.name",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?)
     }
 
     /// How many queued actions are waiting for the next sync.
@@ -882,9 +974,11 @@ impl Store {
     }
 
     pub(crate) fn clear_pending(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
-        self.conn.execute("DELETE FROM undo_stash WHERE pending_id=?1", params![id])?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
+            self.conn.execute("DELETE FROM undo_stash WHERE pending_id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     /// What the server said about a folder when it was last read in full,
@@ -915,13 +1009,15 @@ impl Store {
     /// Drops the actions queued for one folder, when its message numbers
     /// have become void.
     pub(crate) fn clear_pending_in(&self, account_id: i64, folder: &str) -> Result<u32> {
-        let n = self.conn.execute(
-            "DELETE FROM pending WHERE account_id=?1 AND mailbox=?2",
-            params![account_id, folder],
-        )? as u32;
-        self.conn
-            .execute("DELETE FROM undo_stash WHERE pending_id NOT IN (SELECT id FROM pending)", [])?;
-        Ok(n)
+        self.in_transaction(|| {
+            let n = self.conn.execute(
+                "DELETE FROM pending WHERE account_id=?1 AND mailbox=?2",
+                params![account_id, folder],
+            )? as u32;
+            self.conn
+                .execute("DELETE FROM undo_stash WHERE pending_id NOT IN (SELECT id FROM pending)", [])?;
+            Ok(n)
+        })
     }
 
     // ----- folders -----
@@ -973,15 +1069,21 @@ impl Store {
 
     /// Keeps a folder's local copy under its new name after a rename.
     pub(crate) fn rename_mailbox(&self, account_id: i64, from: &str, to: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2",
-            params![account_id, from, to],
-        )?;
-        self.conn.execute(
-            "UPDATE pending SET mailbox=?3 WHERE account_id=?1 AND mailbox=?2",
-            params![account_id, from, to],
-        )?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute(
+                "UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2",
+                params![account_id, from, to],
+            )?;
+            self.conn.execute(
+                "UPDATE pending SET mailbox=?3 WHERE account_id=?1 AND mailbox=?2",
+                params![account_id, from, to],
+            )?;
+            self.conn.execute(
+                "UPDATE pending SET target=?3 WHERE account_id=?1 AND target=?2",
+                params![account_id, from, to],
+            )?;
+            Ok(())
+        })
     }
 
     /// Queues the removal of everything in the Trash or Junk folder. From
@@ -992,48 +1094,55 @@ impl Store {
         if !matches!(role, Some(Role::Trash) | Some(Role::Junk)) {
             return Err(Error::Other("only the Trash and Junk folders can be emptied".into()));
         }
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
-        let uids = self.uids(mailbox_id)?;
-        for (uid, _, _) in &uids {
-            self.queue_in(account, folder, Action::Delete { uid: *uid })?;
-        }
-        Ok(uids.len() as u32)
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            let uids = self.uids(mailbox_id)?;
+            for (uid, _, _) in &uids {
+                self.queue_in(account, folder, Action::Delete { uid: *uid })?;
+            }
+            Ok(uids.len() as u32)
+        })
     }
 
     /// Marks everything in a folder read. Returns how many were unread.
     pub fn queue_all_seen(&self, account: &Account, folder: &str) -> Result<u32> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
-        let mut n = 0;
-        for (uid, seen, _) in self.uids(mailbox_id)? {
-            if !seen {
-                self.queue_in(account, folder, Action::SetSeen { uid, seen: true })?;
-                n += 1;
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            let mut n = 0;
+            for (uid, seen, _) in self.uids(mailbox_id)? {
+                if !seen {
+                    self.queue_in(account, folder, Action::SetSeen { uid, seen: true })?;
+                    n += 1;
+                }
             }
-        }
-        Ok(n)
+            Ok(n)
+        })
     }
 
     /// Records the folders the server has. Folders that are gone from the
     /// server are dropped here with their local copies.
     pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<()> {
-        for (name, role) in folders {
-            let id = self.mailbox_id(account_id, name)?;
-            self.conn.execute(
-                "UPDATE mailbox SET role=?2 WHERE id=?1",
-                params![id, role.as_str()],
-            )?;
-        }
-        let mut st = self.conn.prepare("SELECT id, name FROM mailbox WHERE account_id=?1")?;
-        let have: Vec<(i64, String)> = st
-            .query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (id, name) in have {
-            if name != "INBOX" && !folders.iter().any(|f| f.0 == name) {
-                self.clear_mailbox(id)?;
-                self.conn.execute("DELETE FROM mailbox WHERE id=?1", params![id])?;
+        self.in_transaction(|| {
+            for (name, role) in folders {
+                let id = self.mailbox_id(account_id, name)?;
+                self.conn.execute(
+                    "UPDATE mailbox SET role=?2 WHERE id=?1",
+                    params![id, role.as_str()],
+                )?;
             }
-        }
-        Ok(())
+            let mut st = self.conn.prepare("SELECT id, name FROM mailbox WHERE account_id=?1")?;
+            let have: Vec<(i64, String)> = st
+                .query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            for (id, name) in have {
+                if name != "INBOX" && !folders.iter().any(|f| f.0 == name) {
+                    self.clear_mailbox(id)?;
+                    self.conn.execute("DELETE FROM mailbox WHERE id=?1", params![id])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The account's folders as last seen on the server: the inbox first,
@@ -1187,19 +1296,35 @@ impl Store {
 
     /// Puts a message in the outbox, to be sent when there is a connection.
     pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n"), out.html],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        for (i, a) in out.attachments.iter().enumerate() {
+        self.in_transaction(|| {
             self.conn.execute(
-                "INSERT INTO outbox_file(outbox_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
-                params![id, i as i64, a.name, a.mime, a.data],
+                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n"), out.html],
             )?;
-        }
-        Ok(id)
+            let id = self.conn.last_insert_rowid();
+            for (i, a) in out.attachments.iter().enumerate() {
+                self.conn.execute(
+                    "INSERT INTO outbox_file(outbox_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, i as i64, a.name, a.mime, a.data],
+                )?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// Replaces an existing outbox item atomically with updated content and
+    /// attachments, clearing any previous refusal error.
+    pub fn replace_outgoing(&self, id: i64, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
+        self.in_transaction(|| {
+            self.remove_outgoing(id)?;
+            self.queue_outgoing(account_name, out, now)
+        })
+    }
+
+    /// How many messages are waiting in the outbox, without loading attachments.
+    pub fn outbox_count(&self) -> Result<u32> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
     /// Messages waiting to be sent, oldest first.
@@ -1247,9 +1372,11 @@ impl Store {
 
     /// Takes a message out of the outbox without sending it.
     pub fn remove_outgoing(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM outbox_file WHERE outbox_id=?1", params![id])?;
-        self.conn.execute("DELETE FROM outbox WHERE id=?1", params![id])?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute("DELETE FROM outbox_file WHERE outbox_id=?1", params![id])?;
+            self.conn.execute("DELETE FROM outbox WHERE id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     pub(crate) fn set_outgoing_error(&self, id: i64, error: &str) -> Result<()> {
@@ -1283,21 +1410,42 @@ impl Store {
         thread_key: &str,
         recipients: &str,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO message
-             (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients],
-        )?;
-        self.conn.execute(
-            "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid],
-        )?;
-        self.conn.execute(
-            "INSERT INTO message_fts(subject, sender, body, mailbox_id, uid) VALUES (?1,?2,'',?3,?4)",
-            params![subject, format!("{from_name} {from_addr}"), mailbox_id, uid],
-        )?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute(
+                "INSERT INTO message
+                 (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(mailbox_id, uid) DO UPDATE SET
+                   subject=excluded.subject,
+                   from_name=excluded.from_name,
+                   from_addr=excluded.from_addr,
+                   date=excluded.date,
+                   seen=excluded.seen,
+                   flagged=excluded.flagged,
+                   size=excluded.size,
+                   message_id=excluded.message_id,
+                   thread_key=excluded.thread_key,
+                   recipients=excluded.recipients",
+                params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients],
+            )?;
+            let existing_body: String = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(body_text, '') FROM message WHERE mailbox_id=?1 AND uid=?2",
+                    params![mailbox_id, uid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            self.conn.execute(
+                "INSERT INTO message_fts(subject, sender, body, mailbox_id, uid) VALUES (?1,?2,?3,?4,?5)",
+                params![subject, format!("{from_name} {from_addr}"), existing_body, mailbox_id, uid],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn set_flags(&self, mailbox_id: i64, uid: u32, seen: bool, flagged: bool) -> Result<()> {
@@ -1309,15 +1457,17 @@ impl Store {
     }
 
     pub(crate) fn remove_message(&self, mailbox_id: i64, uid: u32) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM message WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid],
-        )?;
-        self.conn.execute(
-            "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid],
-        )?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM message WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn save_body(
@@ -1328,15 +1478,17 @@ impl Store {
         html: Option<&str>,
         raw: &[u8],
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE message SET body_text=?3, body_html=?4, raw=?5 WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid, text, html, raw],
-        )?;
-        self.conn.execute(
-            "UPDATE message_fts SET body=?3 WHERE mailbox_id=?1 AND uid=?2",
-            params![mailbox_id, uid, text],
-        )?;
-        Ok(())
+        self.in_transaction(|| {
+            self.conn.execute(
+                "UPDATE message SET body_text=?3, body_html=?4, raw=?5 WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid, text, html, raw],
+            )?;
+            self.conn.execute(
+                "UPDATE message_fts SET body=?3 WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid, text],
+            )?;
+            Ok(())
+        })
     }
 
     /// One account's inbox, newest first. Works with no connection: it only
@@ -1354,6 +1506,24 @@ impl Store {
     pub fn all_inboxes(&self, limit: u32) -> Result<Vec<MessageSummary>> {
         let mut st = self.conn.prepare(&format!(
             "{SUMMARY} WHERE b.name='INBOX' ORDER BY m.date DESC, m.uid DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Unread messages across every account's inbox, newest first.
+    pub fn unread_inboxes(&self, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE b.name='INBOX' AND m.seen=0 ORDER BY m.date DESC, m.uid DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Flagged messages across every account's inbox, newest first.
+    pub fn flagged_inboxes(&self, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE b.name='INBOX' AND m.flagged=1 ORDER BY m.date DESC, m.uid DESC LIMIT ?1"
         ))?;
         let rows = st.query_map(params![limit], row_to_summary)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1701,7 +1871,10 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             Some(chosen) => chosen,
             None => {
                 let host = r.get::<_, String>(2)?.to_lowercase();
-                !(host.ends_with("gmail.com") || host.ends_with("googlemail.com"))
+                !(host == "gmail.com"
+                    || host.ends_with(".gmail.com")
+                    || host == "googlemail.com"
+                    || host.ends_with(".googlemail.com"))
             }
         },
     })

@@ -267,6 +267,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     };
     let attached: Rc<RefCell<Vec<Attachment>>> = Rc::new(RefCell::new(Vec::new()));
     let draft_id = Rc::new(Cell::new(0i64));
+    let outbox_id = Rc::new(Cell::new(0i64));
     // True when closing must always ask, because the text exists nowhere else.
     let mut unsaved = false;
     let mut in_reply_to = None;
@@ -349,6 +350,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             "Draft"
         }
         Start::Outbox(item) => {
+            outbox_id.set(item.id);
             pick_account(&item.account);
             to.set_text(&item.message.to.join(", "));
             cc.set_text(&item.message.cc.join(", "));
@@ -358,7 +360,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             references = item.message.references.clone();
             bcc.set_text(&item.message.bcc.join(", "));
             *attached.borrow_mut() = item.message.attachments.clone();
-            unsaved = true;
             "Message"
         }
     };
@@ -378,7 +379,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let rebuild_chips: Rc<dyn Fn()> = {
         let chips = chips.clone();
         let attached = attached.clone();
-        let again: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        type WeakRebuild = std::rc::Weak<dyn Fn()>;
+        let again: Rc<RefCell<Option<WeakRebuild>>> = Rc::new(RefCell::new(None));
         let again2 = again.clone();
         let f: Rc<dyn Fn()> = Rc::new(move || {
             chips.remove_all();
@@ -404,7 +406,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     // Rebuild once this click has been handled.
                     let again = again.clone();
                     glib::idle_add_local_once(move || {
-                        if let Some(f) = again.borrow().as_ref() {
+                        if let Some(f) = again.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
                             f();
                         }
                     });
@@ -414,7 +416,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             }
             chips.set_visible(!attached.borrow().is_empty());
         });
-        *again.borrow_mut() = Some(f.clone());
+        *again.borrow_mut() = Some(Rc::downgrade(&f));
         f
     };
     rebuild_chips();
@@ -484,9 +486,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 return glib::Propagation::Proceed;
             }
             let k = match key {
-                gtk::gdk::Key::b => 0,
-                gtk::gdk::Key::i => 1,
-                gtk::gdk::Key::u => 2,
+                gtk::gdk::Key::b | gtk::gdk::Key::B => 0,
+                gtk::gdk::Key::i | gtk::gdk::Key::I => 1,
+                gtk::gdk::Key::u | gtk::gdk::Key::U => 2,
                 _ => return glib::Propagation::Proceed,
             };
             apply_format(k);
@@ -541,7 +543,36 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             }
         })
     };
+    let build_outgoing: Rc<dyn Fn() -> Outgoing> = {
+        let (to, cc, bcc, subject, text) = (to.clone(), cc.clone(), bcc.clone(), subject.clone(), text.clone());
+        let format_tags = format_tags.clone();
+        let in_reply_to = in_reply_to.clone();
+        let references = references.clone();
+        let attached = attached.clone();
+        Rc::new(move || {
+            let split = |s: glib::GString| -> Vec<String> {
+                s.split([',', ';'])
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            };
+            let b = text.buffer();
+            Outgoing {
+                to: split(to.text()),
+                cc: split(cc.text()),
+                bcc: split(bcc.text()),
+                html: buffer_to_html(&b, &format_tags),
+                subject: subject.text().to_string(),
+                body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
+                in_reply_to: in_reply_to.clone(),
+                references: references.clone(),
+                attachments: attached.borrow().clone(),
+            }
+        })
+    };
     let initial = snapshot();
+    let initial_attachments: Vec<(String, usize)> =
+        attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
     let finished = Rc::new(Cell::new(false));
 
     {
@@ -549,17 +580,67 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         cancel.connect_clicked(move |_| window.close());
     }
     {
-        // Closing with changes asks whether to keep them as a draft.
+        // Closing with changes asks whether to keep them (in Outbox or Drafts).
         let ui = ui.clone();
         let snapshot = snapshot.clone();
+        let build_outgoing = build_outgoing.clone();
         let finished = finished.clone();
         let attached = attached.clone();
+        let outbox_id = outbox_id.clone();
         window.connect_close_request(move |window| {
             if finished.get() {
                 return glib::Propagation::Proceed;
             }
             let now = snapshot();
-            if now == initial && !unsaved {
+            let attachments_changed = attached
+                .borrow()
+                .iter()
+                .map(|a| (a.name.clone(), a.data.len()))
+                .ne(initial_attachments.iter().cloned());
+            let oid = outbox_id.get();
+            if oid != 0 {
+                if now == initial && !attachments_changed {
+                    return glib::Propagation::Proceed;
+                }
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Update Queued Message?")
+                    .body("This message is waiting in the Outbox to be sent when you are back online.")
+                    .default_response("update")
+                    .close_response("back")
+                    .build();
+                dialog.add_response("back", "Keep Writing");
+                dialog.add_response("remove", "Remove from Outbox");
+                dialog.add_response("update", "Update Outbox");
+                dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+                let ui = ui.clone();
+                let finished = finished.clone();
+                let window2 = window.clone();
+                let out = build_outgoing();
+                dialog.connect_response(None, move |_, response| {
+                    match response {
+                        "update" => {
+                            let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+                            match ui.store.replace_outgoing(oid, &now.account, &out, unix) {
+                                Ok(_) => ui.toast("Updated in Outbox"),
+                                Err(e) => ui.toast(&format!("The Outbox message could not be saved: {e}")),
+                            }
+                        }
+                        "remove" => {
+                            let _ = ui.store.remove_outgoing(oid);
+                            ui.toast("Removed from Outbox");
+                        }
+                        _ => return,
+                    }
+                    finished.set(true);
+                    window2.close();
+                    ui.rebuild_nav();
+                    ui.refresh();
+                });
+                dialog.present(Some(window));
+                return glib::Propagation::Stop;
+            }
+            if now == initial && !attachments_changed && !unsaved {
                 return glib::Propagation::Proceed;
             }
             let dialog = adw::AlertDialog::builder()
@@ -622,6 +703,16 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         .basename()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "attachment".into());
+                    let total: usize = attached.borrow().iter().map(|a| a.data.len()).sum();
+                    if let Ok(info) = file.query_info("standard::size", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
+                        let size = info.size();
+                        if size >= 0 && (size as u64).saturating_add(total as u64) > MAX_ATTACHED_BYTES as u64 {
+                            toasts.add_toast(adw::Toast::new(&format!(
+                                "{name} was not attached: files can add up to 25 MB"
+                            )));
+                            continue;
+                        }
+                    }
                     let data = match file.load_contents(gio::Cancellable::NONE) {
                         Ok((data, _)) => data.to_vec(),
                         Err(e) => {
@@ -629,8 +720,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             continue;
                         }
                     };
-                    let total: usize = attached.borrow().iter().map(|a| a.data.len()).sum();
-                    if total + data.len() > MAX_ATTACHED_BYTES {
+                    if total.saturating_add(data.len()) > MAX_ATTACHED_BYTES {
                         toasts.add_toast(adw::Toast::new(&format!(
                             "{name} was not attached: files can add up to 25 MB"
                         )));
@@ -650,30 +740,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let ui = ui.clone();
         let window = window.clone();
         let send_button = send.clone();
-        let (to, cc, text) = (to.clone(), cc.clone(), text.clone());
+        let build_outgoing = build_outgoing.clone();
+        let outbox_id = outbox_id.clone();
         send.connect_clicked(move |_| {
             let note = |msg: &str| toasts.add_toast(adw::Toast::new(msg));
-            let split = |s: glib::GString| -> Vec<String> {
-                s.split([',', ';'])
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            };
-            let out = Outgoing {
-                to: split(to.text()),
-                cc: split(cc.text()),
-                bcc: split(bcc.text()),
-                html: buffer_to_html(&text.buffer(), &format_tags),
-                subject: subject.text().to_string(),
-                body: {
-                    let b = text.buffer();
-                    b.text(&b.start_iter(), &b.end_iter(), false).to_string()
-                },
-                in_reply_to: in_reply_to.clone(),
-                references: references.clone(),
-                attachments: attached.borrow().clone(),
-            };
-            if out.to.is_empty() {
+            let out = build_outgoing();
+            if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
                 note("Add at least one recipient");
                 return;
             }
@@ -694,6 +766,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let snapshot = snapshot.clone();
             let finished = finished.clone();
             let draft_id = draft_id.clone();
+            let outbox_id = outbox_id.clone();
             let over: gtk::Widget = window.clone().upcast();
             ui.credential(&account.clone(), true, Some(over), move |secret| {
                 let Some(password) = secret else { return };
@@ -701,16 +774,27 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 send_button.set_label("Sending…");
                 let ui3 = ui2.clone();
                 let acct = account.clone();
+                let password_copy = password.clone();
                 let waiting = out.clone();
                 let as_draft = snapshot();
                 worker::run_plain(
                     move |rt| {
                         rt.block_on(send_message(&account, &password, &out))
                             .map(|r| r.saved_copy.is_ok())
-                            .map_err(|e| (matches!(e, hato_engine::Error::Connect(_)), crate::plain(&e)))
+                            .map_err(|e| {
+                                (
+                                    matches!(e, hato_engine::Error::Connect(_)),
+                                    matches!(e, hato_engine::Error::SignIn(_)),
+                                    crate::plain(&e),
+                                )
+                            })
                     },
                     move |result| match result {
                         Ok(Ok(saved)) => {
+                            ui3.save_verified_secret(&acct, &password_copy);
+                            if outbox_id.get() != 0 {
+                                let _ = ui3.store.remove_outgoing(outbox_id.get());
+                            }
                             // Sent: its draft copies go from the server too,
                             // including an original from another device.
                             let mut id = draft_id.get();
@@ -727,20 +811,32 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             });
                             finished.set(true);
                             window.close();
+                            ui3.rebuild_nav();
                             ui3.refresh();
                         }
-                        Ok(Err((true, _))) => {
+                        Ok(Err((true, _, _))) => {
                             // No connection: keep it in the Outbox and send it later.
                             let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
-                            match ui3.store.queue_outgoing(&acct.name, &waiting, unix) {
+                            let oid = outbox_id.get();
+                            let queued = if oid != 0 {
+                                ui3.store.replace_outgoing(oid, &acct.name, &waiting, unix)
+                            } else {
+                                ui3.store.queue_outgoing(&acct.name, &waiting, unix)
+                            };
+                            match queued {
                                 Ok(_) => {
-                                    if draft_id.get() != 0 {
-                                        let _ = ui3.store.draft_sent(draft_id.get());
+                                    let mut id = draft_id.get();
+                                    if id == 0 && as_draft.origin_id.is_some() {
+                                        id = ui3.store.save_draft(&as_draft, 0).unwrap_or(0);
+                                    }
+                                    if id != 0 {
+                                        let _ = ui3.store.draft_sent(id);
                                     }
                                     ui3.toast("No connection. The message is in the Outbox and will be sent when you are back online");
                                     finished.set(true);
                                     window.close();
                                     ui3.rebuild_nav();
+                                    ui3.refresh();
                                 }
                                 Err(e) => {
                                     send_button.set_sensitive(true);
@@ -749,9 +845,15 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                                 }
                             }
                         }
-                        Ok(Err((false, why))) | Err(why) => {
-                            // The password may have been wrong: ask again next time.
-                            ui3.passwords.borrow_mut().remove(&acct.name);
+                        Ok(Err((false, sign_in, why))) => {
+                            if sign_in {
+                                ui3.mark_sign_in_rejected(&acct);
+                            }
+                            send_button.set_sensitive(true);
+                            send_button.set_label("Send");
+                            toasts.add_toast(adw::Toast::new(&why));
+                        }
+                        Err(why) => {
                             send_button.set_sensitive(true);
                             send_button.set_label("Send");
                             toasts.add_toast(adw::Toast::new(&why));

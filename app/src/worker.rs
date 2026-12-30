@@ -5,11 +5,17 @@
 use hato_engine::Store;
 use std::path::PathBuf;
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())
+fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 /// Runs `work` on a background thread, then calls `done` with the result on
@@ -22,7 +28,7 @@ where
 {
     let (tx, rx) = futures_channel::oneshot::channel::<Result<T, String>>();
     std::thread::spawn(move || {
-        let _ = tx.send(runtime().map(|rt| work(&rt)));
+        let _ = tx.send(runtime().map(work));
     });
     gtk::glib::spawn_future_local(async move {
         match rx.await {

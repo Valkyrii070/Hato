@@ -133,14 +133,15 @@ async fn the_outbox_holds_mail_until_the_server_can_be_reached() {
     let r = flush_outbox(&store, &online, TEST_PASSWORD).await.unwrap();
     assert_eq!((r.sent, r.refused, r.waiting), (2, 0, 0));
     assert!(store.outbox().unwrap().is_empty());
-    let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 2);
-    assert!(sent[0].data.contains("Subject: Later") && sent[0].data.contains("a.bin"));
-    assert_eq!(sent[0].recipients.len(), 3);
-    assert!(sent[1].data.contains("Subject: Second"), "oldest first");
+    {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].data.contains("Subject: Later") && sent[0].data.contains("a.bin"));
+        assert_eq!(sent[0].recipients.len(), 3);
+        assert!(sent[1].data.contains("Subject: Second"), "oldest first");
+    }
 
     // A message that can never be sent stays, with the reason.
-    drop(sent);
     store.queue_outgoing("test", &Outgoing { to: vec!["not an address".into()], ..Outgoing::default() }, 102).unwrap();
     let r = flush_outbox(&store, &online, TEST_PASSWORD).await.unwrap();
     assert_eq!((r.sent, r.refused, r.waiting), (0, 1, 0));
