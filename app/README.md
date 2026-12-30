@@ -102,7 +102,8 @@ and are queued for the server, so they work offline.
 ## What is not built yet
 
 - More formatting when writing: lists, links, colours, pictures. Formatting
-  is not kept when a message is saved as a draft or waits in the Outbox.
+  is not kept when a message is saved as a draft, or taken back out of the
+  Outbox to be changed. A message left to wait in the Outbox keeps it.
 - Files attached to a draft are not kept when the draft is saved here.
 - Undo for sending.
 - Selecting several conversations at once.
