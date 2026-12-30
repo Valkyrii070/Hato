@@ -32,7 +32,12 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
   browser.
 - Attachments are listed under the sender and can be saved.
 - A large message that sync left for later is downloaded when you open it.
-- Search as you type, across all accounts.
+- Search as you type, across all accounts. Narrow it with `from:`, `to:`,
+  `subject:`, `is:unread` or `is:flagged`.
+- The three-dot menu above the list has Mark All as Read, New, Rename and
+  Delete Folder, and Empty Trash or Junk.
+- Pictures that are part of a message show without loading anything from
+  the internet. The line under the sender shows who it was sent to.
 - Narrow windows: the mailboxes slide over, then the list and the message
   take turns with a back button.
 
@@ -53,7 +58,11 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
   at the next check. The Outbox appears in the sidebar while something is
   waiting; opening a waiting message takes it back out to change it.
 - Closing a message you have changed asks whether to save it as a draft.
-  Drafts are kept on this computer and reopen from the Drafts mailbox.
+  Drafts reopen from the Drafts mailbox, and are copied to the account's
+  Drafts folder at the next check, so they show on your phone too.
+- Drafts started on another device appear in the Drafts mailbox and open in
+  the compose window with their attached files.
+- Bcc. Replies go to the Reply-To address when the sender set one.
 
 ![Reply window](screenshots/reply.png)
 
@@ -88,11 +97,10 @@ and are queued for the server, so they work offline.
 
 ## What is not built yet
 
-- Drafts on the server: drafts stay on this computer.
 - Formatting when writing: messages are sent as plain text.
-- Creating, renaming and deleting folders, emptying the Trash and marking a
-  whole folder read: the engine can do these, the window has no buttons for
-  them yet.
+- Files attached to a draft are not kept when the draft is saved here.
+- Undo for archive, delete and send.
+- Selecting several conversations at once.
 - Changing the signature when you switch the From account in a message
   already open.
 - Printing, and keyboard shortcuts beyond Ctrl+comma for Preferences.
@@ -115,6 +123,9 @@ clicks and typing:
   message, address suggestions, a signature, sending with the outgoing
   server unreachable and the message going out once it was back, and a new
   message appearing by itself seconds after the server received it.
+- A draft placed on the test server as if written on a phone: it was listed,
+  opened with its attachment, and sent. Mark All as Read and New Folder were
+  run from the menu.
 - With 1200 extra messages on the test server: the newest thousand came in,
   Load Older Mail brought in the rest, and deleting from the Trash asked
   first.

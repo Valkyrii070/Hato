@@ -98,12 +98,30 @@ Stage 6, hardening for real servers:
 - Folder names outside plain ASCII are read and written in the server's
   spelling (modified UTF-7), and shown readable (`Folder::display`).
 
+Stage 7, closing the gap with established mail programs:
+
+- Drafts on the server. Drafts are saved locally first; each sync uploads
+  the changed ones to the account's Drafts folder as one copy each, and
+  removes copies of drafts that were sent or discarded. Drafts started on
+  another device are listed (`server_drafts`) and can be opened and
+  finished here (`draft_from_message`). An original from another device is
+  only removed once the message is sent, because the copy made here does
+  not carry attached files.
+- Unread and total counts for folders that have never been opened, asked
+  of the server at each sync without downloading the folder.
+- Bcc. Replies honour Reply-To. Gmail accounts do not get a second copy of
+  sent mail (Gmail files its own); this can be set per account.
+- Pictures that travel inside a message are put in place for display
+  (`html_with_inline_images`), with nothing fetched.
+- Search can be narrowed with `from:`, `to:`, `subject:`, `is:unread`,
+  `is:read` and `is:flagged`.
+
 The engine never writes a password or token to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 35 tests). They run on this computer only and use a
+  the tests (`cargo test`, 43 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -179,11 +197,11 @@ GNOME keyring comes with the app.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
-  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`,
+  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`, `tests/drafts.rs`, `tests/parity.rs`,
   `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
-A first run against a real mail server. After that: drafts kept on the
-server, unread counts for folders that have not been opened yet, and
-fetching only what changed since the last sync where the server can say.
+A first run against a real mail server. After that: fetching only what
+changed since the last sync where the server can say (CONDSTORE), writing
+formatted mail, undo for the last action, and IMAP on port 143 with STARTTLS.

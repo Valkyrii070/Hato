@@ -51,7 +51,10 @@ async fn main() {
         let mut lunch = common::message(uid + 1, "\\Seen", "You <you@example.test>", "Thursday works", "Tue, 15 Dec 2026 09:00:00 +0000", "Noon at the usual place?");
         lunch.raw = String::from_utf8(lunch.raw).unwrap().replace("To: You <you@example.test>", "To: jonas@example.test").into_bytes();
         s.folder_mut("Sent Messages").messages.push(lunch);
-        s.next_uid = uid + 2;
+        // A draft started on a phone, with a file attached.
+        let phone = "From: You <you@example.test>\r\nTo: ingrid@example.test\r\nSubject: Packing list\r\nDate: Tue, 22 Dec 2026 07:30:00 +0000\r\nMessage-ID: <phone-draft-1@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"d1\"\r\n\r\n--d1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nStarted on my phone: boots, torch,\r\n--d1\r\nContent-Type: text/plain; name=\"list.txt\"\r\nContent-Disposition: attachment; filename=\"list.txt\"\r\n\r\nBoots\r\n--d1--\r\n";
+        s.folder_mut("Drafts").messages.push(common::Msg { uid: uid + 2, flags: vec!["\\Draft".into(), "\\Seen".into()], raw: phone.as_bytes().to_vec() });
+        s.next_uid = uid + 3;
     }
     let (smtp, outbox) = common::start_smtp().await;
     println!("Test servers are running. Password: {}", common::TEST_PASSWORD);

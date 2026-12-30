@@ -16,7 +16,8 @@ pub enum Start {
     Reply(MessageSummary),
     ReplyAll(MessageSummary),
     Forward(MessageSummary),
-    Draft(Draft),
+    /// A draft, with any files that came with it from another device.
+    Draft(Draft, Vec<Attachment>),
     /// A message taken back out of the Outbox to be changed.
     Outbox(OutboxItem),
 }
@@ -173,6 +174,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     let to = adw::EntryRow::builder().title("To").build();
     let cc = adw::EntryRow::builder().title("Cc").build();
+    let bcc = adw::EntryRow::builder().title("Bcc").build();
     let subject = adw::EntryRow::builder().title("Subject").build();
     let fields = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -181,6 +183,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     fields.append(&from);
     fields.append(&to);
     fields.append(&cc);
+    fields.append(&bcc);
     fields.append(&subject);
 
     let text = gtk::TextView::builder()
@@ -220,6 +223,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let mut in_reply_to = None;
     // The conversation's history, so a long exchange stays together.
     let mut references: Vec<String> = Vec::new();
+    // For a draft started on another device: that original's id.
+    let mut origin: Option<String> = None;
     let mut cursor_at_top = false;
     let title = match &start {
         Start::New => {
@@ -278,7 +283,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             }
             "Forward"
         }
-        Start::Draft(d) => {
+        Start::Draft(d, files) => {
+            bcc.set_text(&d.bcc);
+            origin = d.origin_id.clone();
+            *attached.borrow_mut() = files.clone();
+            // A draft from another device exists nowhere here yet.
+            unsaved = d.id == 0 && !files.is_empty();
             draft_id.set(d.id);
             pick_account(&d.account);
             to.set_text(&d.to);
@@ -297,6 +307,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             text.buffer().set_text(&item.message.body);
             in_reply_to = item.message.in_reply_to.clone();
             references = item.message.references.clone();
+            bcc.set_text(&item.message.bcc.join(", "));
             *attached.borrow_mut() = item.message.attachments.clone();
             unsaved = true;
             "Message"
@@ -402,10 +413,13 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
     suggest_addresses(ui, &to);
     suggest_addresses(ui, &cc);
+    suggest_addresses(ui, &bcc);
 
     // What the window holds now, as a draft.
     let snapshot: Rc<dyn Fn() -> Draft> = {
         let (from, to, cc, subject, text) = (from.clone(), to.clone(), cc.clone(), subject.clone(), text.clone());
+        let bcc = bcc.clone();
+        let origin = origin.clone();
         let accounts = accounts.clone();
         let draft_id = draft_id.clone();
         let in_reply_to = in_reply_to.clone();
@@ -417,6 +431,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 account: accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default(),
                 to: to.text().to_string(),
                 cc: cc.text().to_string(),
+                bcc: bcc.text().to_string(),
+                remote_id: None,
+                origin_id: origin.clone(),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
                 in_reply_to: in_reply_to.clone(),
@@ -546,6 +563,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let out = Outgoing {
                 to: split(to.text()),
                 cc: split(cc.text()),
+                bcc: split(bcc.text()),
                 subject: subject.text().to_string(),
                 body: {
                     let b = text.buffer();
@@ -573,6 +591,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let window = window.clone();
             let toasts = toasts.clone();
             let send_button = send_button.clone();
+            let snapshot = snapshot.clone();
             let finished = finished.clone();
             let draft_id = draft_id.clone();
             let over: gtk::Widget = window.clone().upcast();
@@ -583,6 +602,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let ui3 = ui2.clone();
                 let acct = account.clone();
                 let waiting = out.clone();
+                let as_draft = snapshot();
                 worker::run_plain(
                     move |rt| {
                         rt.block_on(send_message(&account, &password, &out))
@@ -591,8 +611,14 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     },
                     move |result| match result {
                         Ok(Ok(saved)) => {
-                            if draft_id.get() != 0 {
-                                let _ = ui3.store.delete_draft(draft_id.get());
+                            // Sent: its draft copies go from the server too,
+                            // including an original from another device.
+                            let mut id = draft_id.get();
+                            if id == 0 && as_draft.origin_id.is_some() {
+                                id = ui3.store.save_draft(&as_draft, 0).unwrap_or(0);
+                            }
+                            if id != 0 {
+                                let _ = ui3.store.draft_sent(id);
                             }
                             ui3.toast(if saved {
                                 "Message sent"
@@ -609,7 +635,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             match ui3.store.queue_outgoing(&acct.name, &waiting, unix) {
                                 Ok(_) => {
                                     if draft_id.get() != 0 {
-                                        let _ = ui3.store.delete_draft(draft_id.get());
+                                        let _ = ui3.store.draft_sent(draft_id.get());
                                     }
                                     ui3.toast("No connection. The message is in the Outbox and will be sent when you are back online");
                                     finished.set(true);

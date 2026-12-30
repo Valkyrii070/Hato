@@ -71,6 +71,7 @@ pub(crate) struct Ui {
     messages: RefCell<Vec<MessageSummary>>,
     groups: RefCell<Vec<Group>>,
     drafts: RefCell<Vec<Draft>>,
+    server_drafts: RefCell<Vec<MessageSummary>>,
     outbox: RefCell<Vec<OutboxItem>>,
     /// The folder the open conversation was opened from.
     thread_base: RefCell<String>,
@@ -749,6 +750,19 @@ impl Ui {
                 self.list.append(&self.draft_row(d, &now));
             }
             *self.drafts.borrow_mut() = drafts;
+            // Then the drafts started on other devices.
+            let elsewhere = self.drafts_elsewhere();
+            for m in &elsewhere {
+                let d = Draft {
+                    to: m.to.clone(),
+                    subject: m.subject.clone(),
+                    body: if m.preview.is_empty() { "Started on another device".to_string() } else { m.preview.clone() },
+                    updated: m.date,
+                    ..Draft::default()
+                };
+                self.list.append(&self.draft_row(&d, &now));
+            }
+            *self.server_drafts.borrow_mut() = elsewhere;
             self.outbox.borrow_mut().clear();
             self.messages.borrow_mut().clear();
             self.groups.borrow_mut().clear();
@@ -867,12 +881,205 @@ impl Ui {
         );
     }
 
+    /// Drafts in the accounts' Drafts folders that were started elsewhere.
+    fn drafts_elsewhere(&self) -> Vec<MessageSummary> {
+        let mut all: Vec<MessageSummary> = self
+            .store
+            .accounts()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|a| self.store.server_drafts(a).unwrap_or_default())
+            .collect();
+        all.sort_by_key(|m| std::cmp::Reverse(m.date));
+        all
+    }
+
+    /// The folder the list is showing, when it is a single one.
+    fn folder_in_view(&self) -> Option<(Account, hato_engine::Folder)> {
+        let (name, folder) = match &*self.view.borrow() {
+            View::Account(name) => (name.clone(), "INBOX".to_string()),
+            View::Folder(name, folder) => (name.clone(), folder.clone()),
+            _ => return None,
+        };
+        let account = self.store.account(&name).ok().flatten()?;
+        let found = self.store.folders(&account).ok()?.into_iter().find(|f| f.name == folder)?;
+        Some((account, found))
+    }
+
+    fn mark_all_read(self: &Rc<Self>) {
+        let targets: Vec<(Account, String)> = match self.folder_in_view() {
+            Some((a, f)) => vec![(a, f.name)],
+            None if matches!(*self.view.borrow(), View::AllInboxes | View::Unread) => self
+                .store
+                .accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a, "INBOX".to_string()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let n: u32 = targets.iter().map(|(a, f)| self.store.queue_all_seen(a, f).unwrap_or(0)).sum();
+        self.refresh();
+        self.toast(&match n {
+            0 => "Everything here is already read".to_string(),
+            1 => "1 message marked as read".to_string(),
+            n => format!("{n} messages marked as read"),
+        });
+    }
+
+    fn empty_folder(self: &Rc<Self>) {
+        let Some((account, folder)) = self.folder_in_view().filter(|(_, f)| matches!(f.role, Role::Trash | Role::Junk)) else {
+            self.toast("Open the Trash or Junk folder first");
+            return;
+        };
+        let trash = folder.role == Role::Trash;
+        let ask = adw::AlertDialog::builder()
+            .heading(if trash { "Empty the Trash?" } else { "Empty Junk?" })
+            .body(if trash {
+                "Everything in it is deleted from the mail server for good."
+            } else {
+                "Everything in it is moved to the Trash."
+            })
+            .default_response("cancel")
+            .close_response("cancel")
+            .build();
+        ask.add_response("cancel", "Cancel");
+        ask.add_response("empty", "Empty");
+        ask.set_response_appearance("empty", adw::ResponseAppearance::Destructive);
+        let ui = self.clone();
+        ask.connect_response(None, move |_, response| {
+            if response != "empty" {
+                return;
+            }
+            match ui.store.queue_empty(&account, &folder.name) {
+                Ok(n) => {
+                    *ui.current.borrow_mut() = None;
+                    ui.refresh();
+                    ui.toast(&format!("{n} messages removed"));
+                }
+                Err(e) => ui.toast(&e.to_string()),
+            }
+        });
+        ask.present(Some(&self.window));
+    }
+
+    /// Asks for a folder name, then calls `then` with it.
+    fn ask_name(self: &Rc<Self>, heading: &str, start: &str, ok: &str, then: impl Fn(String) + 'static) {
+        let entry = gtk::Entry::builder().text(start).activates_default(true).build();
+        entry.update_property(&[gtk::accessible::Property::Label("Folder name")]);
+        let ask = adw::AlertDialog::builder()
+            .heading(heading)
+            .extra_child(&entry)
+            .default_response("ok")
+            .close_response("cancel")
+            .build();
+        ask.add_response("cancel", "Cancel");
+        ask.add_response("ok", ok);
+        ask.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        ask.set_focus(Some(&entry));
+        ask.connect_response(None, move |_, response| {
+            let name = entry.text().trim().to_string();
+            if response == "ok" && !name.is_empty() {
+                then(name);
+            }
+        });
+        ask.present(Some(&self.window));
+    }
+
+    /// Runs a change to the account's folders on the server, then shows it.
+    fn change_folders<W>(self: &Rc<Self>, account: Account, done: &'static str, work: W)
+    where
+        W: FnOnce(&Store, &tokio::runtime::Runtime, &Account, &str) -> hato_engine::Result<()> + Send + 'static,
+    {
+        let Some(db) = self.db.clone() else {
+            self.toast("The sample mail has no folders to change");
+            return;
+        };
+        let ui = self.clone();
+        self.credential(&account.clone(), true, None, move |secret| {
+            let Some(secret) = secret else { return };
+            let ui2 = ui.clone();
+            worker::run(
+                db,
+                move |store, rt| work(store, rt, &account, &secret).map_err(|e| plain(&e)),
+                move |result| match result {
+                    Ok(Ok(())) => {
+                        ui2.rebuild_nav();
+                        ui2.toast(done);
+                    }
+                    Ok(Err(why)) | Err(why) => ui2.toast(&why),
+                },
+            );
+        });
+    }
+
+    fn new_folder(self: &Rc<Self>) {
+        let accounts = self.store.accounts().unwrap_or_default();
+        let account = match (self.folder_in_view(), accounts.len()) {
+            (Some((a, _)), _) => a,
+            (None, 1) => accounts[0].clone(),
+            _ => {
+                self.toast("Choose an account in the sidebar first");
+                return;
+            }
+        };
+        let ui = self.clone();
+        self.ask_name(&format!("New Folder in {}", account.name), "", "Create", move |name| {
+            ui.change_folders(account.clone(), "Folder created", move |store, rt, a, secret| {
+                rt.block_on(hato_engine::create_folder(store, a, secret, &name))
+            });
+        });
+    }
+
+    fn rename_folder(self: &Rc<Self>) {
+        let Some((account, folder)) = self.folder_in_view().filter(|(_, f)| f.role == Role::Other) else {
+            self.toast("Open one of your own folders first");
+            return;
+        };
+        let ui = self.clone();
+        self.ask_name("Rename Folder", &folder.display, "Rename", move |name| {
+            let from = folder.name.clone();
+            *ui.view.borrow_mut() = View::Account(account.name.clone());
+            ui.change_folders(account.clone(), "Folder renamed", move |store, rt, a, secret| {
+                rt.block_on(hato_engine::rename_folder(store, a, secret, &from, &name))
+            });
+        });
+    }
+
+    fn delete_folder(self: &Rc<Self>) {
+        let Some((account, folder)) = self.folder_in_view().filter(|(_, f)| f.role == Role::Other) else {
+            self.toast("Open one of your own folders first");
+            return;
+        };
+        let ask = adw::AlertDialog::builder()
+            .heading(format!("Delete {}?", folder.display))
+            .body("The folder and all the mail in it are deleted from the mail server for good.")
+            .default_response("cancel")
+            .close_response("cancel")
+            .build();
+        ask.add_response("cancel", "Cancel");
+        ask.add_response("delete", "Delete");
+        ask.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        let ui = self.clone();
+        ask.connect_response(None, move |_, response| {
+            if response != "delete" {
+                return;
+            }
+            let name = folder.name.clone();
+            *ui.view.borrow_mut() = View::Account(account.name.clone());
+            ui.change_folders(account.clone(), "Folder deleted", move |store, rt, a, secret| {
+                rt.block_on(hato_engine::delete_folder(store, a, secret, &name))
+            });
+        });
+        ask.present(Some(&self.window));
+    }
+
     fn update_titles(&self) {
         self.older_button
             .set_visible(self.search.borrow().trim().is_empty() && !self.partial_folders().is_empty());
         let unread_total = self.store.unread_total().unwrap_or(0);
         let all = self.store.all_inboxes(5000).unwrap_or_default();
-        let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0);
+        let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0) + self.drafts_elsewhere().len();
         let waiting = self.store.outbox().map(|d| d.len()).unwrap_or(0);
         for (view, label) in self.nav_counts.borrow().iter() {
             let n = match view {
@@ -1061,7 +1268,11 @@ impl Ui {
         self.subject.set_label(&m.subject);
         self.avatar.set_text(Some(who(&m)));
         self.from.set_label(who(&m));
-        self.meta.set_label(&format!("{}  ·  {}", m.from_addr, long_date(m.date)));
+        self.meta.set_label(&if m.to.is_empty() {
+            format!("{}  ·  {}", m.from_addr, long_date(m.date))
+        } else {
+            format!("{}  ·  {}\nTo: {}", m.from_addr, long_date(m.date), m.to)
+        });
         self.set_flag_icon(m.flagged);
         self.pictures_allowed.set(self.settings.borrow().remote_images);
 
@@ -1131,9 +1342,11 @@ impl Ui {
 
     fn show_body(&self, body: Option<MessageBody>) {
         match body {
-            Some(MessageBody { html: Some(html), .. }) if !html.trim().is_empty() => {
+            Some(MessageBody { html: Some(html), raw, .. }) if !html.trim().is_empty() => {
                 let allowed = self.pictures_allowed.get();
                 self.pictures_bar.set_visible(!allowed && has_remote_pictures(&html));
+                // Pictures that travel inside the message are put in place.
+                let html = hato_engine::html_with_inline_images(&raw, &html);
                 self.web.load_html(&safe_page(&html, allowed), None);
                 self.body_stack.set_visible_child_name("html");
             }
@@ -1484,6 +1697,23 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list_header.pack_start(&sidebar_toggle);
     let sync_button = icon_button("view-refresh-symbolic", "Check for Mail");
     list_header.pack_end(&sync_button);
+    let list_menu = gio::Menu::new();
+    list_menu.append(Some("Mark All as Read"), Some("win.mark-all-read"));
+    let folder_menu = gio::Menu::new();
+    folder_menu.append(Some("New Folder…"), Some("win.new-folder"));
+    folder_menu.append(Some("Rename Folder…"), Some("win.rename-folder"));
+    folder_menu.append(Some("Delete Folder…"), Some("win.delete-folder"));
+    list_menu.append_section(None, &folder_menu);
+    let empty_menu = gio::Menu::new();
+    empty_menu.append(Some("Empty Trash or Junk…"), Some("win.empty-folder"));
+    list_menu.append_section(None, &empty_menu);
+    list_header.pack_end(
+        &gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Mailbox Actions")
+            .menu_model(&list_menu)
+            .build(),
+    );
 
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search mail")
@@ -1741,6 +1971,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         messages: RefCell::new(Vec::new()),
         groups: RefCell::new(Vec::new()),
         drafts: RefCell::new(Vec::new()),
+        server_drafts: RefCell::new(Vec::new()),
         outbox: RefCell::new(Vec::new()),
         thread_base: RefCell::new(String::from("INBOX")),
         confirmed_forever: Cell::new(false),
@@ -1828,10 +2059,29 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             }
             if *ui.view.borrow() == View::Drafts {
                 // A draft opens in the compose window.
-                let draft = ui.drafts.borrow().get(row.index() as usize).cloned();
+                let at = row.index() as usize;
+                let local = ui.drafts.borrow().len();
+                let draft = ui.drafts.borrow().get(at).cloned();
+                let elsewhere = at.checked_sub(local).and_then(|i| ui.server_drafts.borrow().get(i).cloned());
                 list.unselect_all();
                 if let Some(d) = draft {
-                    compose::open(&ui, compose::Start::Draft(d));
+                    compose::open(&ui, compose::Start::Draft(d, Vec::new()));
+                } else if let Some(m) = elsewhere {
+                    // Started on another device: open it with its files.
+                    match ui.body_of(&m) {
+                        Some(body) => {
+                            let files = hato_engine::attachments(&body.raw)
+                                .into_iter()
+                                .filter_map(|info| {
+                                    hato_engine::attachment_data(&body.raw, info.index).map(|data| {
+                                        hato_engine::Attachment { name: info.name, mime: info.mime, data }
+                                    })
+                                })
+                                .collect();
+                            compose::open(&ui, compose::Start::Draft(hato_engine::draft_from_message(&m, &body), files));
+                        }
+                        None => ui.toast("This draft has not been downloaded yet. Check for mail, then open it again"),
+                    }
                 }
                 return;
             }
@@ -1973,6 +2223,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     add_action("add-account", |ui| accounts::open_add(ui));
     add_action("preferences", |ui| accounts::open_preferences(ui));
     add_action("about", |ui| ui.about());
+    add_action("mark-all-read", |ui| ui.mark_all_read());
+    add_action("empty-folder", |ui| ui.empty_folder());
+    add_action("new-folder", |ui| ui.new_folder());
+    add_action("rename-folder", |ui| ui.rename_folder());
+    add_action("delete-folder", |ui| ui.delete_folder());
     {
         let show = gio::SimpleAction::new("show", None);
         let window = window.clone();
