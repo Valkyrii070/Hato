@@ -1,8 +1,13 @@
 //! Talking to the mail server and keeping the local store in step with it.
 
 use crate::error::{Error, Result};
-use crate::store::{is_loopback, Account, Action, MessageBody, Pending, Role, Security, Store};
-use async_imap::types::{Flag, NameAttribute};
+use crate::store::{is_loopback, Account, Action, MessageBody, Pending, RemoteAttachment, Role, Security, Store};
+use async_imap::imap_proto::{
+    BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure, ContentEncoding, Response, SectionPath,
+};
+use async_imap::types::{Flag, NameAttribute, UnsolicitedResponse};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine;
 use futures::TryStreamExt;
 use mail_parser::{HeaderValue, MessageParser};
 use std::collections::HashMap;
@@ -140,6 +145,7 @@ struct PoolKey {
 struct PooledSession {
     session: Session<ImapStream>,
     last_used: Instant,
+    qresync_enabled: bool,
 }
 
 fn secret_fingerprint(host: &str, username: &str, secret: &str) -> (u64, u64) {
@@ -179,20 +185,20 @@ fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSession>>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn take_pooled(key: &PoolKey) -> Option<Session<ImapStream>> {
+fn take_pooled(key: &PoolKey) -> Option<(Session<ImapStream>, bool)> {
     let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let list = pool.get_mut(key)?;
     while let Some(entry) = list.pop() {
         if now.duration_since(entry.last_used) <= POOL_IDLE_TTL {
-            return Some(entry.session);
+            return Some((entry.session, entry.qresync_enabled));
         }
     }
     pool.remove(key);
     None
 }
 
-fn return_session(key: PoolKey, session: Session<ImapStream>) {
+fn return_session(key: PoolKey, session: Session<ImapStream>, qresync_enabled: bool) {
     let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     // Prune expired sessions across all keys so finished test runtimes don't linger.
@@ -204,7 +210,11 @@ fn return_session(key: PoolKey, session: Session<ImapStream>) {
     if list.len() >= MAX_IDLE_PER_KEY {
         list.remove(0);
     }
-    list.push(PooledSession { session, last_used: now });
+    list.push(PooledSession {
+        session,
+        last_used: now,
+        qresync_enabled,
+    });
 }
 
 /// Drops any idle pooled IMAP sessions for `account` (for example after
@@ -222,38 +232,46 @@ pub fn close_all_pooled_sessions() {
     pool.clear();
 }
 
-async fn connect_fresh_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>)> {
+async fn connect_fresh_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>, bool)> {
     let key = pool_key(account, password);
     let connect = async {
-        match account.security {
+        let mut session = match account.security {
             Security::Tls => {
                 let s = tls_stream(account).await?;
-                sign_in(ImapStream::Tls(Box::new(s)), account, password).await
+                sign_in(ImapStream::Tls(Box::new(s)), account, password).await?
             }
             Security::StartTls => {
                 let s = starttls_stream(account).await?;
                 // Greeting already read before STARTTLS.
-                sign_in_client(async_imap::Client::new(ImapStream::Tls(Box::new(s))), account, password).await
+                sign_in_client(async_imap::Client::new(ImapStream::Tls(Box::new(s))), account, password).await?
             }
             Security::PlainLocalOnly => {
                 let s = plain_stream(account).await?;
-                sign_in(ImapStream::Plain(s), account, password).await
+                sign_in(ImapStream::Plain(s), account, password).await?
             }
-        }
+        };
+        // RFC 5161: ENABLE is only valid in the Authenticated state (before SELECT).
+        let qresync_enabled = match session.capabilities().await {
+            Ok(caps) if caps.has_str("QRESYNC") => {
+                session.run_command_and_check_ok("ENABLE QRESYNC").await.is_ok()
+            }
+            _ => false,
+        };
+        Ok::<_, Error>((session, qresync_enabled))
     };
-    let session = match tokio::time::timeout(sign_in_limit(), connect).await {
+    let (session, qresync_enabled) = match tokio::time::timeout(sign_in_limit(), connect).await {
         Ok(res) => res?,
         Err(_) => return Err(stalled()),
     };
-    Ok((key, session))
+    Ok((key, session, qresync_enabled))
 }
 
-async fn checkout_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>)> {
+async fn checkout_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>, bool)> {
     let key = pool_key(account, password);
     let probe_limit = Duration::from_secs(5).min(time_limit());
-    while let Some(mut session) = take_pooled(&key) {
+    while let Some((mut session, qresync_enabled)) = take_pooled(&key) {
         if matches!(tokio::time::timeout(probe_limit, session.noop()).await, Ok(Ok(()))) {
-            return Ok((key, session));
+            return Ok((key, session, qresync_enabled));
         }
         // Stale or dropped connection: discard and try the next one (or reconnect).
         drop(session);
@@ -265,10 +283,13 @@ async fn checkout_session(account: &Account, password: &str) -> Result<(PoolKey,
 /// `time_limit()`, and returns healthy sessions to the pool for reuse.
 macro_rules! with_session {
     ($account:expr, $password:expr, |$s:ident| $body:expr) => {{
-        let (key, mut $s) = checkout_session($account, $password).await?;
+        with_session!($account, $password, |$s, _qresync| $body)
+    }};
+    ($account:expr, $password:expr, |$s:ident, $qresync:ident| $body:expr) => {{
+        let (key, mut $s, $qresync) = checkout_session($account, $password).await?;
         match tokio::time::timeout(time_limit(), async { $body }).await {
             Ok(Ok(v)) => {
-                return_session(key, $s);
+                return_session(key, $s, $qresync);
                 Ok(v)
             }
             Ok(Err(e)) => {
@@ -292,7 +313,7 @@ macro_rules! with_session {
 /// your own replies show in conversations), and carries out changes queued
 /// in any other folder. The report describes the inbox.
 pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Result<SyncReport> {
-    with_session!(account, password, |s| {
+    with_session!(account, password, |s, qresync| {
         let folders = list_folders(&mut s).await?;
         store.set_folders(account.id, &folders)?;
         // Folders with changes waiting go first, so that mail moved into
@@ -307,18 +328,18 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
         for folder in waiting {
             // Another folder failing does not stop the inbox. A dropped
             // connection shows at the next step.
-            let _ = sync_mailbox(store, account, &mut s, &folder).await;
+            let _ = sync_mailbox(store, account, &mut s, &folder, qresync).await;
         }
-        let report = sync_mailbox(store, account, &mut s, "INBOX").await?;
+        let report = sync_mailbox(store, account, &mut s, "INBOX", qresync).await?;
         let mut synced: Vec<String> = vec!["INBOX".to_string()];
         for folder in sent {
-            let _ = sync_mailbox(store, account, &mut s, &folder).await;
+            let _ = sync_mailbox(store, account, &mut s, &folder, qresync).await;
             synced.push(folder);
         }
         // Drafts: upload what changed here, then read what other devices left.
         if let Some(drafts) = folders.iter().find(|f| f.1 == Role::Drafts).map(|f| f.0.clone()) {
             let _ = push_drafts(store, account, &mut s, &drafts).await;
-            let _ = sync_mailbox(store, account, &mut s, &drafts).await;
+            let _ = sync_mailbox(store, account, &mut s, &drafts, qresync).await;
             synced.push(drafts);
         }
         // Counts for the folders that have not been opened here.
@@ -333,7 +354,7 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
 
 /// Brings the local copy of any one folder in step with the server.
 pub async fn sync_folder(store: &Store, account: &Account, password: &str, folder: &str) -> Result<SyncReport> {
-    with_session!(account, password, |s| sync_mailbox(store, account, &mut s, folder).await)
+    with_session!(account, password, |s, qresync| sync_mailbox(store, account, &mut s, folder, qresync).await)
 }
 
 /// Waits until the server reports a change in the inbox (new mail, or mail
@@ -453,7 +474,9 @@ pub async fn fetch_body(
     with_session!(account, password, |s| fetch_body_session(store, account, &mut s, "INBOX", uid).await)
 }
 
-/// Like `fetch_body`, for a message in any folder.
+/// Like `fetch_body`, for a message in any folder. For large messages with
+/// attachments, fetches `BODYSTRUCTURE` first and downloads only the text/HTML
+/// body parts, deferring attachments until `fetch_attachment_in` is called.
 pub async fn fetch_body_in(
     store: &Store,
     account: &Account,
@@ -462,6 +485,47 @@ pub async fn fetch_body_in(
     uid: u32,
 ) -> Result<MessageBody> {
     with_session!(account, password, |s| fetch_body_session(store, account, &mut s, folder, uid).await)
+}
+
+/// Downloads one deferred attachment MIME section (`BODY.PEEK[<section>]`),
+/// decodes its transfer encoding, caches the bytes in the local store, and
+/// returns them. Returns cached bytes immediately without connecting if already
+/// downloaded.
+pub async fn fetch_attachment_in(
+    store: &Store,
+    account: &Account,
+    password: &str,
+    folder: &str,
+    uid: u32,
+    section: &str,
+) -> Result<Vec<u8>> {
+    let nums = parse_section_nums(section)
+        .ok_or_else(|| Error::Other(format!("invalid MIME section \"{section}\"")))?;
+    let mailbox_id = store.mailbox_id(account.id, folder)?;
+    let encoding = match store.part_info(mailbox_id, uid, section)? {
+        Some((_, Some(cached))) => return Ok(cached),
+        Some((enc, None)) => enc,
+        None => "7bit".to_string(),
+    };
+    let raw = with_session!(account, password, |s| {
+        s.select(folder).await?;
+        let fetches: Vec<_> = s
+            .uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{section}])"))
+            .await?
+            .try_collect()
+            .await?;
+        let path = SectionPath::Part(nums.clone(), None);
+        let bytes = fetches
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .and_then(|f| f.section(&path))
+            .ok_or_else(|| Error::Other(format!("attachment section {section} is no longer on the server")))?
+            .to_vec();
+        Ok(bytes)
+    })?;
+    let decoded = decode_transfer_encoding(&raw, &encoding);
+    store.save_part_data(mailbox_id, uid, section, &decoded)?;
+    Ok(decoded)
 }
 
 /// Marks a message read or unread, on the server and in the local copy.
@@ -513,7 +577,8 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let copy_id = crate::drafts::new_copy_id(account, &draft, now.as_nanos());
-        let raw = crate::drafts::draft_raw(account, &draft, &copy_id, now.as_secs() as i64);
+        let files = store.draft_attachments(draft.id)?;
+        let raw = crate::drafts::draft_raw(account, &draft, &files, &copy_id, now.as_secs() as i64);
         s.append(folder, Some("(\\Draft \\Seen)"), None, &raw).await?;
         // Record the new remote copy and queue old copy cleanup atomically so
         // an interrupted delete never leaks an orphan copy on the server.
@@ -806,7 +871,7 @@ pub async fn load_older(store: &Store, account: &Account, password: &str, folder
     if floor <= 1 || count == 0 {
         return Ok(0);
     }
-    with_session!(account, password, |s| {
+    with_session!(account, password, |s, qresync| {
         s.select(folder).await?;
         // Where the oldest loaded message sits in the folder.
         let at: Vec<_> = s.uid_fetch(format!("{floor}:*"), "(UID)").await?.try_collect().await?;
@@ -824,7 +889,7 @@ pub async fn load_older(store: &Store, account: &Account, password: &str, folder
         let Some(new_floor) = older.iter().filter_map(|f| f.uid).min() else { return Ok(0) };
         store.set_floor_uid(mailbox_id, if from == 1 { 1 } else { new_floor })?;
         // The sync fills in everything between the new floor and the old.
-        Ok(sync_mailbox(store, account, &mut s, folder).await?.added)
+        Ok(sync_mailbox(store, account, &mut s, folder, qresync).await?.added)
     })
 }
 
@@ -1162,8 +1227,8 @@ impl async_imap::Authenticator for XOAuth2 {
 /// Signs in fresh to verify an account's credentials, and caches the warm
 /// session in the pool so the immediate first sync reuses it.
 pub async fn check_sign_in(account: &Account, password: &str) -> Result<()> {
-    let (key, session) = connect_fresh_session(account, password).await?;
-    return_session(key, session);
+    let (key, session, qresync) = connect_fresh_session(account, password).await?;
+    return_session(key, session, qresync);
     Ok(())
 }
 
@@ -1378,7 +1443,13 @@ fn build_imap_search(query: &str) -> Option<String> {
     }
 }
 
-async fn sync_mailbox<S>(store: &Store, account: &Account, s: &mut Session<S>, folder: &str) -> Result<SyncReport>
+async fn sync_mailbox<S>(
+    store: &Store,
+    account: &Account,
+    s: &mut Session<S>,
+    folder: &str,
+    qresync_enabled: bool,
+) -> Result<SyncReport>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
@@ -1473,10 +1544,18 @@ where
     }
 
     // 2. Messages already stored: pick up flag changes and deletions.
-    //    When CONDSTORE is active and no messages were deleted since the last
-    //    sync (exists == prev_exists + fresh.len()), fetch ONLY flags modified
-    //    since prev_modseq via CHANGEDSINCE instead of scanning every UID.
-    let changedsince_modseq = if has_condstore
+    //    - With QRESYNC enabled (RFC 7162): `CHANGEDSINCE <modseq> VANISHED`
+    //      delivers both modified flags and expunged UIDs (`* VANISHED`) in one
+    //      incremental round-trip without scanning every UID.
+    //    - With CONDSTORE alone when no messages were deleted since last sync
+    //      (`exists == prev_exists + fresh.len()`): `CHANGEDSINCE <modseq>`.
+    //    - Otherwise: full `(UID FLAGS)` scan over `floor:max_uid`.
+    enum DiffMode {
+        Qresync(u64),
+        ChangedSince(u64),
+        FullScan,
+    }
+    let diff_mode = if has_condstore
         && !report.rebuilt
         && report.actions_failed == 0
         && max_uid >= floor
@@ -1484,77 +1563,128 @@ where
     {
         match (prev_state.as_deref().and_then(parse_seen_state), mailbox.uid_validity) {
             (Some((prev_modseq, prev_exists, _, prev_v, prev_floor)), Some(v))
-                if prev_modseq > 0
-                    && prev_v == v
-                    && prev_floor == floor
-                    && mailbox.exists == prev_exists.saturating_add(fresh.len() as u32) =>
+                if prev_modseq > 0 && prev_v == v && prev_floor == floor =>
             {
-                Some(prev_modseq)
+                if qresync_enabled {
+                    DiffMode::Qresync(prev_modseq)
+                } else if mailbox.exists == prev_exists.saturating_add(fresh.len() as u32) {
+                    DiffMode::ChangedSince(prev_modseq)
+                } else {
+                    DiffMode::FullScan
+                }
             }
-            _ => None,
+            _ => DiffMode::FullScan,
         }
     } else {
-        None
+        DiffMode::FullScan
     };
 
     // Messages the server has in the known range that the local copy lacks,
     // for example after a queued archive or delete was refused.
     let mut missing: Vec<u32> = Vec::new();
-    if let Some(since_modseq) = changedsince_modseq {
-        let fetches: Vec<_> = s
-            .uid_fetch(
-                format!("{floor}:{max_uid}"),
-                format!("(UID FLAGS) (CHANGEDSINCE {since_modseq})"),
-            )
-            .await?
-            .try_collect()
-            .await?;
-        let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
-        store.in_transaction(|| {
-            for f in &fetches {
-                if let Some(uid) = f.uid {
-                    let (s_seen, s_flagged) = flags_of(f);
-                    if let Some(&(seen, flagged)) = local_flags.get(&uid) {
-                        if s_seen != seen || s_flagged != flagged {
-                            store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
-                            report.flags_changed += 1;
+    match diff_mode {
+        DiffMode::Qresync(since_modseq) => {
+            // Drain any stale unsolicited responses before requesting VANISHED.
+            while s.unsolicited_responses.try_recv().is_ok() {}
+            let fetches: Vec<_> = s
+                .uid_fetch(
+                    format!("{floor}:{max_uid}"),
+                    format!("(UID FLAGS) (CHANGEDSINCE {since_modseq} VANISHED)"),
+                )
+                .await?
+                .try_collect()
+                .await?;
+            let mut vanished_ranges: Vec<std::ops::RangeInclusive<u32>> = Vec::new();
+            while let Ok(unsol) = s.unsolicited_responses.try_recv() {
+                if let UnsolicitedResponse::Other(resp) = unsol {
+                    if let Response::Vanished { uids, .. } = resp.parsed() {
+                        vanished_ranges.extend(uids.iter().cloned());
+                    }
+                }
+            }
+            let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
+            let vanished = expand_vanished_in(&vanished_ranges, &local_flags);
+            let vanished_set: std::collections::HashSet<u32> = vanished.iter().copied().collect();
+            store.in_transaction(|| {
+                for uid in &vanished {
+                    store.remove_message(mailbox_id, *uid)?;
+                    report.removed += 1;
+                }
+                for f in &fetches {
+                    if let Some(uid) = f.uid {
+                        if vanished_set.contains(&uid) {
+                            continue;
+                        }
+                        let (s_seen, s_flagged) = flags_of(f);
+                        if let Some(&(seen, flagged)) = local_flags.get(&uid) {
+                            if s_seen != seen || s_flagged != flagged {
+                                store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
+                                report.flags_changed += 1;
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
-    } else if max_uid >= floor && max_uid > 0 {
-        let fetches: Vec<_> = s
-            .uid_fetch(format!("{floor}:{max_uid}"), "(UID FLAGS)")
-            .await?
-            .try_collect()
-            .await?;
-        let mut server: HashMap<u32, (bool, bool)> = HashMap::new();
-        for f in &fetches {
-            if let Some(uid) = f.uid {
-                server.insert(uid, flags_of(f));
-            }
+                Ok(())
+            })?;
         }
-        let have: std::collections::HashSet<u32> = known.iter().map(|k| k.0).collect();
-        missing = server.keys().copied().filter(|u| !have.contains(u)).collect();
-        missing.sort_unstable();
-        store.in_transaction(|| {
-            for (uid, seen, flagged) in known {
-                match server.get(&uid) {
-                    None => {
-                        store.remove_message(mailbox_id, uid)?;
-                        report.removed += 1;
+        DiffMode::ChangedSince(since_modseq) => {
+            let fetches: Vec<_> = s
+                .uid_fetch(
+                    format!("{floor}:{max_uid}"),
+                    format!("(UID FLAGS) (CHANGEDSINCE {since_modseq})"),
+                )
+                .await?
+                .try_collect()
+                .await?;
+            let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
+            store.in_transaction(|| {
+                for f in &fetches {
+                    if let Some(uid) = f.uid {
+                        let (s_seen, s_flagged) = flags_of(f);
+                        if let Some(&(seen, flagged)) = local_flags.get(&uid) {
+                            if s_seen != seen || s_flagged != flagged {
+                                store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
+                                report.flags_changed += 1;
+                            }
+                        }
                     }
-                    Some(&(s_seen, s_flagged)) if s_seen != seen || s_flagged != flagged => {
-                        store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
-                        report.flags_changed += 1;
-                    }
-                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        DiffMode::FullScan if max_uid >= floor && max_uid > 0 => {
+            let fetches: Vec<_> = s
+                .uid_fetch(format!("{floor}:{max_uid}"), "(UID FLAGS)")
+                .await?
+                .try_collect()
+                .await?;
+            let mut server: HashMap<u32, (bool, bool)> = HashMap::new();
+            for f in &fetches {
+                if let Some(uid) = f.uid {
+                    server.insert(uid, flags_of(f));
                 }
             }
-            Ok(())
-        })?;
+            let have: std::collections::HashSet<u32> = known.iter().map(|k| k.0).collect();
+            missing = server.keys().copied().filter(|u| !have.contains(u)).collect();
+            missing.sort_unstable();
+            store.in_transaction(|| {
+                for (uid, seen, flagged) in known {
+                    match server.get(&uid) {
+                        None => {
+                            store.remove_message(mailbox_id, uid)?;
+                            report.removed += 1;
+                        }
+                        Some(&(s_seen, s_flagged)) if s_seen != seen || s_flagged != flagged => {
+                            store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
+                            report.flags_changed += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        DiffMode::FullScan => {}
     }
 
     // 3. Download headers for newly arrived and missing messages in 200-UID chunks.
@@ -1657,6 +1787,9 @@ where
     Ok(report)
 }
 
+const MAX_INLINE_CID_BYTES: u32 = 256 * 1024;
+const MAX_INLINE_CID_PARTS: usize = 8;
+
 async fn fetch_body_session<S>(
     store: &Store,
     account: &Account,
@@ -1669,6 +1802,24 @@ where
 {
     s.select(folder).await?;
     let mailbox_id = store.mailbox_id(account.id, folder)?;
+
+    // For large non-Draft messages, inspect BODYSTRUCTURE first so we can open
+    // the email immediately by fetching only text/HTML parts + headers and
+    // deferring multi-MB attachments until clicked.
+    let is_drafts = store
+        .folder_with_role(account, Role::Drafts)?
+        .map(|d| d == folder)
+        .unwrap_or(false);
+    let known_size = store
+        .message_in(account, folder, uid)?
+        .map(|m| m.size)
+        .unwrap_or(0);
+    if !is_drafts && known_size > BODY_DOWNLOAD_MAX_BYTES {
+        if let Some(body) = fetch_body_bodystructure_session(store, mailbox_id, s, uid).await? {
+            return Ok(body);
+        }
+    }
+
     // BODY.PEEK leaves the message unread on the server.
     let fetches: Vec<_> = s
         .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
@@ -1684,6 +1835,394 @@ where
     let (text, html) = parse_body(&raw);
     store.save_body(mailbox_id, uid, &text, html.as_deref(), &raw)?;
     Ok(MessageBody { text, html, raw })
+}
+
+#[derive(Debug, Clone)]
+struct BodyPartRef {
+    section: Vec<u32>,
+    mime: String,
+    charset: Option<String>,
+    encoding: String,
+    cid: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct BodyPlan {
+    plain: Option<BodyPartRef>,
+    html: Option<BodyPartRef>,
+    inlines: Vec<BodyPartRef>,
+    attachments: Vec<RemoteAttachment>,
+}
+
+async fn fetch_body_bodystructure_session<S>(
+    store: &Store,
+    mailbox_id: i64,
+    s: &mut Session<S>,
+    uid: u32,
+) -> Result<Option<MessageBody>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let bs_fetches: Vec<_> = match s.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await {
+        Ok(stream) => stream.try_collect().await.unwrap_or_default(),
+        Err(_) => return Ok(None),
+    };
+    let Some(bs) = bs_fetches
+        .iter()
+        .find(|f| f.uid == Some(uid))
+        .and_then(|f| f.bodystructure())
+    else {
+        return Ok(None);
+    };
+    let plan = plan_bodystructure(bs);
+    // Only use lazy fetch when there are actual attachments to defer and at
+    // least one readable text/HTML body part; otherwise download normally.
+    if plan.attachments.is_empty() || (plan.plain.is_none() && plan.html.is_none()) {
+        return Ok(None);
+    }
+
+    let mut items = vec!["UID".to_string(), "BODY.PEEK[HEADER]".to_string()];
+    let mut seen_sections: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::new();
+    for part in plan
+        .plain
+        .iter()
+        .chain(plan.html.iter())
+        .chain(plan.inlines.iter().take(MAX_INLINE_CID_PARTS))
+    {
+        if seen_sections.insert(part.section.clone()) {
+            items.push(format!("BODY.PEEK[{}]", format_section_nums(&part.section)));
+        }
+    }
+    let query = format!("({})", items.join(" "));
+    let fetches: Vec<_> = s
+        .uid_fetch(uid.to_string(), query)
+        .await?
+        .try_collect()
+        .await?;
+    let Some(fetch) = fetches.iter().find(|f| f.uid == Some(uid)) else {
+        return Err(Error::Other(format!("message {uid} is no longer on the server")));
+    };
+
+    let header_raw = fetch.header().unwrap_or_default().to_vec();
+    let plain_text = plan.plain.as_ref().and_then(|p| {
+        let bytes = fetch.section(&SectionPath::Part(p.section.clone(), None))?;
+        Some(decode_text_part(bytes, "plain", p.charset.as_deref(), &p.encoding))
+    });
+    let mut html_text = plan.html.as_ref().and_then(|p| {
+        let bytes = fetch.section(&SectionPath::Part(p.section.clone(), None))?;
+        Some(decode_text_part(bytes, "html", p.charset.as_deref(), &p.encoding))
+    });
+    if let Some(html) = html_text.as_mut() {
+        for inline in plan.inlines.iter().take(MAX_INLINE_CID_PARTS) {
+            let Some(cid) = &inline.cid else { continue };
+            let Some(raw_bytes) = fetch.section(&SectionPath::Part(inline.section.clone(), None)) else {
+                continue;
+            };
+            let decoded = decode_transfer_encoding(raw_bytes, &inline.encoding);
+            if decoded.is_empty() {
+                continue;
+            }
+            let data_uri = format!("data:{};base64,{}", inline.mime, STANDARD.encode(&decoded));
+            *html = replace_cid_uri(html, cid, &data_uri);
+        }
+    }
+    let text = plain_text.unwrap_or_default();
+    store.save_light_body(
+        mailbox_id,
+        uid,
+        &text,
+        html_text.as_deref(),
+        &header_raw,
+        &plan.attachments,
+    )?;
+    Ok(Some(MessageBody {
+        text,
+        html: html_text,
+        raw: header_raw,
+    }))
+}
+
+fn plan_bodystructure(bs: &BodyStructure<'_>) -> BodyPlan {
+    let mut plan = BodyPlan::default();
+    match bs {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, child) in bodies.iter().enumerate() {
+                walk_bodystructure(child, &[i as u32 + 1], &mut plan);
+            }
+        }
+        other => walk_bodystructure(other, &[1], &mut plan),
+    }
+    plan
+}
+
+fn walk_bodystructure(bs: &BodyStructure<'_>, section: &[u32], plan: &mut BodyPlan) {
+    match bs {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, child) in bodies.iter().enumerate() {
+                let mut child_sec = section.to_vec();
+                child_sec.push(i as u32 + 1);
+                walk_bodystructure(child, &child_sec, plan);
+            }
+        }
+        BodyStructure::Text { common, other, .. } => {
+            record_leaf(common, other, section, true, plan);
+        }
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Message { common, other, .. } => {
+            record_leaf(common, other, section, false, plan);
+        }
+    }
+}
+
+fn record_leaf(
+    common: &BodyContentCommon<'_>,
+    other: &BodyContentSinglePart<'_>,
+    section: &[u32],
+    is_text: bool,
+    plan: &mut BodyPlan,
+) {
+    let ty = common.ty.ty.to_ascii_lowercase();
+    let subtype = common.ty.subtype.to_ascii_lowercase();
+    let mime = format!("{ty}/{subtype}");
+    let encoding = encoding_name(&other.transfer_encoding);
+    let disp_ty = common
+        .disposition
+        .as_ref()
+        .map(|d| d.ty.to_ascii_lowercase())
+        .unwrap_or_default();
+    let filename = common
+        .disposition
+        .as_ref()
+        .and_then(|d| param_value(&d.params, "filename"))
+        .or_else(|| param_value(&common.ty.params, "name"))
+        .map(|n| decode_header_value(&n));
+    let cid = other
+        .id
+        .as_deref()
+        .map(|s| s.trim().trim_matches(|c| c == '<' || c == '>').to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_attachment_disp = disp_ty == "attachment";
+    if is_text && !is_attachment_disp && (subtype == "plain" || subtype == "html") {
+        let part = BodyPartRef {
+            section: section.to_vec(),
+            mime,
+            charset: param_value(&common.ty.params, "charset"),
+            encoding,
+            cid,
+        };
+        if subtype == "plain" && plan.plain.is_none() {
+            plan.plain = Some(part);
+            return;
+        }
+        if subtype == "html" && plan.html.is_none() {
+            plan.html = Some(part);
+            return;
+        }
+        return;
+    }
+
+    // Inline cid: image referenced by HTML body.
+    if !is_attachment_disp && cid.is_some() && (disp_ty == "inline" || ty == "image") {
+        if other.octets <= MAX_INLINE_CID_BYTES {
+            plan.inlines.push(BodyPartRef {
+                section: section.to_vec(),
+                mime,
+                charset: None,
+                encoding,
+                cid,
+            });
+        }
+        return;
+    }
+
+    let name = sanitize_attachment_name(filename.as_deref(), &mime, plan.attachments.len() + 1);
+    plan.attachments.push(RemoteAttachment {
+        section: format_section_nums(section),
+        name,
+        mime,
+        size: other.octets,
+        encoding,
+    });
+}
+
+fn param_value(params: &BodyParams<'_>, key: &str) -> Option<String> {
+    let list = params.as_ref()?;
+    list.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.to_string())
+}
+
+fn encoding_name(enc: &ContentEncoding<'_>) -> String {
+    match enc {
+        ContentEncoding::SevenBit => "7bit".into(),
+        ContentEncoding::EightBit => "8bit".into(),
+        ContentEncoding::Binary => "binary".into(),
+        ContentEncoding::Base64 => "base64".into(),
+        ContentEncoding::QuotedPrintable => "quoted-printable".into(),
+        ContentEncoding::Other(s) => s.to_ascii_lowercase(),
+    }
+}
+
+fn decode_header_value(raw: &str) -> String {
+    if !raw.contains("=?") {
+        return raw.to_string();
+    }
+    let synthetic = format!("Subject: {raw}\r\n\r\n");
+    MessageParser::default()
+        .parse_headers(synthetic.as_bytes())
+        .and_then(|m| m.subject().map(|s| s.to_string()))
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn sanitize_attachment_name(raw: Option<&str>, mime: &str, ordinal: usize) -> String {
+    let cleaned = raw.unwrap_or("").trim();
+    let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    let safe: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect();
+    let trimmed = safe.trim().trim_start_matches('.');
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let ext = match mime {
+        "application/pdf" => ".pdf",
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "text/plain" => ".txt",
+        "text/csv" => ".csv",
+        "message/rfc822" => ".eml",
+        _ => "",
+    };
+    format!("attachment-{ordinal}{ext}")
+}
+
+fn format_section_nums(nums: &[u32]) -> String {
+    nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")
+}
+
+fn parse_section_nums(section: &str) -> Option<Vec<u32>> {
+    if section.is_empty() {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for part in section.split('.') {
+        let n: u32 = part.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        nums.push(n);
+    }
+    Some(nums)
+}
+
+fn decode_text_part(raw: &[u8], subtype: &str, charset: Option<&str>, encoding: &str) -> String {
+    let charset_param = charset
+        .map(|c| c.chars().filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')).collect::<String>())
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("; charset=\"{c}\""))
+        .unwrap_or_default();
+    let enc_clean: String = encoding
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let mut synthetic = format!(
+        "Content-Type: text/{subtype}{charset_param}\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+        if enc_clean.is_empty() { "7bit" } else { &enc_clean }
+    )
+    .into_bytes();
+    synthetic.extend_from_slice(raw);
+    if let Some(m) = MessageParser::default().parse(&synthetic) {
+        if subtype == "html" {
+            if let Some(h) = m.body_html(0) {
+                return h.into_owned();
+            }
+        }
+        if let Some(t) = m.body_text(0) {
+            return t.into_owned();
+        }
+    }
+    let decoded = decode_transfer_encoding(raw, encoding);
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn decode_transfer_encoding(raw: &[u8], encoding: &str) -> Vec<u8> {
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "base64" => {
+            let compact: Vec<u8> = raw
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            if let Ok(bytes) = STANDARD.decode(&compact) {
+                bytes
+            } else if let Ok(bytes) = STANDARD_NO_PAD.decode(compact.trim_ascii_end()) {
+                bytes
+            } else {
+                // Trim trailing '=' and retry leniently if padding was truncated.
+                let stripped = compact.strip_suffix(b"==").or_else(|| compact.strip_suffix(b"=")).unwrap_or(&compact);
+                STANDARD_NO_PAD.decode(stripped).unwrap_or_else(|_| raw.to_vec())
+            }
+        }
+        "quoted-printable" => decode_quoted_printable(raw),
+        _ => raw.to_vec(),
+    }
+}
+
+fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'=' {
+            if i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < input.len() && input[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < input.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn replace_cid_uri(html: &str, cid: &str, data_uri: &str) -> String {
+    let needle = format!("cid:{cid}");
+    let lower_html = html.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_html.contains(&lower_needle) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + data_uri.len());
+    let mut pos = 0;
+    while let Some(rel) = lower_html[pos..].find(&lower_needle) {
+        let idx = pos + rel;
+        out.push_str(&html[pos..idx]);
+        out.push_str(data_uri);
+        pos = idx + needle.len();
+    }
+    out.push_str(&html[pos..]);
+    out
 }
 
 fn parse_body(raw: &[u8]) -> (String, Option<String>) {
@@ -1708,5 +2247,81 @@ fn first_id(v: &HeaderValue<'_>) -> Option<String> {
         None
     } else {
         Some(id)
+    }
+}
+
+/// Intersects a `VANISHED` UID set against the locally stored UIDs so even a
+/// malformed server range cannot cause unbounded allocation.
+fn expand_vanished_in(ranges: &[std::ops::RangeInclusive<u32>], local: &HashMap<u32, (bool, bool)>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for range in ranges {
+        let (lo, hi) = if range.start() <= range.end() {
+            (*range.start(), *range.end())
+        } else {
+            (*range.end(), *range.start())
+        };
+        if lo == hi {
+            if local.contains_key(&lo) {
+                out.push(lo);
+            }
+        } else {
+            for &u in local.keys() {
+                if u >= lo && u <= hi {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_transfer_encoding, expand_vanished_in, parse_section_nums, replace_cid_uri};
+    use std::collections::HashMap;
+
+    #[test]
+    fn section_numbers_validate_strictly() {
+        assert_eq!(parse_section_nums("1"), Some(vec![1]));
+        assert_eq!(parse_section_nums("1.2.3"), Some(vec![1, 2, 3]));
+        assert_eq!(parse_section_nums(""), None);
+        assert_eq!(parse_section_nums("0"), None);
+        assert_eq!(parse_section_nums("1.0"), None);
+        assert_eq!(parse_section_nums("1.2] (FLAGS)"), None);
+        assert_eq!(parse_section_nums("HEADER"), None);
+    }
+
+    #[test]
+    fn transfer_encodings_decode_cleanly() {
+        assert_eq!(
+            decode_transfer_encoding(b"SGVs\r\nbG8g\nV29ybGQ=", "BASE64"),
+            b"Hello World"
+        );
+        assert_eq!(
+            decode_transfer_encoding(b"Caf=C3=A9=\r\n time", "quoted-printable"),
+            "Café time".as_bytes()
+        );
+        assert_eq!(decode_transfer_encoding(b"plain", "7bit"), b"plain");
+    }
+
+    #[test]
+    fn cid_replacement_is_case_insensitive() {
+        let html = r#"<img src="CID:Logo@Example.Test"><img src="cid:logo@example.test">"#;
+        let out = replace_cid_uri(html, "logo@example.test", "data:image/png;base64,AA==");
+        assert_eq!(
+            out,
+            r#"<img src="data:image/png;base64,AA=="><img src="data:image/png;base64,AA==">"#
+        );
+    }
+
+    #[test]
+    fn expand_vanished_bounds_huge_ranges_to_local_uids() {
+        let local: HashMap<u32, (bool, bool)> = [(2, (false, false)), (5, (true, false)), (10, (false, true))]
+            .into_iter()
+            .collect();
+        let vanished = expand_vanished_in(&[2..=2, 4..=u32::MAX], &local);
+        assert_eq!(vanished, vec![2, 5, 10]);
     }
 }

@@ -1691,7 +1691,17 @@ impl Ui {
         let body = self.body_of(&m);
         self.files.remove_all();
         let infos = body.as_ref().map(|b| hato_engine::attachments(&b.raw)).unwrap_or_default();
-        self.files.set_visible(!infos.is_empty());
+        let remote_parts = if infos.is_empty() {
+            self.store
+                .account(&m.account)
+                .ok()
+                .flatten()
+                .and_then(|acct| self.store.message_parts(&acct, &m.folder, m.uid).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.files.set_visible(!infos.is_empty() || !remote_parts.is_empty());
         for info in infos {
             let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
@@ -1704,6 +1714,26 @@ impl Ui {
             let ui = self.clone();
             let m = m.clone();
             button.connect_clicked(move |_| ui.save_attachment(&m, info.index, &info.name));
+            self.files.insert(&button, -1);
+        }
+        for part in remote_parts {
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
+            inner.append(&gtk::Label::new(Some(&format!(
+                "{}  ·  {}",
+                part.name,
+                human_size(part.size as usize)
+            ))));
+            let button = gtk::Button::builder()
+                .child(&inner)
+                .tooltip_text(format!("Download and save {}", part.name))
+                .css_classes(["hato-chip"])
+                .build();
+            let ui = self.clone();
+            let m = m.clone();
+            let section = part.section.clone();
+            let name = part.name.clone();
+            button.connect_clicked(move |_| ui.save_remote_attachment(&m, &section, &name));
             self.files.insert(&button, -1);
         }
         let missing = body.is_none();
@@ -1775,11 +1805,7 @@ impl Ui {
         }
     }
 
-    fn save_attachment(self: &Rc<Self>, m: &MessageSummary, index: usize, name: &str) {
-        let Some(data) = self.body_of(m).and_then(|b| hato_engine::attachment_data(&b.raw, index)) else {
-            self.toast("That file could not be read from the message");
-            return;
-        };
+    fn present_save_dialog(self: &Rc<Self>, name: &str, data: Vec<u8>) {
         let dialog = gtk::FileDialog::builder().title("Save Attachment").initial_name(name).modal(true).build();
         let ui = self.clone();
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
@@ -1796,6 +1822,52 @@ impl Ui {
                 Ok(_) => ui.toast(&format!("Saved {shown}")),
                 Err(e) => ui.toast(&format!("{shown} could not be saved: {}", e.message())),
             }
+        });
+    }
+
+    fn save_attachment(self: &Rc<Self>, m: &MessageSummary, index: usize, name: &str) {
+        let Some(data) = self.body_of(m).and_then(|b| hato_engine::attachment_data(&b.raw, index)) else {
+            self.toast("That file could not be read from the message");
+            return;
+        };
+        self.present_save_dialog(name, data);
+    }
+
+    fn save_remote_attachment(self: &Rc<Self>, m: &MessageSummary, section: &str, name: &str) {
+        let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&m.account)) else {
+            self.toast("That attachment could not be downloaded");
+            return;
+        };
+        if let Ok(Some(cached)) = self.store.cached_part_data(&account, &m.folder, m.uid, section) {
+            self.present_save_dialog(name, cached);
+            return;
+        }
+        let ui = self.clone();
+        let folder = m.folder.clone();
+        let uid = m.uid;
+        let section = section.to_string();
+        let name = name.to_string();
+        self.credential(&account.clone(), false, None, move |secret| {
+            let Some(secret) = secret else {
+                ui.toast("Sign in first to download this attachment");
+                return;
+            };
+            ui.toast(&format!("Downloading {name}…"));
+            let ui2 = ui.clone();
+            let save_name = name.clone();
+            worker::run(
+                db,
+                move |store, rt| {
+                    rt.block_on(hato_engine::fetch_attachment_in(
+                        store, &account, &secret, &folder, uid, &section,
+                    ))
+                    .map_err(|e| plain(&e))
+                },
+                move |result| match result {
+                    Ok(Ok(data)) => ui2.present_save_dialog(&save_name, data),
+                    Ok(Err(why)) | Err(why) => ui2.toast(&format!("{save_name} could not be downloaded: {why}")),
+                },
+            );
         });
     }
 
@@ -2556,7 +2628,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                 let elsewhere = at.checked_sub(local).and_then(|i| ui.server_drafts.borrow().get(i).cloned());
                 list.unselect_all();
                 if let Some(d) = draft {
-                    compose::open(&ui, compose::Start::Draft(d, Vec::new()));
+                    let files = ui.store.draft_attachments(d.id).unwrap_or_default();
+                    compose::open(&ui, compose::Start::Draft(d, files));
                 } else if let Some(m) = elsewhere {
                     // Started on another device: open it with its files.
                     match ui.body_of(&m) {

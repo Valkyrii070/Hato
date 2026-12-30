@@ -42,10 +42,26 @@ pub struct Server {
     pub stall: bool,
     /// Whether the server reports a change counter when a folder is opened.
     pub has_modseq: bool,
+    /// Whether the server advertises and supports RFC 7162 QRESYNC.
+    pub has_qresync: bool,
+    /// UIDs reported in `* VANISHED (EARLIER)` when a client issues `CHANGEDSINCE ... VANISHED`.
+    pub vanished_uids: Vec<u32>,
     /// How many times a client has asked for message data.
     pub uid_fetches: u32,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
+    /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
+    pub qresync_fetches: u32,
+    /// How many UID FETCH commands requested the full `BODY.PEEK[]`.
+    pub full_body_fetches: u32,
+    /// How many UID FETCH commands requested `BODYSTRUCTURE`.
+    pub bodystructure_fetches: u32,
+    /// How many UID FETCH commands requested a specific MIME section `BODY.PEEK[<digits>]`.
+    pub section_fetches: u32,
+    /// Optional per-UID IMAP BODYSTRUCTURE strings returned on `BODYSTRUCTURE` fetches.
+    pub custom_bodystructure: std::collections::HashMap<u32, String>,
+    /// Optional per-(UID, section) raw MIME section bytes returned on `BODY.PEEK[<section>]`.
+    pub custom_sections: std::collections::HashMap<(u32, String), Vec<u8>>,
     /// How many successful IMAP LOGIN / AUTHENTICATE handshakes occurred.
     pub logins: u32,
     pub next_uid: u32,
@@ -271,14 +287,22 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let s = state.lock().unwrap();
             out.extend(
                 format!(
-                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}{}\r\n{tag} OK done\r\n",
+                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}{}{}\r\n{tag} OK done\r\n",
                     if s.has_idle { " IDLE" } else { "" },
                     if s.has_move { " MOVE" } else { "" },
                     if s.has_uidplus { " UIDPLUS" } else { "" },
-                    if s.has_modseq { " CONDSTORE" } else { "" }
+                    if s.has_modseq { " CONDSTORE" } else { "" },
+                    if s.has_qresync { " QRESYNC" } else { "" }
                 )
                 .bytes(),
             );
+        } else if upper.starts_with("ENABLE") {
+            let s = state.lock().unwrap();
+            if s.has_qresync && upper.contains("QRESYNC") {
+                out.extend(format!("* ENABLED QRESYNC\r\n{tag} OK enabled\r\n").bytes());
+            } else {
+                out.extend(format!("{tag} OK enabled\r\n").bytes());
+            }
         } else if upper.starts_with("AUTHENTICATE XOAUTH2") {
             let _ = wr.write_all(b"+ \r\n").await;
             let mut reply = String::new();
@@ -442,6 +466,44 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             if items.contains("CHANGEDSINCE") {
                 s.changedsince_fetches += 1;
             }
+            if items.contains("VANISHED") {
+                s.qresync_fetches += 1;
+            }
+            if items.contains("BODYSTRUCTURE") {
+                s.bodystructure_fetches += 1;
+            }
+            if items.contains("BODY.PEEK[]") {
+                s.full_body_fetches += 1;
+            }
+            // Extract any numeric BODY.PEEK[<section>] requests, e.g. 1.1 or 2.
+            let mut requested_sections: Vec<String> = Vec::new();
+            let mut rem = items.as_str();
+            while let Some(pos) = rem.find("BODY.PEEK[") {
+                let after = &rem[pos + 10..];
+                if let Some(end) = after.find(']') {
+                    let sec = &after[..end];
+                    if !sec.is_empty() && sec.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                        requested_sections.push(sec.to_string());
+                    }
+                    rem = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            if !requested_sections.is_empty() {
+                s.section_fetches += requested_sections.len() as u32;
+            }
+            if items.contains("VANISHED") && !s.vanished_uids.is_empty() {
+                let vanished = s
+                    .vanished_uids
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.extend(format!("* VANISHED (EARLIER) {vanished}\r\n").bytes());
+            }
+            let custom_bs = s.custom_bodystructure.clone();
+            let custom_secs = s.custom_sections.clone();
             let msgs = &s.folder(&selected).messages;
             let max = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
             for (i, m) in msgs.iter().enumerate() {
@@ -457,10 +519,21 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 if items.contains("RFC822.SIZE") {
                     out.extend(format!(" RFC822.SIZE {}", m.raw.len()).bytes());
                 }
+                if items.contains("BODYSTRUCTURE") {
+                    if let Some(bs) = custom_bs.get(&m.uid) {
+                        out.extend(format!(" BODYSTRUCTURE {bs}").bytes());
+                    }
+                }
                 if items.contains("BODY.PEEK[HEADER]") {
                     let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                     out.extend(format!(" BODY[HEADER] {{{end}}}\r\n").bytes());
                     out.extend(&m.raw[..end]);
+                }
+                for sec in &requested_sections {
+                    if let Some(data) = custom_secs.get(&(m.uid, sec.clone())) {
+                        out.extend(format!(" BODY[{sec}] {{{}}}\r\n", data.len()).bytes());
+                        out.extend(data);
+                    }
                 }
                 if items.contains("BODY.PEEK[]") {
                     out.extend(format!(" BODY[] {{{}}}\r\n", m.raw.len()).bytes());
@@ -591,8 +664,16 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_idle: true,
         stall: false,
         has_modseq: true,
+        has_qresync: false,
+        vanished_uids: Vec::new(),
         uid_fetches: 0,
         changedsince_fetches: 0,
+        qresync_fetches: 0,
+        full_body_fetches: 0,
+        bodystructure_fetches: 0,
+        section_fetches: 0,
+        custom_bodystructure: std::collections::HashMap::new(),
+        custom_sections: std::collections::HashMap::new(),
         logins: 0,
         next_uid: 4,
         folders: vec![

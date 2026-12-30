@@ -555,4 +555,208 @@ async fn session_pool_reuses_connection_and_isolates_credentials() {
     hato_engine::close_all_pooled_sessions();
 }
 
+#[tokio::test]
+async fn draft_attachments_persist_locally_and_upload_to_server_drafts() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    let draft = hato_engine::Draft {
+        account: a.name.clone(),
+        to: "friend@example.test".into(),
+        subject: "Draft with PDF".into(),
+        body: "See attached file.".into(),
+        ..Default::default()
+    };
+    let pdf_bytes = b"%PDF-1.7\nquarterly-report-binary-\x00\xfe\xff".to_vec();
+    let files = vec![
+        hato_engine::Attachment {
+            name: "q4-report.pdf".into(),
+            mime: "application/pdf".into(),
+            data: pdf_bytes.clone(),
+        },
+        hato_engine::Attachment {
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            data: b"Draft notes".to_vec(),
+        },
+    ];
+
+    let draft_id = store
+        .save_draft_with_attachments(&draft, &files, 1_700_000_000)
+        .unwrap();
+    let reloaded_files = store.draft_attachments(draft_id).unwrap();
+    assert_eq!(reloaded_files.len(), 2);
+    assert_eq!(reloaded_files[0].name, "q4-report.pdf");
+    assert_eq!(reloaded_files[0].data, pdf_bytes);
+    assert_eq!(reloaded_files[1].name, "notes.txt");
+
+    // Sync uploads the draft as multipart/mixed to the server's Drafts folder.
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    let server_drafts = server.lock().unwrap().folder("Drafts").messages.clone();
+    assert_eq!(server_drafts.len(), 1);
+    let uploaded_raw = &server_drafts[0].raw;
+    let uploaded_attachments = hato_engine::attachments(uploaded_raw);
+    assert_eq!(uploaded_attachments.len(), 2);
+    assert_eq!(uploaded_attachments[0].name, "q4-report.pdf");
+    assert_eq!(
+        hato_engine::attachment_data(uploaded_raw, uploaded_attachments[0].index).unwrap(),
+        pdf_bytes
+    );
+    assert_eq!(uploaded_attachments[1].name, "notes.txt");
+    assert_eq!(
+        hato_engine::attachment_data(uploaded_raw, uploaded_attachments[1].index).unwrap(),
+        b"Draft notes"
+    );
+
+    // Deleting the draft also removes its draft_file rows.
+    store.delete_draft(draft_id).unwrap();
+    assert!(store.draft_attachments(draft_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn large_message_uses_bodystructure_and_lazy_attachment_fetch() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let (imap, server) = start().await;
+    let uid = 42u32;
+    let pdf_payload = b"%PDF-1.7\nLarge attachment payload!\x00\x01\x02".to_vec();
+    let pdf_b64 = STANDARD.encode(&pdf_payload).into_bytes();
+    let png_payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let png_b64 = STANDARD.encode(&png_payload).into_bytes();
+
+    // Build a >512 KB raw message so sync skips eager body download and
+    // fetch_body_in triggers the BODYSTRUCTURE lazy path.
+    let mut raw = b"From: Alice <alice@example.test>\r\n\
+To: You <you@example.test>, Bob <bob@example.test>\r\n\
+Subject: Huge Report\r\n\
+Date: Mon, 21 Dec 2026 12:00:00 +0000\r\n\
+Message-ID: <huge-42@example.test>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+        .to_vec();
+    raw.resize(600 * 1024, b'A');
+
+    // RFC 3501 BODYSTRUCTURE:
+    //  1   multipart/alternative
+    //   1.1 text/plain (7bit)
+    //   1.2 text/html (quoted-printable, references cid:logo@example.test)
+    //  2   image/png (inline, Content-ID <logo@example.test>, base64)
+    //  3   application/pdf (attachment, filename "huge.pdf", base64)
+    let bs = r#"((("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 25 1)("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "QUOTED-PRINTABLE" 55 1) "ALTERNATIVE")("IMAGE" "PNG" ("NAME" "logo.png") "<logo@example.test>" NIL "BASE64" 12 NIL ("INLINE" ("FILENAME" "logo.png")))("APPLICATION" "PDF" ("NAME" "huge.pdf") NIL NIL "BASE64" 600000 NIL ("ATTACHMENT" ("FILENAME" "huge.pdf"))) "MIXED")"#;
+    {
+        let mut s = server.lock().unwrap();
+        s.inbox().push(Msg { uid, flags: vec![], raw });
+        s.next_uid = uid + 1;
+        s.custom_bodystructure.insert(uid, bs.to_string());
+        s.custom_sections.insert((uid, "1.1".into()), b"Plain body from section 1.1".to_vec());
+        s.custom_sections.insert(
+            (uid, "1.2".into()),
+            b"<p>Caf=C3=A9 <img src=\"cid:logo@example.test\"></p>".to_vec(),
+        );
+        s.custom_sections.insert((uid, "2".into()), png_b64.clone());
+        s.custom_sections.insert((uid, "3".into()), pdf_b64);
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    // Sync should NOT have eagerly downloaded the 600 KB body.
+    let summary = store.message(&a, uid).unwrap().unwrap();
+    assert!(!summary.has_body);
+
+    {
+        let mut s = server.lock().unwrap();
+        s.full_body_fetches = 0;
+        s.bodystructure_fetches = 0;
+        s.section_fetches = 0;
+    }
+
+    // Opening the large message fetches BODYSTRUCTURE + text/HTML/inline parts only.
+    let body = hato_engine::fetch_body_in(&store, &a, TEST_PASSWORD, "INBOX", uid)
+        .await
+        .unwrap();
+    assert_eq!(body.text.trim(), "Plain body from section 1.1");
+    let html = body.html.as_deref().unwrap();
+    assert!(html.contains("Café"), "expected QP UTF-8 decoded HTML, got: {html}");
+    assert!(
+        html.contains(&format!("data:image/png;base64,{}", String::from_utf8_lossy(&png_b64))),
+        "expected inline cid image substituted, got: {html}"
+    );
+    // Reply-All headers remain intact in body.raw.
+    let recips = hato_engine::recipients(&body.raw);
+    assert!(recips.to.iter().any(|r| r == "bob@example.test"));
+
+    {
+        let s = server.lock().unwrap();
+        assert_eq!(s.bodystructure_fetches, 1, "should inspect BODYSTRUCTURE");
+        assert_eq!(s.full_body_fetches, 0, "must NOT download full BODY.PEEK[] for large email");
+    }
+
+    // Deferred attachment metadata is saved and searchable via has:attachment.
+    let parts = store.message_parts(&a, "INBOX", uid).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].section, "3");
+    assert_eq!(parts[0].name, "huge.pdf");
+    assert_eq!(parts[0].mime, "application/pdf");
+    assert!(store.message(&a, uid).unwrap().unwrap().has_attachments);
+    let hits = store.search("has:attachment", 10).unwrap();
+    assert!(hits.iter().any(|m| m.uid == uid));
+
+    // Downloading the attachment on demand fetches ONLY section 3 and decodes base64.
+    let sections_before = server.lock().unwrap().section_fetches;
+    let downloaded = hato_engine::fetch_attachment_in(&store, &a, TEST_PASSWORD, "INBOX", uid, "3")
+        .await
+        .unwrap();
+    assert_eq!(downloaded, pdf_payload);
+    let sections_after_first = server.lock().unwrap().section_fetches;
+    assert_eq!(sections_after_first, sections_before + 1);
+
+    // Second request is served directly from local SQLite cache (no network fetch).
+    let cached = hato_engine::fetch_attachment_in(&store, &a, TEST_PASSWORD, "INBOX", uid, "3")
+        .await
+        .unwrap();
+    assert_eq!(cached, pdf_payload);
+    assert_eq!(server.lock().unwrap().section_fetches, sections_after_first);
+}
+
+#[tokio::test]
+async fn qresync_vanished_removes_expunged_messages_incrementally() {
+    let (imap, server) = start().await;
+    server.lock().unwrap().has_qresync = true;
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(store.inbox(&a, 20).unwrap().len(), 3);
+
+    // Simulate another device expunging UID 2 and flagging UID 1.
+    {
+        let mut s = server.lock().unwrap();
+        s.inbox().retain(|m| m.uid != 2);
+        s.inbox()[0].flags.push("\\Flagged".into());
+        s.vanished_uids = vec![2];
+        s.qresync_fetches = 0;
+    }
+
+    let report = hato_engine::sync_folder(&store, &a, TEST_PASSWORD, "INBOX")
+        .await
+        .unwrap();
+    assert_eq!(report.removed, 1, "VANISHED should remove expunged UID 2");
+    assert_eq!(report.flags_changed, 1, "CHANGEDSINCE should update UID 1 flag");
+    assert!(
+        server.lock().unwrap().qresync_fetches >= 1,
+        "should use QRESYNC (CHANGEDSINCE ... VANISHED) instead of full scan"
+    );
+
+    let msgs = store.inbox(&a, 20).unwrap();
+    let uids: Vec<u32> = msgs.iter().map(|m| m.uid).collect();
+    assert!(!uids.contains(&2), "UID 2 should be gone locally");
+    assert!(msgs.iter().find(|m| m.uid == 1).unwrap().flagged);
+}
+
+
 

@@ -220,6 +220,21 @@ pub struct MessageBody {
     pub raw: Vec<u8>,
 }
 
+/// Metadata for an attachment discovered via IMAP BODYSTRUCTURE without
+/// downloading the full message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttachment {
+    /// IMAP MIME section number, e.g. `"2"` or `"1.2"`.
+    pub section: String,
+    pub name: String,
+    pub mime: String,
+    /// Approximate encoded byte size reported by the server, or decoded byte
+    /// size once cached locally.
+    pub size: u32,
+    /// MIME transfer encoding (`"base64"`, `"quoted-printable"`, `"7bit"`, etc.).
+    pub encoding: String,
+}
+
 /// Something to do to a message. It can be queued while offline and is
 /// carried out on the server at the next sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +286,17 @@ CREATE TABLE IF NOT EXISTS message (
   PRIMARY KEY (mailbox_id, uid)
 );
 CREATE INDEX IF NOT EXISTS message_by_date ON message(mailbox_id, date DESC);
+CREATE TABLE IF NOT EXISTS message_part (
+  mailbox_id INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
+  uid INTEGER NOT NULL,
+  section TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  encoding TEXT NOT NULL,
+  data BLOB,
+  PRIMARY KEY (mailbox_id, uid, section)
+);
 CREATE TABLE IF NOT EXISTS pending (
   id INTEGER PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
@@ -287,6 +313,13 @@ CREATE TABLE IF NOT EXISTS draft (
   body TEXT NOT NULL,
   in_reply_to TEXT,
   updated INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS draft_file (
+  draft_id INTEGER NOT NULL REFERENCES draft(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY,
@@ -493,6 +526,10 @@ impl Store {
                 params![account.id],
             )?;
             self.conn.execute(
+                "DELETE FROM message_part WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute(
                 "DELETE FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
                 params![account.id],
             )?;
@@ -502,6 +539,10 @@ impl Store {
             )?;
             self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
             self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
+            self.conn.execute(
+                "DELETE FROM draft_file WHERE draft_id IN (SELECT id FROM draft WHERE account=?1)",
+                params![account_name],
+            )?;
             self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM draft_gone WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
@@ -529,6 +570,37 @@ impl Store {
             )?;
             Ok(d.id)
         }
+    }
+
+    /// Saves a draft together with its attached files atomically.
+    pub fn save_draft_with_attachments(
+        &self,
+        d: &Draft,
+        attachments: &[crate::send::Attachment],
+        now: i64,
+    ) -> Result<i64> {
+        self.in_transaction(|| {
+            let id = self.save_draft(d, now)?;
+            self.conn.execute("DELETE FROM draft_file WHERE draft_id=?1", params![id])?;
+            for (i, a) in attachments.iter().enumerate() {
+                self.conn.execute(
+                    "INSERT INTO draft_file(draft_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, i as i64, a.name, a.mime, a.data],
+                )?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// Files attached to a saved draft, in the order they were added.
+    pub fn draft_attachments(&self, draft_id: i64) -> Result<Vec<crate::send::Attachment>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name, mime, data FROM draft_file WHERE draft_id=?1 ORDER BY position")?;
+        let rows = st.query_map(params![draft_id], |r| {
+            Ok(crate::send::Attachment { name: r.get(0)?, mime: r.get(1)?, data: r.get(2)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Saved drafts, most recently changed first.
@@ -600,6 +672,7 @@ impl Store {
                     )?;
                 }
             }
+            self.conn.execute("DELETE FROM draft_file WHERE draft_id=?1", params![id])?;
             self.conn.execute("DELETE FROM draft WHERE id=?1", params![id])?;
             Ok(())
         })
@@ -747,6 +820,8 @@ impl Store {
                 "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id=?1)",
                 params![mailbox_id],
             )?;
+            self.conn
+                .execute("DELETE FROM message_part WHERE mailbox_id=?1", params![mailbox_id])?;
             self.conn
                 .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
             Ok(())
@@ -1504,6 +1579,10 @@ impl Store {
                 )
                 .optional()?;
             self.conn.execute(
+                "DELETE FROM message_part WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            self.conn.execute(
                 "DELETE FROM message WHERE mailbox_id=?1 AND uid=?2",
                 params![mailbox_id, uid],
             )?;
@@ -1534,6 +1613,10 @@ impl Store {
                 )
                 .optional()?;
             self.conn.execute(
+                "DELETE FROM message_part WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            self.conn.execute(
                 "UPDATE message SET body_text=?3, body_html=?4, raw=?5, has_attachments=?6 WHERE mailbox_id=?1 AND uid=?2",
                 params![mailbox_id, uid, text, html, raw, has_attachments],
             )?;
@@ -1545,6 +1628,120 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Saves the text/HTML body and RFC 822 headers of a large message fetched
+    /// via `BODYSTRUCTURE`, together with metadata for deferred attachments so
+    /// each attachment can be downloaded on demand.
+    pub(crate) fn save_light_body(
+        &self,
+        mailbox_id: i64,
+        uid: u32,
+        text: &str,
+        html: Option<&str>,
+        headers_raw: &[u8],
+        parts: &[RemoteAttachment],
+    ) -> Result<()> {
+        self.in_transaction(|| {
+            let has_attachments = !parts.is_empty();
+            let rowid: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT rowid FROM message WHERE mailbox_id=?1 AND uid=?2",
+                    params![mailbox_id, uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            self.conn.execute(
+                "UPDATE message SET body_text=?3, body_html=?4, raw=?5, has_attachments=?6 WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid, text, html, headers_raw, has_attachments],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message_part WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid],
+            )?;
+            for p in parts {
+                self.conn.execute(
+                    "INSERT INTO message_part(mailbox_id, uid, section, name, mime, size, encoding, data)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+                    params![mailbox_id, uid, p.section, p.name, p.mime, p.size, p.encoding],
+                )?;
+            }
+            if let Some(rowid) = rowid {
+                self.conn.execute(
+                    "UPDATE message_fts SET body=?2 WHERE rowid=?1",
+                    params![rowid, text],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Deferred attachments recorded for a message fetched via `BODYSTRUCTURE`.
+    pub fn message_parts(&self, account: &Account, folder: &str, uid: u32) -> Result<Vec<RemoteAttachment>> {
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(Vec::new());
+        };
+        let mut st = self.conn.prepare(
+            "SELECT section, name, mime, COALESCE(length(data), size), encoding
+             FROM message_part WHERE mailbox_id=?1 AND uid=?2 ORDER BY rowid",
+        )?;
+        let rows = st.query_map(params![mailbox_id, uid], |r| {
+            Ok(RemoteAttachment {
+                section: r.get(0)?,
+                name: r.get(1)?,
+                mime: r.get(2)?,
+                size: r.get(3)?,
+                encoding: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Cached bytes for a lazily fetched attachment section, if already downloaded.
+    pub fn cached_part_data(
+        &self,
+        account: &Account,
+        folder: &str,
+        uid: u32,
+        section: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data FROM message_part WHERE mailbox_id=?1 AND uid=?2 AND section=?3",
+                params![mailbox_id, uid, section],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub(crate) fn part_info(
+        &self,
+        mailbox_id: i64,
+        uid: u32,
+        section: &str,
+    ) -> Result<Option<(String, Option<Vec<u8>>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT encoding, data FROM message_part WHERE mailbox_id=?1 AND uid=?2 AND section=?3",
+                params![mailbox_id, uid, section],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn save_part_data(&self, mailbox_id: i64, uid: u32, section: &str, data: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message_part SET data=?4, size=?5 WHERE mailbox_id=?1 AND uid=?2 AND section=?3",
+            params![mailbox_id, uid, section, data, data.len() as u32],
+        )?;
+        Ok(())
     }
 
     /// One account's inbox, newest first. Works with no connection: it only
