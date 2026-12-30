@@ -57,6 +57,11 @@ pub struct Server {
     /// When set, searches that name a character set are refused, as strict
     /// servers do for text beyond plain ASCII.
     pub refuse_charset_search: bool,
+    /// When set, advertises COMPRESS=DEFLATE (when has_compress is true) but
+    /// refuses the COMPRESS DEFLATE command with NO.
+    pub refuse_compress: bool,
+    /// When set, refuses UID SEARCH HEADER Message-ID with NO.
+    pub refuse_message_id_search: bool,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
     /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
@@ -329,8 +334,11 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 out.extend(format!("{tag} OK enabled\r\n").bytes());
             }
         } else if upper.starts_with("COMPRESS DEFLATE") {
-            let allow = state.lock().unwrap().has_compress;
-            if allow {
+            let (allow, refuse) = {
+                let s = state.lock().unwrap();
+                (s.has_compress, s.refuse_compress)
+            };
+            if allow && !refuse {
                 state.lock().unwrap().compress_calls += 1;
                 if wr.write_all(format!("{tag} OK compressing\r\n").as_bytes()).await.is_err()
                     || wr.flush().await.is_err()
@@ -411,17 +419,21 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
             }
         } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID") {
-            let wanted = rest[28..].trim().trim_matches('"').to_string();
             let s = state.lock().unwrap();
-            let needle = format!("Message-ID: {wanted}").to_lowercase();
-            let uids: Vec<String> = s
-                .folder(&selected)
-                .messages
-                .iter()
-                .filter(|m| String::from_utf8_lossy(&m.raw).to_lowercase().contains(&needle))
-                .map(|m| m.uid.to_string())
-                .collect();
-            out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
+            if s.refuse_message_id_search {
+                out.extend(format!("{tag} NO search temporarily unavailable\r\n").bytes());
+            } else {
+                let wanted = rest[28..].trim().trim_matches('"').to_string();
+                let needle = format!("Message-ID: {wanted}").to_lowercase();
+                let uids: Vec<String> = s
+                    .folder(&selected)
+                    .messages
+                    .iter()
+                    .filter(|m| String::from_utf8_lossy(&m.raw).to_lowercase().contains(&needle))
+                    .map(|m| m.uid.to_string())
+                    .collect();
+                out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
+            }
         } else if upper.starts_with("UID SEARCH CHARSET") && state.lock().unwrap().refuse_charset_search {
             out.extend(format!("{tag} BAD [BADCHARSET] cannot search that text\r\n").bytes());
         } else if upper.starts_with("UID SEARCH") {
@@ -735,6 +747,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         uid_fetches: 0,
         logouts: 0,
         refuse_charset_search: false,
+        refuse_compress: false,
+        refuse_message_id_search: false,
         changedsince_fetches: 0,
         qresync_fetches: 0,
         status_calls: 0,
