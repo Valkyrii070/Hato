@@ -17,6 +17,8 @@ pub struct Outgoing {
     pub cc: Vec<String>,
     pub subject: String,
     pub body: String,
+    /// People who get the message without the others seeing that they did.
+    pub bcc: Vec<String>,
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     /// The Message-IDs of the whole conversation so far, oldest first, ending
@@ -52,6 +54,7 @@ impl Outgoing {
         Outgoing {
             to: vec![original.from_addr.clone()],
             cc: Vec::new(),
+            bcc: Vec::new(),
             subject: prefixed(&original.subject, &["re:"], "Re:"),
             body: body.to_string(),
             in_reply_to: original.message_id.clone(),
@@ -63,7 +66,13 @@ impl Outgoing {
     /// Carries the original's own conversation history into a reply, read
     /// from the original's saved copy. Without it a reply to a reply names
     /// only its parent, and some mail programs then split the conversation.
+    ///
+    /// It also honours the original's Reply-To: where the sender asked for
+    /// replies at another address, the reply goes there.
     pub fn in_conversation(mut self, original_raw: &[u8]) -> Outgoing {
+        if let (Some(reply_to), Some(first)) = (crate::parts::reply_address(original_raw), self.to.first_mut()) {
+            *first = reply_to;
+        }
         let Some(parent) = self.in_reply_to.clone() else { return self };
         let mut ids = crate::parts::references(original_raw);
         ids.retain(|id| id != &parent);
@@ -111,6 +120,8 @@ pub struct SendReport {
     pub message_id: String,
     /// The Sent folder the copy was saved in, or why it could not be saved.
     /// The message has gone out either way.
+    /// The folder the copy went to, or why it could not be saved. An empty
+    /// name means the mail service keeps its own copy and none was made.
     pub saved_copy: std::result::Result<String, String>,
 }
 
@@ -151,6 +162,10 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     }
     for cc in &out.cc {
         b = b.cc(mailbox(cc, "")?);
+    }
+    // Bcc addresses get the message but are left out of what is sent.
+    for bcc in &out.bcc {
+        b = b.bcc(mailbox(bcc, "")?);
     }
     if let Some(id) = &out.in_reply_to {
         let bracket = |id: &str| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>'));
@@ -208,9 +223,14 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     })?;
 
     // The message is out. A failed copy is reported, not treated as a failed send.
-    let saved_copy = save_to_sent(account, password, &raw)
-        .await
-        .map_err(|e| e.to_string());
+    // Gmail files its own copy of sent mail; a second one would show twice.
+    let saved_copy = if account.save_sent {
+    save_to_sent(account, password, &raw)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(String::new())
+    };
     Ok(SendReport { message_id, saved_copy })
 }
 

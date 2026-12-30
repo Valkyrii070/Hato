@@ -108,6 +108,7 @@ async fn the_outbox_holds_mail_until_the_server_can_be_reached() {
         body: "Sent when back online.".into(),
         in_reply_to: Some("3@example.test".into()),
         references: vec![],
+        bcc: vec![],
         attachments: vec![Attachment { name: "a.bin".into(), mime: "application/octet-stream".into(), data: vec![0, 1, 2, 255] }],
     };
     let id = store.queue_outgoing("test", &out, 100).unwrap();

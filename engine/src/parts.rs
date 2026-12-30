@@ -77,6 +77,50 @@ pub fn recipients(raw: &[u8]) -> Recipients {
     Recipients { to: list(m.to()), cc: list(m.cc()) }
 }
 
+/// The address the sender asked replies to go to, when it differs from the
+/// one the message came from.
+pub fn reply_address(raw: &[u8]) -> Option<String> {
+    let m = MessageParser::default().parse_headers(raw)?;
+    let reply = m.reply_to()?.iter().find_map(|a| a.address().map(|s| s.to_string()))?;
+    let from = m.from().and_then(|f| f.first()).and_then(|a| a.address().map(|s| s.to_string()));
+    if from.as_deref().map(|f| f.eq_ignore_ascii_case(&reply)).unwrap_or(false) {
+        None
+    } else {
+        Some(reply)
+    }
+}
+
+/// A message's HTML with the pictures that travel inside the message put in
+/// place, so they show without fetching anything. `html` is the message's
+/// HTML part as stored.
+pub fn html_with_inline_images(raw: &[u8], html: &str) -> String {
+    use base64::Engine;
+    let Some(m) = MessageParser::default().parse(raw) else { return html.to_string() };
+    let mut out = html.to_string();
+    let mut budget: usize = 12 * 1024 * 1024;
+    for part in m.parts.iter() {
+        let Some(id) = part.content_id() else { continue };
+        let id = id.trim_matches(|c| c == '<' || c == '>');
+        let reference = format!("cid:{id}");
+        if id.is_empty() || !out.contains(&reference) {
+            continue;
+        }
+        let kind = part
+            .content_type()
+            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+            .unwrap_or_default();
+        let data = part.contents();
+        // Pictures only, and not without limit.
+        if !kind.starts_with("image/") || data.len() > budget {
+            continue;
+        }
+        budget -= data.len();
+        let uri = format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data));
+        out = out.replace(&reference, &uri);
+    }
+    out
+}
+
 /// The Message-IDs in a message's References header, oldest first, without
 /// angle brackets.
 pub fn references(raw: &[u8]) -> Vec<String> {

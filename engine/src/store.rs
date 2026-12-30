@@ -49,6 +49,9 @@ pub struct Account {
     pub oauth: bool,
     /// Text added to the end of new messages. Empty for none.
     pub signature: String,
+    /// Whether a copy of sent mail is put in the Sent folder. Off for
+    /// Gmail, which files its own copy, so there would be two.
+    pub save_sent: bool,
 }
 
 /// What a folder is for.
@@ -151,6 +154,7 @@ pub struct Draft {
     pub account: String,
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub in_reply_to: Option<String>,
@@ -366,7 +370,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature FROM account WHERE name=?1",
+                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature, save_sent FROM account WHERE name=?1",
                 params![name],
                 row_to_account,
             )
@@ -443,16 +447,16 @@ impl Store {
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
         if d.id == 0 {
             self.conn.execute(
-                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1)",
-                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id],
+                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty, bcc)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10)",
+                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc],
             )?;
             Ok(self.conn.last_insert_rowid())
         } else {
             self.conn.execute(
-                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, bcc=?10
                  WHERE id=?1",
-                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n")],
+                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc],
             )?;
             Ok(d.id)
         }
@@ -545,7 +549,7 @@ impl Store {
     fn drafts_where(&self, only_changed_of: &str) -> Result<Vec<Draft>> {
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated, COALESCE(refs, ''),
-                    remote_id, origin_id
+                    remote_id, origin_id, COALESCE(bcc, '')
              FROM draft WHERE ?1 = '' OR (account = ?1 AND dirty = 1) ORDER BY updated DESC, id DESC",
         )?;
         let rows = st.query_map(params![only_changed_of], |r| {
@@ -566,6 +570,7 @@ impl Store {
                     .collect(),
                 remote_id: r.get(9)?,
                 origin_id: r.get(10)?,
+                bcc: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -580,7 +585,7 @@ impl Store {
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature FROM account ORDER BY name")?;
+            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature, save_sent FROM account ORDER BY name")?;
         let rows = st.query_map([], row_to_account)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -933,6 +938,14 @@ impl Store {
 
     // ----- signatures and contacts -----
 
+    /// Chooses whether sent mail is copied to the Sent folder, overriding
+    /// what the engine would pick for the mail service.
+    pub fn set_save_sent(&self, account_name: &str, save: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE account SET save_sent=?2 WHERE name=?1", params![account_name, save])?;
+        Ok(())
+    }
+
     /// Sets the text added to the end of the account's new messages.
     pub fn set_signature(&self, account_name: &str, signature: &str) -> Result<()> {
         let changed = self.conn.execute(
@@ -1017,9 +1030,9 @@ impl Store {
     /// Puts a message in the outbox, to be sent when there is a connection.
     pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n")],
+            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n")],
         )?;
         let id = self.conn.last_insert_rowid();
         for (i, a) in out.attachments.iter().enumerate() {
@@ -1037,7 +1050,7 @@ impl Store {
             s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
         };
         let mut st = self.conn.prepare(
-            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, '')
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, ''), COALESCE(bcc, '')
              FROM outbox ORDER BY id",
         )?;
         let mut items = st
@@ -1052,6 +1065,7 @@ impl Store {
                         body: r.get(5)?,
                         in_reply_to: r.get(6)?,
                         references: lines(r.get(9)?),
+                        bcc: lines(r.get(10)?),
                         attachments: Vec::new(),
                     },
                     created: r.get(7)?,
@@ -1273,7 +1287,55 @@ impl Store {
     /// newest first. Every word must match; the last one may be unfinished,
     /// so results appear while typing. Message text is searched once it has
     /// been downloaded.
+    ///
+    /// Words can be narrowed with `from:`, `to:`, `subject:`, `is:unread`,
+    /// `is:read` and `is:flagged` (or `is:starred`), for example
+    /// `from:ingrid is:unread cabin`.
     pub fn search(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut plain: Vec<&str> = Vec::new();
+        let mut filters: Vec<(String, String)> = Vec::new();
+        for term in words.split_whitespace() {
+            match term.split_once(':') {
+                Some((key, value))
+                    if !value.is_empty() && matches!(key.to_lowercase().as_str(), "from" | "to" | "subject" | "is") =>
+                {
+                    filters.push((key.to_lowercase(), value.to_lowercase()));
+                }
+                _ => plain.push(term),
+            }
+        }
+        if filters.is_empty() {
+            return self.search_text(words, limit);
+        }
+        let candidates = if plain.is_empty() {
+            let mut st = self
+                .conn
+                .prepare(&format!("{SUMMARY} ORDER BY m.date DESC, m.uid DESC LIMIT 20000"))?;
+            let rows = st.query_map([], row_to_summary)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            self.search_text(&plain.join(" "), 20000)?
+        };
+        Ok(candidates
+            .into_iter()
+            .filter(|m| {
+                filters.iter().all(|(key, value)| match key.as_str() {
+                    "from" => m.from_name.to_lowercase().contains(value) || m.from_addr.to_lowercase().contains(value),
+                    "to" => m.to.to_lowercase().contains(value),
+                    "subject" => m.subject.to_lowercase().contains(value),
+                    _ => match value.as_str() {
+                        "unread" => !m.seen,
+                        "read" => m.seen,
+                        "flagged" | "starred" => m.flagged,
+                        _ => true,
+                    },
+                })
+            })
+            .take(limit as usize)
+            .collect())
+    }
+
+    fn search_text(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
         // Split the way the index does: letters and digits are words,
         // everything else separates them. Nothing typed can act as a command.
         let tokens: Vec<String> = words
@@ -1362,6 +1424,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("from_name", "TEXT"),
         ("auth", "TEXT"),
         ("signature", "TEXT"),
+        ("save_sent", "INTEGER"),
     ] {
         if !cols.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE account ADD COLUMN {name} {kind};"))?;
@@ -1373,6 +1436,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("mailbox", "floor_uid", "INTEGER"),
         ("outbox", "refs", "TEXT"),
         ("draft", "refs", "TEXT"),
+        ("draft", "bcc", "TEXT"),
+        ("outbox", "bcc", "TEXT"),
         ("draft", "remote_id", "TEXT"),
         ("draft", "origin_id", "TEXT"),
         ("draft", "dirty", "INTEGER NOT NULL DEFAULT 1"),
@@ -1470,6 +1535,13 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         smtp,
         oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),
         signature: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        save_sent: match r.get::<_, Option<bool>>(13)? {
+            Some(chosen) => chosen,
+            None => {
+                let host = r.get::<_, String>(2)?.to_lowercase();
+                !(host.ends_with("gmail.com") || host.ends_with("googlemail.com"))
+            }
+        },
     })
 }
 

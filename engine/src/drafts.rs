@@ -33,6 +33,12 @@ pub fn draft_from_message(summary: &MessageSummary, body: &MessageBody) -> Draft
         account: summary.account.clone(),
         to: sent_to.to.join(", "),
         cc: sent_to.cc.join(", "),
+        bcc: MessageParser::default()
+            .parse_headers(&body.raw[..])
+            .and_then(|m| {
+                m.bcc().map(|a| a.iter().filter_map(|x| x.address().map(|s| s.to_string())).collect::<Vec<_>>().join(", "))
+            })
+            .unwrap_or_default(),
         subject: summary.subject.clone(),
         body: body.text.replace("\r\n", "\n").trim_end().to_string(),
         in_reply_to,
@@ -121,6 +127,9 @@ pub(crate) fn draft_raw(account: &Account, draft: &Draft, copy_id: &str, now: i6
     }
     if !draft.cc.trim().is_empty() {
         head.push_str(&format!("Cc: {}\r\n", header_text(draft.cc.trim())));
+    }
+    if !draft.bcc.trim().is_empty() {
+        head.push_str(&format!("Bcc: {}\r\n", header_text(draft.bcc.trim())));
     }
     head.push_str(&format!("Subject: {}\r\n", header_text(&draft.subject)));
     head.push_str(&format!("Date: {}\r\n", mail_date(now)));
