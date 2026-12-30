@@ -175,14 +175,61 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         builder = builder.authentication(vec![Mechanism::Xoauth2]);
     }
     let transport = builder.build();
-    transport
-        .send(message)
-        .await
-        .map_err(|e| Error::Send(e.to_string()))?;
+    transport.send(message).await.map_err(|e| {
+        // The server answering "no" is a refusal; anything else means it
+        // could not be reached, and the message can be tried again later.
+        if e.is_permanent() || e.is_transient() || e.is_response() {
+            Error::Send(e.to_string())
+        } else {
+            Error::Connect(e.to_string())
+        }
+    })?;
 
     // The message is out. A failed copy is reported, not treated as a failed send.
     let saved_copy = save_to_sent(account, password, &raw)
         .await
         .map_err(|e| e.to_string());
     Ok(SendReport { message_id, saved_copy })
+}
+
+/// What sending the outbox did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OutboxReport {
+    pub sent: u32,
+    /// Messages the server refused. They stay in the outbox with the reason.
+    pub refused: u32,
+    /// Messages still waiting because the server could not be reached.
+    pub waiting: u32,
+}
+
+/// Sends the account's messages waiting in the outbox, oldest first.
+///
+/// A message the server refuses stays in the outbox with the reason, and
+/// the rest are still tried. If the server cannot be reached, everything
+/// left stays for next time and this returns without an error.
+pub async fn flush_outbox(store: &crate::store::Store, account: &Account, password: &str) -> Result<OutboxReport> {
+    let mut report = OutboxReport::default();
+    let items: Vec<_> = store.outbox()?.into_iter().filter(|i| i.account == account.name).collect();
+    let mut offline = false;
+    for item in items {
+        if offline {
+            report.waiting += 1;
+            continue;
+        }
+        match send_message(account, password, &item.message).await {
+            Ok(_) => {
+                store.remove_outgoing(item.id)?;
+                report.sent += 1;
+            }
+            Err(Error::Connect(_)) => {
+                offline = true;
+                report.waiting += 1;
+            }
+            Err(e) => {
+                store.set_outgoing_error(item.id, &e.to_string())?;
+                report.refused += 1;
+            }
+        }
+    }
+    Ok(report)
 }

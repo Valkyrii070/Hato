@@ -47,6 +47,94 @@ pub struct Account {
     /// True when the account signs in with a short-lived OAuth2 access token
     /// (as Google accounts do) and not with a password.
     pub oauth: bool,
+    /// Text added to the end of new messages. Empty for none.
+    pub signature: String,
+}
+
+/// What a folder is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Inbox,
+    Drafts,
+    Sent,
+    Archive,
+    Junk,
+    Trash,
+    Other,
+}
+
+impl Role {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Role::Inbox => "inbox",
+            Role::Drafts => "drafts",
+            Role::Sent => "sent",
+            Role::Archive => "archive",
+            Role::Junk => "junk",
+            Role::Trash => "trash",
+            Role::Other => "other",
+        }
+    }
+    fn parse(s: Option<&str>) -> Role {
+        match s {
+            Some("inbox") => Role::Inbox,
+            Some("drafts") => Role::Drafts,
+            Some("sent") => Role::Sent,
+            Some("archive") => Role::Archive,
+            Some("junk") => Role::Junk,
+            Some("trash") => Role::Trash,
+            _ => Role::Other,
+        }
+    }
+    fn rank(self) -> u8 {
+        match self {
+            Role::Inbox => 0,
+            Role::Drafts => 1,
+            Role::Sent => 2,
+            Role::Archive => 3,
+            Role::Junk => 4,
+            Role::Trash => 5,
+            Role::Other => 6,
+        }
+    }
+}
+
+/// A folder on the server, as last seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The folder's name on the server, for example "Sent Messages".
+    pub name: String,
+    pub role: Role,
+    /// Messages in the local copy. 0 until the folder has been synced.
+    pub total: u32,
+    pub unread: u32,
+    /// When it was last brought in step with the server, if ever.
+    pub last_sync: Option<i64>,
+}
+
+/// Someone mail has been exchanged with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub name: String,
+    pub address: String,
+}
+
+/// A message waiting in the outbox to be sent.
+#[derive(Debug, Clone)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub account: String,
+    pub message: crate::send::Outgoing,
+    pub created: i64,
+    /// Why the server refused it, if it did.
+    pub error: Option<String>,
+}
+
+/// A change queued for the server, with the folder it applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pending {
+    Act(Action),
+    Move { uid: u32, to: String },
 }
 
 /// A message being written, kept on this computer until it is sent.
@@ -82,6 +170,10 @@ pub struct MessageSummary {
     pub thread_key: String,
     /// The first words of the message text, once it has been downloaded.
     pub preview: String,
+    /// The folder this copy is in, for example "INBOX".
+    pub folder: String,
+    /// The addresses it was sent to, separated by commas.
+    pub to: String,
 }
 
 /// A group of messages that reply to one another, as one row in the list.
@@ -174,6 +266,24 @@ CREATE TABLE IF NOT EXISTS draft (
   in_reply_to TEXT,
   updated INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY,
+  account TEXT NOT NULL,
+  recipients TEXT NOT NULL,
+  cc TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  in_reply_to TEXT,
+  created INTEGER NOT NULL,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS outbox_file (
+  outbox_id INTEGER NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
   tokenize = 'unicode61 remove_diacritics 2'
@@ -181,7 +291,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 ";
 
 const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged,
-  m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key, substr(COALESCE(m.body_text, ''), 1, 240)
+  m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key, substr(COALESCE(m.body_text, ''), 1, 240),
+  b.name, COALESCE(m.recipients, '')
   FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id";
 
 impl Store {
@@ -236,7 +347,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth FROM account WHERE name=?1",
+                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature FROM account WHERE name=?1",
                 params![name],
                 row_to_account,
             )
@@ -302,6 +413,7 @@ impl Store {
         self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
         self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
         self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
+        self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
         self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
         Ok(())
     }
@@ -356,7 +468,7 @@ impl Store {
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth FROM account ORDER BY name")?;
+            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature FROM account ORDER BY name")?;
         let rows = st.query_map([], row_to_account)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -422,7 +534,12 @@ impl Store {
     /// Does an action now in the local copy and queues it for the server.
     /// Needs no connection; the next sync carries it out.
     pub fn queue(&self, account: &Account, action: Action) -> Result<()> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        self.queue_in(account, "INBOX", action)
+    }
+
+    /// Like `queue`, for a message in any folder.
+    pub fn queue_in(&self, account: &Account, folder: &str, action: Action) -> Result<()> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
         let uid = match action {
             Action::SetSeen { uid, .. }
             | Action::SetFlagged { uid, .. }
@@ -430,7 +547,7 @@ impl Store {
             | Action::Delete { uid } => uid,
         };
         let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
-            return Err(Error::Other(format!("message {uid} is not in the inbox")));
+            return Err(Error::Other(format!("message {uid} is not in {}", if folder == "INBOX" { "the inbox" } else { folder })));
         };
         let (kind, value) = match action {
             Action::SetSeen { seen: v, .. } => {
@@ -451,8 +568,26 @@ impl Store {
             }
         };
         self.conn.execute(
-            "INSERT INTO pending(account_id, kind, uid, value) VALUES (?1,?2,?3,?4)",
-            params![account.id, kind, uid, value],
+            "INSERT INTO pending(account_id, kind, uid, value, mailbox) VALUES (?1,?2,?3,?4,?5)",
+            params![account.id, kind, uid, value, folder],
+        )?;
+        Ok(())
+    }
+
+    /// Moves a message to another folder: gone from `folder` locally at
+    /// once, moved on the server at the next sync.
+    pub fn queue_move(&self, account: &Account, folder: &str, uid: u32, to: &str) -> Result<()> {
+        if folder == to {
+            return Ok(());
+        }
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
+            return Err(Error::Other(format!("message {uid} is not in {}", if folder == "INBOX" { "the inbox" } else { folder })));
+        }
+        self.remove_message(mailbox_id, uid)?;
+        self.conn.execute(
+            "INSERT INTO pending(account_id, kind, uid, value, mailbox, target) VALUES (?1,'move',?2,1,?3,?4)",
+            params![account.id, uid, folder, to],
         )?;
         Ok(())
     }
@@ -477,21 +612,23 @@ impl Store {
     }
 
     /// Queued actions, oldest first, each with the id to clear it by.
-    pub(crate) fn pending(&self, account_id: i64) -> Result<Vec<(i64, Action)>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT id, kind, uid, value FROM pending WHERE account_id=?1 ORDER BY id")?;
+    pub(crate) fn pending(&self, account_id: i64) -> Result<Vec<(i64, String, Pending)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, kind, uid, value, mailbox, target FROM pending WHERE account_id=?1 ORDER BY id",
+        )?;
         let rows = st.query_map(params![account_id], |r| {
             let kind: String = r.get(1)?;
             let uid: u32 = r.get(2)?;
             let value: bool = r.get(3)?;
             Ok((
                 r.get::<_, i64>(0)?,
+                r.get::<_, String>(4)?,
                 match kind.as_str() {
-                    "seen" => Action::SetSeen { uid, seen: value },
-                    "flagged" => Action::SetFlagged { uid, flagged: value },
-                    "archive" => Action::Archive { uid },
-                    _ => Action::Delete { uid },
+                    "seen" => Pending::Act(Action::SetSeen { uid, seen: value }),
+                    "flagged" => Pending::Act(Action::SetFlagged { uid, flagged: value }),
+                    "archive" => Pending::Act(Action::Archive { uid }),
+                    "move" => Pending::Move { uid, to: r.get::<_, Option<String>>(5)?.unwrap_or_default() },
+                    _ => Pending::Act(Action::Delete { uid }),
                 },
             ))
         })?;
@@ -503,10 +640,232 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn clear_all_pending(&self, account_id: i64) -> Result<u32> {
-        Ok(self
+    /// Drops the actions queued for one folder, when its message numbers
+    /// have become void.
+    pub(crate) fn clear_pending_in(&self, account_id: i64, folder: &str) -> Result<u32> {
+        Ok(self.conn.execute(
+            "DELETE FROM pending WHERE account_id=?1 AND mailbox=?2",
+            params![account_id, folder],
+        )? as u32)
+    }
+
+    // ----- folders -----
+
+    /// Records the folders the server has. Folders that are gone from the
+    /// server are dropped here with their local copies.
+    pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<()> {
+        for (name, role) in folders {
+            let id = self.mailbox_id(account_id, name)?;
+            self.conn.execute(
+                "UPDATE mailbox SET role=?2 WHERE id=?1",
+                params![id, role.as_str()],
+            )?;
+        }
+        let mut st = self.conn.prepare("SELECT id, name FROM mailbox WHERE account_id=?1")?;
+        let have: Vec<(i64, String)> = st
+            .query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (id, name) in have {
+            if name != "INBOX" && !folders.iter().any(|f| f.0 == name) {
+                self.clear_mailbox(id)?;
+                self.conn.execute("DELETE FROM mailbox WHERE id=?1", params![id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The account's folders as last seen on the server: the inbox first,
+    /// then Drafts, Sent, Archive, Junk and Trash, then the rest by name.
+    pub fn folders(&self, account: &Account) -> Result<Vec<Folder>> {
+        self.mailbox_id(account.id, "INBOX")?;
+        let mut st = self.conn.prepare(
+            "SELECT b.name, b.role, b.last_sync,
+                    (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id),
+                    (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id AND m.seen=0)
+             FROM mailbox b WHERE b.account_id=?1",
+        )?;
+        let mut out = st
+            .query_map(params![account.id], |r| {
+                let name: String = r.get(0)?;
+                let role = if name == "INBOX" {
+                    Role::Inbox
+                } else {
+                    Role::parse(r.get::<_, Option<String>>(1)?.as_deref())
+                };
+                Ok(Folder { name, role, last_sync: r.get(2)?, total: r.get(3)?, unread: r.get(4)? })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out.sort_by(|a, b| {
+            (a.role.rank(), a.name.to_lowercase()).cmp(&(b.role.rank(), b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// The name of the account's folder with this role, if it has one.
+    pub fn folder_with_role(&self, account: &Account, role: Role) -> Result<Option<String>> {
+        Ok(self.folders(account)?.into_iter().find(|f| f.role == role).map(|f| f.name))
+    }
+
+    /// The local copy of one folder, newest first.
+    pub fn folder_messages(&self, account: &Account, folder: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE m.mailbox_id=?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![mailbox_id, limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ----- signatures and contacts -----
+
+    /// Sets the text added to the end of the account's new messages.
+    pub fn set_signature(&self, account_name: &str, signature: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE account SET signature=?2 WHERE name=?1",
+            params![account_name, signature.trim_end()],
+        )?;
+        if changed == 0 {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        }
+        Ok(())
+    }
+
+    /// People whose name or address starts with what was typed, taken from
+    /// mail received and sent. The ones written to come first, then the
+    /// ones heard from most.
+    pub fn contacts(&self, typed: &str, limit: usize) -> Result<Vec<Contact>> {
+        let typed = typed.trim().to_lowercase();
+        if typed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mine: Vec<String> = self
+            .accounts()?
+            .iter()
+            .filter_map(|a| a.smtp.as_ref().map(|s| s.from_addr.to_lowercase()))
+            .collect();
+        let matches = |name: &str, address: &str| {
+            let address = address.to_lowercase();
+            address.starts_with(&typed)
+                || name.to_lowercase().split_whitespace().any(|w| w.starts_with(&typed))
+                || name.to_lowercase().starts_with(&typed)
+        };
+        // Address -> (name, score).
+        let mut found: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
+        let mut st = self.conn.prepare(
+            "SELECT m.recipients FROM message m JOIN mailbox b ON b.id=m.mailbox_id
+             WHERE b.role='sent' AND m.recipients IS NOT NULL ORDER BY m.date DESC LIMIT 3000",
+        )?;
+        let sent: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for list in sent {
+            for address in list.split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                if matches("", address) {
+                    found.entry(address.to_lowercase()).or_insert((String::new(), 0)).1 += 1000;
+                }
+            }
+        }
+        let mut st = self.conn.prepare(
+            "SELECT from_name, from_addr, COUNT(*) FROM message WHERE from_addr != ''
+             GROUP BY lower(from_addr) ORDER BY MAX(date) DESC LIMIT 5000",
+        )?;
+        let senders: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (name, address, count) in senders {
+            let key = address.to_lowercase();
+            if let Some(entry) = found.get_mut(&key) {
+                // Written to before: now there is a name to go with it.
+                if entry.0.is_empty() {
+                    entry.0 = name;
+                }
+                entry.1 += count;
+            } else if matches(&name, &address) {
+                found.insert(key, (name, count));
+            }
+        }
+        let mut out: Vec<(String, String, i64)> = found
+            .into_iter()
+            .filter(|(address, _)| !mine.contains(address))
+            .map(|(address, (name, score))| (name, address, score))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        Ok(out
+            .into_iter()
+            .take(limit)
+            .map(|(name, address, _)| Contact { name, address })
+            .collect())
+    }
+
+    // ----- the outbox -----
+
+    /// Puts a message in the outbox, to be sent when there is a connection.
+    pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        for (i, a) in out.attachments.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO outbox_file(outbox_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
+                params![id, i as i64, a.name, a.mime, a.data],
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// Messages waiting to be sent, oldest first.
+    pub fn outbox(&self) -> Result<Vec<OutboxItem>> {
+        let lines = |s: String| -> Vec<String> {
+            s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
+        };
+        let mut st = self.conn.prepare(
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error
+             FROM outbox ORDER BY id",
+        )?;
+        let mut items = st
+            .query_map([], |r| {
+                Ok(OutboxItem {
+                    id: r.get(0)?,
+                    account: r.get(1)?,
+                    message: crate::send::Outgoing {
+                        to: lines(r.get(2)?),
+                        cc: lines(r.get(3)?),
+                        subject: r.get(4)?,
+                        body: r.get(5)?,
+                        in_reply_to: r.get(6)?,
+                        attachments: Vec::new(),
+                    },
+                    created: r.get(7)?,
+                    error: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut files = self
             .conn
-            .execute("DELETE FROM pending WHERE account_id=?1", params![account_id])? as u32)
+            .prepare("SELECT name, mime, data FROM outbox_file WHERE outbox_id=?1 ORDER BY position")?;
+        for item in &mut items {
+            item.message.attachments = files
+                .query_map(params![item.id], |r| {
+                    Ok(crate::send::Attachment { name: r.get(0)?, mime: r.get(1)?, data: r.get(2)? })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        Ok(items)
+    }
+
+    /// Takes a message out of the outbox without sending it.
+    pub fn remove_outgoing(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM outbox_file WHERE outbox_id=?1", params![id])?;
+        self.conn.execute("DELETE FROM outbox WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub(crate) fn set_outgoing_error(&self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute("UPDATE outbox SET error=?2 WHERE id=?1", params![id, error])?;
+        Ok(())
     }
 
     // ----- messages -----
@@ -533,12 +892,13 @@ impl Store {
         size: u32,
         message_id: Option<&str>,
         thread_key: &str,
+        recipients: &str,
     ) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO message
-             (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key],
+             (mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients],
         )?;
         self.conn.execute(
             "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
@@ -612,7 +972,12 @@ impl Store {
 
     /// One message from the local copy of the inbox.
     pub fn message(&self, account: &Account, uid: u32) -> Result<Option<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        self.message_in(account, "INBOX", uid)
+    }
+
+    /// One message from the local copy of any folder.
+    pub fn message_in(&self, account: &Account, folder: &str, uid: u32) -> Result<Option<MessageSummary>> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
         Ok(self
             .conn
             .query_row(
@@ -671,13 +1036,20 @@ impl Store {
         Ok(out)
     }
 
-    /// The messages of one conversation, oldest first.
+    /// The messages of one conversation, oldest first: those in the inbox
+    /// together with your own replies from the Sent folder.
     pub fn conversation(&self, account: &Account, thread_key: &str) -> Result<Vec<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        self.conversation_in(account, "INBOX", thread_key)
+    }
+
+    /// Like `conversation`, for a conversation seen from another folder.
+    pub fn conversation_in(&self, account: &Account, folder: &str, thread_key: &str) -> Result<Vec<MessageSummary>> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
         let mut st = self.conn.prepare(&format!(
-            "{SUMMARY} WHERE m.mailbox_id=?1 AND m.thread_key=?2 ORDER BY m.date, m.uid"
+            "{SUMMARY} WHERE m.thread_key=?2 AND b.account_id=?3 AND (m.mailbox_id=?1 OR b.role='sent')
+             ORDER BY m.date, m.uid"
         ))?;
-        let rows = st.query_map(params![mailbox_id, thread_key], row_to_summary)?;
+        let rows = st.query_map(params![mailbox_id, thread_key, account.id], row_to_summary)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -728,7 +1100,20 @@ impl Store {
 
     /// The saved copy of a message body, if it has been downloaded.
     pub fn body(&self, account: &Account, uid: u32) -> Result<Option<MessageBody>> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        self.body_in(account, "INBOX", uid)
+    }
+
+    /// The saved body of the message a summary stands for.
+    pub fn body_of(&self, m: &MessageSummary) -> Result<Option<MessageBody>> {
+        match self.account(&m.account)? {
+            Some(account) => self.body_in(&account, &m.folder, m.uid),
+            None => Ok(None),
+        }
+    }
+
+    /// The saved copy of a message body in any folder.
+    pub fn body_in(&self, account: &Account, folder: &str, uid: u32) -> Result<Option<MessageBody>> {
+        let mailbox_id = self.mailbox_id(account.id, folder)?;
         Ok(self
             .conn
             .query_row(
@@ -760,9 +1145,25 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("from_addr", "TEXT"),
         ("from_name", "TEXT"),
         ("auth", "TEXT"),
+        ("signature", "TEXT"),
     ] {
         if !cols.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE account ADD COLUMN {name} {kind};"))?;
+        }
+    }
+    // Folders beyond the inbox came later.
+    for (table, name, kind) in [
+        ("mailbox", "role", "TEXT"),
+        ("message", "recipients", "TEXT"),
+        ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
+        ("pending", "target", "TEXT"),
+    ] {
+        let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == name) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind};"))?;
         }
     }
 
@@ -806,6 +1207,8 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
+        folder: r.get(13)?,
+        to: r.get(14)?,
     })
 }
 
@@ -842,6 +1245,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         },
         smtp,
         oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),
+        signature: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
     })
 }
 
@@ -886,7 +1290,7 @@ impl Store {
         for (mailbox, uid, subject, name, addr, date, seen, flagged, reply_to, body) in mail {
             let id = format!("m{uid}@{}", if mailbox == a { "example.test" } else { "example.org" });
             let thread = reply_to.map(|s| s.to_string()).unwrap_or_else(|| id.clone());
-            self.insert_message(mailbox, uid, subject, name, addr, date, seen, flagged, body.len() as u32, Some(&id), &thread)?;
+            self.insert_message(mailbox, uid, subject, name, addr, date, seen, flagged, body.len() as u32, Some(&id), &thread, "you@example.test")?;
             self.save_body(mailbox, uid, body, None, body.as_bytes())?;
             self.mark_synced(mailbox, base + 10 * 3600)?;
         }

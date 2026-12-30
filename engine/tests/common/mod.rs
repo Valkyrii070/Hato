@@ -37,6 +37,7 @@ pub struct Server {
     pub folders: Vec<Folder>,
     pub has_move: bool,
     pub has_uidplus: bool,
+    pub has_idle: bool,
     pub next_uid: u32,
 }
 
@@ -156,7 +157,8 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let s = state.lock().unwrap();
             out.extend(
                 format!(
-                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}\r\n{tag} OK done\r\n",
+                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}\r\n{tag} OK done\r\n",
+                    if s.has_idle { " IDLE" } else { "" },
                     if s.has_move { " MOVE" } else { "" },
                     if s.has_uidplus { " UIDPLUS" } else { "" }
                 )
@@ -314,6 +316,37 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 });
                 out.extend(format!("{tag} OK expunge done\r\n").bytes());
             }
+        } else if upper.starts_with("IDLE") {
+            // Announce changes to the selected folder until the client says DONE.
+            let snapshot = |state: &Arc<Mutex<Server>>, selected: &str| -> (usize, Vec<Vec<String>>) {
+                let s = state.lock().unwrap();
+                match s.folders.iter().find(|f| f.name == selected) {
+                    Some(f) => (f.messages.len(), f.messages.iter().map(|m| m.flags.clone()).collect()),
+                    None => (0, Vec::new()),
+                }
+            };
+            let before = snapshot(&state, &selected);
+            let _ = wr.write_all(b"+ idling\r\n").await;
+            let mut announced = false;
+            loop {
+                let mut done = String::new();
+                tokio::select! {
+                    r = rd.read_line(&mut done) => {
+                        if matches!(r, Ok(0) | Err(_)) {
+                            return;
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
+                        let now = snapshot(&state, &selected);
+                        if !announced && now != before {
+                            announced = true;
+                            let _ = wr.write_all(format!("* {} EXISTS\r\n", now.0).as_bytes()).await;
+                        }
+                    }
+                }
+            }
+            out.extend(format!("{tag} OK idle done\r\n").bytes());
         } else if upper.starts_with("LOGOUT") {
             out.extend(format!("* BYE bye\r\n{tag} OK done\r\n").bytes());
             let _ = wr.write_all(&out).await;
@@ -333,6 +366,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         uid_validity: 7,
         has_move: true,
         has_uidplus: true,
+        has_idle: true,
         next_uid: 4,
         folders: vec![
             Folder {

@@ -5,7 +5,9 @@
 //! is read from the store, so mail stays readable offline.
 //!
 //! Stage 1: read-only inbox. Stage 2: mark read, flag, archive, delete, send.
-//! Stage 3 so far: all inboxes in one list, conversations and search.
+//! Stage 3: all inboxes in one list, conversations and search. Stage 4:
+//! attachments, drafts, token sign-in. Stage 5: every folder, moving mail,
+//! an outbox for sending offline, instant delivery, signatures, contacts.
 
 pub mod error;
 pub mod imap;
@@ -14,9 +16,13 @@ pub mod send;
 pub mod store;
 
 pub use error::{Error, Result};
-pub use imap::{archive, check_sign_in, delete, fetch_body, set_flagged, set_seen, sync_inbox, SyncReport};
+pub use imap::{
+    archive, check_sign_in, delete, fetch_body, fetch_body_in, set_flagged, set_seen, sync_folder, sync_inbox,
+    wait_for_change, SyncReport,
+};
 pub use parts::{attachment_data, attachments, recipients, AttachmentInfo, Recipients};
-pub use send::{send_message, Attachment, Outgoing, SendReport};
+pub use send::{flush_outbox, send_message, Attachment, OutboxReport, Outgoing, SendReport};
 pub use store::{
-    Account, Action, Conversation, Draft, MessageBody, MessageSummary, Security, Smtp, SmtpSecurity, Store,
+    Account, Action, Contact, Conversation, Draft, Folder, MessageBody, MessageSummary, OutboxItem, Role,
+    Security, Smtp, SmtpSecurity, Store,
 };

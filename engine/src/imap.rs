@@ -1,7 +1,7 @@
 //! Talking to the mail server and keeping the local store in step with it.
 
 use crate::error::{Error, Result};
-use crate::store::{is_loopback, Account, Action, MessageBody, Security, Store};
+use crate::store::{is_loopback, Account, Action, MessageBody, Pending, Role, Security, Store};
 use async_imap::types::{Flag, NameAttribute};
 use futures::TryStreamExt;
 use mail_parser::{HeaderValue, MessageParser};
@@ -65,8 +65,74 @@ macro_rules! with_session {
 /// Brings the local copy of the inbox in step with the server.
 ///
 /// The password is used for this one sign-in and is not kept anywhere.
+///
+/// It also refreshes the list of folders, brings the Sent folder in step (so
+/// your own replies show in conversations), and carries out changes queued
+/// in any other folder. The report describes the inbox.
 pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Result<SyncReport> {
-    with_session!(account, password, |s| sync_session(store, account, &mut s).await)
+    with_session!(account, password, |s| {
+        let folders = list_folders(&mut s).await?;
+        store.set_folders(account.id, &folders)?;
+        // Folders with changes waiting go first, so that mail moved into
+        // the inbox from elsewhere is there when the inbox is read.
+        let sent: Vec<String> = folders.iter().filter(|f| f.1 == Role::Sent).map(|f| f.0.clone()).collect();
+        let mut waiting: Vec<String> = Vec::new();
+        for (_, folder, _) in store.pending(account.id)? {
+            if folder != "INBOX" && !sent.contains(&folder) && !waiting.contains(&folder) {
+                waiting.push(folder);
+            }
+        }
+        for folder in waiting {
+            // Another folder failing does not stop the inbox. A dropped
+            // connection shows at the next step.
+            let _ = sync_mailbox(store, account, &mut s, &folder).await;
+        }
+        let report = sync_mailbox(store, account, &mut s, "INBOX").await?;
+        for folder in sent {
+            let _ = sync_mailbox(store, account, &mut s, &folder).await;
+        }
+        Ok(report)
+    })
+}
+
+/// Brings the local copy of any one folder in step with the server.
+pub async fn sync_folder(store: &Store, account: &Account, password: &str, folder: &str) -> Result<SyncReport> {
+    with_session!(account, password, |s| sync_mailbox(store, account, &mut s, folder).await)
+}
+
+/// Waits until the server reports a change in the inbox (new mail, or mail
+/// read or removed elsewhere), or until `max_wait` has passed. Returns true
+/// when something changed. Uses IMAP IDLE, so it costs nothing while waiting.
+///
+/// Servers drop idle connections after about half an hour; keep `max_wait`
+/// under that and call again.
+pub async fn wait_for_change(account: &Account, password: &str, max_wait: std::time::Duration) -> Result<bool> {
+    match account.security {
+        Security::Tls => idle_once(sign_in(tls_stream(account).await?, account, password).await?, max_wait).await,
+        Security::PlainLocalOnly => {
+            idle_once(sign_in(plain_stream(account).await?, account, password).await?, max_wait).await
+        }
+    }
+}
+
+async fn idle_once<S>(mut s: Session<S>, max_wait: std::time::Duration) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    if !s.capabilities().await?.has_str("IDLE") {
+        let _ = s.logout().await;
+        return Err(Error::Other("this server cannot announce new mail".into()));
+    }
+    s.select("INBOX").await?;
+    let mut idle = s.idle();
+    idle.init().await?;
+    let changed = {
+        let (wait, _stop) = idle.wait_with_timeout(max_wait);
+        matches!(wait.await?, async_imap::extensions::idle::IdleResponse::NewData(_))
+    };
+    let mut s = idle.done().await?;
+    let _ = s.logout().await;
+    Ok(changed)
 }
 
 /// Downloads one message in full and saves it, so it can be read offline.
@@ -76,7 +142,18 @@ pub async fn fetch_body(
     password: &str,
     uid: u32,
 ) -> Result<MessageBody> {
-    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, uid).await)
+    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, "INBOX", uid).await)
+}
+
+/// Like `fetch_body`, for a message in any folder.
+pub async fn fetch_body_in(
+    store: &Store,
+    account: &Account,
+    password: &str,
+    folder: &str,
+    uid: u32,
+) -> Result<MessageBody> {
+    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, folder, uid).await)
 }
 
 /// Marks a message read or unread, on the server and in the local copy.
@@ -92,63 +169,100 @@ pub async fn set_flagged(store: &Store, account: &Account, password: &str, uid: 
 /// Moves a message out of the inbox into the account's Archive folder.
 /// Returns the folder it went to.
 pub async fn archive(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
-    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Special::Archive).await)
+    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Archive).await)
 }
 
 /// Moves a message to the account's Trash folder. Nothing is erased for good.
 /// Returns the folder it went to.
 pub async fn delete(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
-    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Special::Trash).await)
+    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Trash).await)
 }
 
 /// Saves a copy of a sent message in the account's Sent folder, marked read.
 /// Returns the folder it went to.
 pub(crate) async fn save_to_sent(account: &Account, password: &str, raw: &[u8]) -> Result<String> {
     with_session!(account, password, |s| {
-        let folder = special_folder(&mut s, Special::Sent).await?;
+        let folder = special_folder(&mut s, Role::Sent).await?;
         s.append(&folder, Some("(\\Seen)"), None, raw).await?;
         Ok(folder)
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Special {
-    Archive,
-    Trash,
-    Sent,
-}
+type Special = Role;
 
-/// Finds a special folder: first by the role the server reports, then by the
-/// names servers commonly use.
-async fn special_folder<S>(s: &mut Session<S>, which: Special) -> Result<String>
+/// The folders on the server and what each is for: by the role the server
+/// reports, or failing that by the names servers commonly use.
+async fn list_folders<S>(s: &mut Session<S>) -> Result<Vec<(String, Role)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
-    let by_role = names.iter().find(|n| {
-        n.attributes().iter().any(|a| {
-            matches!(
-                (which, a),
-                (Special::Archive, NameAttribute::Archive)
-                    | (Special::Trash, NameAttribute::Trash)
-                    | (Special::Sent, NameAttribute::Sent)
-            )
-        })
-    });
-    if let Some(n) = by_role {
-        return Ok(n.name().to_string());
+    let mut out: Vec<(String, Role)> = Vec::new();
+    for n in &names {
+        if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
+            continue;
+        }
+        let name = n.name().to_string();
+        let role = if name.eq_ignore_ascii_case("INBOX") {
+            Role::Inbox
+        } else {
+            n.attributes()
+                .iter()
+                .find_map(|a| match a {
+                    NameAttribute::Archive => Some(Role::Archive),
+                    NameAttribute::Trash => Some(Role::Trash),
+                    NameAttribute::Sent => Some(Role::Sent),
+                    NameAttribute::Drafts => Some(Role::Drafts),
+                    NameAttribute::Junk => Some(Role::Junk),
+                    _ => None,
+                })
+                .unwrap_or(Role::Other)
+        };
+        out.push((if role == Role::Inbox { "INBOX".to_string() } else { name }, role));
     }
-    let (candidates, label): (&[&str], &str) = match which {
-        Special::Archive => (&["Archive", "Archives", "[Gmail]/All Mail"], "Archive"),
-        Special::Trash => (&["Deleted Messages", "Trash", "Deleted Items", "[Gmail]/Trash"], "Trash"),
-        Special::Sent => (&["Sent Messages", "Sent", "Sent Items", "[Gmail]/Sent Mail"], "Sent"),
-    };
-    for c in candidates {
-        if let Some(n) = names.iter().find(|n| n.name().eq_ignore_ascii_case(c)) {
-            return Ok(n.name().to_string());
+    // Roles the server did not report are guessed from the usual names.
+    for role in [Role::Archive, Role::Trash, Role::Sent, Role::Drafts, Role::Junk] {
+        if out.iter().any(|f| f.1 == role) {
+            continue;
+        }
+        for c in usual_names(role) {
+            if let Some(f) = out.iter_mut().find(|f| f.1 == Role::Other && f.0.eq_ignore_ascii_case(c)) {
+                f.1 = role;
+                break;
+            }
         }
     }
-    Err(Error::Other(format!("this account has no {label} folder")))
+    Ok(out)
+}
+
+fn usual_names(role: Role) -> &'static [&'static str] {
+    match role {
+        Role::Archive => &["Archive", "Archives", "[Gmail]/All Mail"],
+        Role::Trash => &["Deleted Messages", "Trash", "Deleted Items", "[Gmail]/Trash"],
+        Role::Sent => &["Sent Messages", "Sent", "Sent Items", "[Gmail]/Sent Mail"],
+        Role::Drafts => &["Drafts", "[Gmail]/Drafts"],
+        Role::Junk => &["Junk", "Spam", "Junk E-mail", "[Gmail]/Spam"],
+        _ => &[],
+    }
+}
+
+/// Finds the folder with a role such as Archive, Trash or Sent.
+async fn special_folder<S>(s: &mut Session<S>, which: Special) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let label = match which {
+        Role::Archive => "Archive",
+        Role::Trash => "Trash",
+        Role::Sent => "Sent",
+        _ => "such",
+    };
+    list_folders(s)
+        .await?
+        .into_iter()
+        .find(|f| f.1 == which)
+        .map(|f| f.0)
+        .ok_or_else(|| Error::Other(format!("this account has no {label} folder")))
 }
 
 async fn set_flag_session<S>(
@@ -166,7 +280,7 @@ where
     let Some((_, seen, flagged)) = store.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     };
-    server_set_flag(s, uid, flag, on).await?;
+    server_set_flag(s, "INBOX", uid, flag, on).await?;
     let (seen, flagged) = if flag == "\\Seen" { (on, flagged) } else { (seen, on) };
     store.set_flags(mailbox_id, uid, seen, flagged)?;
     Ok(())
@@ -186,30 +300,30 @@ where
     if !store.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     }
-    let folder = server_move(s, uid, to).await?;
+    let folder = special_folder(s, to).await?;
+    server_move(s, "INBOX", uid, &folder).await?;
     store.remove_message(mailbox_id, uid)?;
     Ok(folder)
 }
 
 /// Sets or clears one flag on the server.
-async fn server_set_flag<S>(s: &mut Session<S>, uid: u32, flag: &str, on: bool) -> Result<()>
+async fn server_set_flag<S>(s: &mut Session<S>, folder: &str, uid: u32, flag: &str, on: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    s.select("INBOX").await?;
+    s.select(folder).await?;
     let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
     let _: Vec<_> = s.uid_store(uid.to_string(), query).await?.try_collect().await?;
     Ok(())
 }
 
-/// Moves one inbox message to a special folder on the server.
-async fn server_move<S>(s: &mut Session<S>, uid: u32, to: Special) -> Result<String>
+/// Moves one message from `from` to the folder `folder` on the server.
+async fn server_move<S>(s: &mut Session<S>, from: &str, uid: u32, folder: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    let folder = special_folder(s, to).await?;
     let caps = s.capabilities().await?;
-    s.select("INBOX").await?;
+    s.select(from).await?;
     let set = uid.to_string();
     if caps.has_str("MOVE") {
         s.uid_mv(&set, &folder).await?;
@@ -228,7 +342,7 @@ where
             let _: Vec<_> = s.expunge().await?.try_collect().await?;
         }
     }
-    Ok(folder)
+    Ok(())
 }
 
 /// True when the server understood the request and said no. Such an action
@@ -242,22 +356,35 @@ fn refused(e: &Error) -> bool {
     )
 }
 
-/// Carries out the actions queued while offline, oldest first.
+/// Carries out the actions queued for one folder while offline, oldest first.
 async fn send_pending<S>(
     store: &Store,
     account: &Account,
     s: &mut Session<S>,
+    folder: &str,
     report: &mut SyncReport,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    for (id, action) in store.pending(account.id)? {
-        let result = match action {
-            Action::SetSeen { uid, seen } => server_set_flag(s, uid, "\\Seen", seen).await,
-            Action::SetFlagged { uid, flagged } => server_set_flag(s, uid, "\\Flagged", flagged).await,
-            Action::Archive { uid } => server_move(s, uid, Special::Archive).await.map(|_| ()),
-            Action::Delete { uid } => server_move(s, uid, Special::Trash).await.map(|_| ()),
+    for (id, in_folder, pending) in store.pending(account.id)? {
+        if in_folder != folder {
+            continue;
+        }
+        let result = match pending {
+            Pending::Act(Action::SetSeen { uid, seen }) => server_set_flag(s, folder, uid, "\\Seen", seen).await,
+            Pending::Act(Action::SetFlagged { uid, flagged }) => {
+                server_set_flag(s, folder, uid, "\\Flagged", flagged).await
+            }
+            Pending::Act(Action::Archive { uid }) => match special_folder(s, Role::Archive).await {
+                Ok(to) => server_move(s, folder, uid, &to).await,
+                Err(e) => Err(e),
+            },
+            Pending::Act(Action::Delete { uid }) => match special_folder(s, Role::Trash).await {
+                Ok(to) => server_move(s, folder, uid, &to).await,
+                Err(e) => Err(e),
+            },
+            Pending::Move { uid, to } => server_move(s, folder, uid, &to).await,
         };
         match result {
             Ok(()) => {
@@ -380,26 +507,26 @@ fn flags_of(f: &async_imap::types::Fetch) -> (bool, bool) {
     (seen, flagged)
 }
 
-async fn sync_session<S>(store: &Store, account: &Account, s: &mut Session<S>) -> Result<SyncReport>
+async fn sync_mailbox<S>(store: &Store, account: &Account, s: &mut Session<S>, folder: &str) -> Result<SyncReport>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let mut report = SyncReport::default();
-    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    let mailbox_id = store.mailbox_id(account.id, folder)?;
 
     // A changed UIDVALIDITY voids every stored message number, including
     // the ones queued actions refer to, so check it before sending those.
-    let first = s.select("INBOX").await?;
+    let first = s.select(folder).await?;
     if let (Some(v), Some(old)) = (first.uid_validity, store.uid_validity(mailbox_id)?) {
         if old != v {
-            report.actions_failed += store.clear_all_pending(account.id)?;
+            report.actions_failed += store.clear_pending_in(account.id, folder)?;
         }
     }
 
     // 0. Carry out what was done offline, so the steps below see the result.
-    send_pending(store, account, s, &mut report).await?;
+    send_pending(store, account, s, folder, &mut report).await?;
 
-    let mailbox = s.select("INBOX").await?;
+    let mailbox = s.select(folder).await?;
     report.total_on_server = mailbox.exists;
 
     // A changed UIDVALIDITY means every stored message number is void.
@@ -474,6 +601,11 @@ where
             let (seen, flagged) = flags_of(f);
             let header = f.header().unwrap_or_default();
             let parsed = MessageParser::default().parse_headers(header);
+            let recipients = parsed
+                .as_ref()
+                .and_then(|m| m.to())
+                .map(|a| a.iter().filter_map(|x| x.address()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
             let (subject, from_name, from_addr, date, message_id, root) = match &parsed {
                 Some(m) => {
                     let from = m.from().and_then(|l| l.first());
@@ -508,6 +640,7 @@ where
                 f.size.unwrap_or(0),
                 message_id.as_deref(),
                 &thread_key,
+                &recipients,
             )?;
             report.added += 1;
             new_uids.push((uid, f.size.unwrap_or(0)));
@@ -547,13 +680,14 @@ async fn fetch_body_session<S>(
     store: &Store,
     account: &Account,
     s: &mut Session<S>,
+    folder: &str,
     uid: u32,
 ) -> Result<MessageBody>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    s.select("INBOX").await?;
-    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    s.select(folder).await?;
+    let mailbox_id = store.mailbox_id(account.id, folder)?;
     // BODY.PEEK leaves the message unread on the server.
     let fetches: Vec<_> = s
         .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
