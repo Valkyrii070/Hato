@@ -1,14 +1,16 @@
 //! The local store: one SQLite file holding accounts and their mail.
 
 use crate::error::{Error, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::path::Path;
 
 /// How the connection to the server is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
-    /// TLS from the first byte (port 993). The only choice for real servers.
+    /// TLS from the first byte (usually port 993).
     Tls,
+    /// Starts unencrypted and upgrades to TLS before signing in (usually port 143).
+    StartTls,
     /// No encryption. Accepted only for a server on this computer, for tests.
     PlainLocalOnly,
 }
@@ -192,6 +194,8 @@ pub struct MessageSummary {
     pub folder: String,
     /// The addresses it was sent to, separated by commas.
     pub to: String,
+    /// True once the downloaded message is known to carry file attachments.
+    pub has_attachments: bool,
 }
 
 /// A group of messages that reply to one another, as one row in the list.
@@ -324,7 +328,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 
 const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged,
   m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key, substr(COALESCE(m.body_text, ''), 1, 240),
-  b.name, COALESCE(m.recipients, '')
+  b.name, COALESCE(m.recipients, ''), COALESCE(m.has_attachments, 0)
   FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id";
 
 impl Store {
@@ -405,12 +409,21 @@ impl Store {
         }
         let sec = match security {
             Security::Tls => "tls",
+            Security::StartTls => "starttls",
             Security::PlainLocalOnly => "plain-local",
         };
-        self.conn.execute(
-            "INSERT INTO account(name, host, port, username, security) VALUES (?1,?2,?3,?4,?5)",
-            params![name, host, port, username, sec],
-        )?;
+        self.in_transaction(|| {
+            self.conn.execute(
+                "INSERT INTO account(name, host, port, username, security) VALUES (?1,?2,?3,?4,?5)",
+                params![name, host, port, username, sec],
+            )?;
+            let account_id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, 'INBOX')",
+                params![account_id],
+            )?;
+            Ok(())
+        })?;
         self.account(name)?
             .ok_or_else(|| Error::Other("account was not saved".into()))
     }
@@ -476,7 +489,7 @@ impl Store {
         };
         self.in_transaction(|| {
             self.conn.execute(
-                "DELETE FROM message_fts WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1))",
                 params![account.id],
             )?;
             self.conn.execute(
@@ -669,6 +682,17 @@ impl Store {
 
     // ----- mailboxes -----
 
+    pub(crate) fn find_mailbox_id(&self, account_id: i64, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM mailbox WHERE account_id=?1 AND name=?2",
+                params![account_id, name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn mailbox_id(&self, account_id: i64, name: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, ?2)",
@@ -707,7 +731,9 @@ impl Store {
 
     /// When the inbox was last brought in step with the server, if ever.
     pub fn last_sync(&self, account: &Account) -> Result<Option<i64>> {
-        let id = self.mailbox_id(account.id, "INBOX")?;
+        let Some(id) = self.find_mailbox_id(account.id, "INBOX")? else {
+            return Ok(None);
+        };
         Ok(self.conn.query_row(
             "SELECT last_sync FROM mailbox WHERE id=?1",
             params![id],
@@ -717,10 +743,12 @@ impl Store {
 
     pub(crate) fn clear_mailbox(&self, mailbox_id: i64) -> Result<()> {
         self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id=?1)",
+                params![mailbox_id],
+            )?;
             self.conn
                 .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
-            self.conn
-                .execute("DELETE FROM message_fts WHERE mailbox_id=?1", params![mailbox_id])?;
             Ok(())
         })
     }
@@ -1148,7 +1176,6 @@ impl Store {
     /// The account's folders as last seen on the server: the inbox first,
     /// then Drafts, Sent, Archive, Junk and Trash, then the rest by name.
     pub fn folders(&self, account: &Account) -> Result<Vec<Folder>> {
-        self.mailbox_id(account.id, "INBOX")?;
         let mut st = self.conn.prepare(
             "SELECT b.name, b.role, b.last_sync, COALESCE(b.floor_uid, 1), b.server_total, b.server_unread,
                     (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id),
@@ -1182,6 +1209,17 @@ impl Store {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !out.iter().any(|f| f.name == "INBOX") {
+            out.push(Folder {
+                name: "INBOX".into(),
+                display: "INBOX".into(),
+                role: Role::Inbox,
+                total: 0,
+                unread: 0,
+                last_sync: None,
+                partial: false,
+            });
+        }
         out.sort_by(|a, b| {
             (a.role.rank(), a.name.to_lowercase()).cmp(&(b.role.rank(), b.name.to_lowercase()))
         });
@@ -1195,7 +1233,9 @@ impl Store {
 
     /// The local copy of one folder, newest first.
     pub fn folder_messages(&self, account: &Account, folder: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(Vec::new());
+        };
         let mut st = self.conn.prepare(&format!(
             "{SUMMARY} WHERE m.mailbox_id=?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
         ))?;
@@ -1240,12 +1280,14 @@ impl Store {
             .collect();
         let matches = |name: &str, address: &str| {
             let address = address.to_lowercase();
+            let name_lower = name.to_lowercase();
             address.starts_with(&typed)
-                || name.to_lowercase().split_whitespace().any(|w| w.starts_with(&typed))
-                || name.to_lowercase().starts_with(&typed)
+                || name_lower.split_whitespace().any(|w| w.starts_with(&typed))
+                || name_lower.starts_with(&typed)
         };
-        // Address -> (name, score).
-        let mut found: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
+        // Collect all Sent recipients first (without prematurely filtering by name)
+        // so display-name searches still receive the Sent +1000 ranking boost.
+        let mut sent_scores: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let mut st = self.conn.prepare(
             "SELECT m.recipients FROM message m JOIN mailbox b ON b.id=m.mailbox_id
              WHERE b.role='sent' AND m.recipients IS NOT NULL ORDER BY m.date DESC LIMIT 3000",
@@ -1255,11 +1297,11 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for list in sent {
             for address in list.split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
-                if matches("", address) {
-                    found.entry(address.to_lowercase()).or_insert((String::new(), 0)).1 += 1000;
-                }
+                *sent_scores.entry(address.to_lowercase()).or_insert(0) += 1000;
             }
         }
+        // Address -> (name, score).
+        let mut found: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
         let mut st = self.conn.prepare(
             "SELECT from_name, from_addr, COUNT(*) FROM message WHERE from_addr != ''
              GROUP BY lower(from_addr) ORDER BY MAX(date) DESC LIMIT 5000",
@@ -1269,14 +1311,14 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (name, address, count) in senders {
             let key = address.to_lowercase();
-            if let Some(entry) = found.get_mut(&key) {
-                // Written to before: now there is a name to go with it.
-                if entry.0.is_empty() {
-                    entry.0 = name;
-                }
-                entry.1 += count;
-            } else if matches(&name, &address) {
-                found.insert(key, (name, count));
+            let boost = sent_scores.remove(&key).unwrap_or(0);
+            if matches(&name, &address) {
+                found.insert(key, (name, count + boost));
+            }
+        }
+        for (address, boost) in sent_scores {
+            if matches("", &address) {
+                found.insert(address, (String::new(), boost));
             }
         }
         let mut out: Vec<(String, String, i64)> = found
@@ -1428,21 +1470,16 @@ impl Store {
                    recipients=excluded.recipients",
                 params![mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size, message_id, thread_key, recipients],
             )?;
-            let existing_body: String = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(body_text, '') FROM message WHERE mailbox_id=?1 AND uid=?2",
-                    params![mailbox_id, uid],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            self.conn.execute(
-                "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
+            let (rowid, existing_body): (i64, String) = self.conn.query_row(
+                "SELECT rowid, COALESCE(body_text, '') FROM message WHERE mailbox_id=?1 AND uid=?2",
                 params![mailbox_id, uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            self.conn
+                .execute("DELETE FROM message_fts WHERE rowid=?1", params![rowid])?;
             self.conn.execute(
-                "INSERT INTO message_fts(subject, sender, body, mailbox_id, uid) VALUES (?1,?2,?3,?4,?5)",
-                params![subject, format!("{from_name} {from_addr}"), existing_body, mailbox_id, uid],
+                "INSERT INTO message_fts(rowid, subject, sender, body, mailbox_id, uid) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![rowid, subject, format!("{from_name} {from_addr}"), existing_body, mailbox_id, uid],
             )?;
             Ok(())
         })
@@ -1458,14 +1495,22 @@ impl Store {
 
     pub(crate) fn remove_message(&self, mailbox_id: i64, uid: u32) -> Result<()> {
         self.in_transaction(|| {
+            let rowid: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT rowid FROM message WHERE mailbox_id=?1 AND uid=?2",
+                    params![mailbox_id, uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
             self.conn.execute(
                 "DELETE FROM message WHERE mailbox_id=?1 AND uid=?2",
                 params![mailbox_id, uid],
             )?;
-            self.conn.execute(
-                "DELETE FROM message_fts WHERE mailbox_id=?1 AND uid=?2",
-                params![mailbox_id, uid],
-            )?;
+            if let Some(rowid) = rowid {
+                self.conn
+                    .execute("DELETE FROM message_fts WHERE rowid=?1", params![rowid])?;
+            }
             Ok(())
         })
     }
@@ -1479,14 +1524,25 @@ impl Store {
         raw: &[u8],
     ) -> Result<()> {
         self.in_transaction(|| {
+            let has_attachments = !crate::parts::attachments(raw).is_empty();
+            let rowid: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT rowid FROM message WHERE mailbox_id=?1 AND uid=?2",
+                    params![mailbox_id, uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
             self.conn.execute(
-                "UPDATE message SET body_text=?3, body_html=?4, raw=?5 WHERE mailbox_id=?1 AND uid=?2",
-                params![mailbox_id, uid, text, html, raw],
+                "UPDATE message SET body_text=?3, body_html=?4, raw=?5, has_attachments=?6 WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid, text, html, raw, has_attachments],
             )?;
-            self.conn.execute(
-                "UPDATE message_fts SET body=?3 WHERE mailbox_id=?1 AND uid=?2",
-                params![mailbox_id, uid, text],
-            )?;
+            if let Some(rowid) = rowid {
+                self.conn.execute(
+                    "UPDATE message_fts SET body=?2 WHERE rowid=?1",
+                    params![rowid, text],
+                )?;
+            }
             Ok(())
         })
     }
@@ -1494,7 +1550,9 @@ impl Store {
     /// One account's inbox, newest first. Works with no connection: it only
     /// reads the store.
     pub fn inbox(&self, account: &Account, limit: u32) -> Result<Vec<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, "INBOX")? else {
+            return Ok(Vec::new());
+        };
         let mut st = self.conn.prepare(&format!(
             "{SUMMARY} WHERE m.mailbox_id=?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
         ))?;
@@ -1536,7 +1594,9 @@ impl Store {
 
     /// One message from the local copy of any folder.
     pub fn message_in(&self, account: &Account, folder: &str, uid: u32) -> Result<Option<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(None);
+        };
         Ok(self
             .conn
             .query_row(
@@ -1603,7 +1663,9 @@ impl Store {
 
     /// Like `conversation`, for a conversation seen from another folder.
     pub fn conversation_in(&self, account: &Account, folder: &str, thread_key: &str) -> Result<Vec<MessageSummary>> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(Vec::new());
+        };
         let mut st = self.conn.prepare(&format!(
             "{SUMMARY} WHERE m.thread_key=?2 AND b.account_id=?3 AND (m.mailbox_id=?1 OR b.role='sent')
              ORDER BY m.date, m.uid"
@@ -1617,87 +1679,143 @@ impl Store {
     /// so results appear while typing. Message text is searched once it has
     /// been downloaded.
     ///
-    /// Words can be narrowed with `from:`, `to:`, `subject:`, `is:unread`,
-    /// `is:read` and `is:flagged` (or `is:starred`), for example
-    /// `from:ingrid is:unread cabin`.
+    /// Words can be narrowed with `from:`, `to:`, `subject:`, `in:`, `account:`,
+    /// `has:attachment`, `is:unread`, `is:read` and `is:flagged` (or `is:starred`),
+    /// for example `from:ingrid is:unread has:attachment cabin`.
     pub fn search(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
         let mut plain: Vec<&str> = Vec::new();
         let mut filters: Vec<(String, String)> = Vec::new();
         for term in words.split_whitespace() {
             match term.split_once(':') {
                 Some((key, value))
-                    if !value.is_empty() && matches!(key.to_lowercase().as_str(), "from" | "to" | "subject" | "is") =>
+                    if !value.is_empty()
+                        && matches!(
+                            key.to_lowercase().as_str(),
+                            "from" | "to" | "subject" | "is" | "has" | "in" | "account"
+                        ) =>
                 {
                     filters.push((key.to_lowercase(), value.to_lowercase()));
                 }
                 _ => plain.push(term),
             }
         }
-        if filters.is_empty() {
-            return self.search_text(words, limit);
+        let tokens: Vec<String> = plain
+            .join(" ")
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_string())
+            .collect();
+        if filters.is_empty() && tokens.is_empty() {
+            return Ok(Vec::new());
         }
-        let candidates = if plain.is_empty() {
-            let mut st = self
-                .conn
-                .prepare(&format!("{SUMMARY} ORDER BY m.date DESC, m.uid DESC LIMIT 20000"))?;
-            let rows = st.query_map([], row_to_summary)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        let mut unicode_filters: Vec<(String, String)> = Vec::new();
+
+        if !tokens.is_empty() {
+            let query = tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    if i + 1 == tokens.len() {
+                        format!("\"{t}\"*")
+                    } else {
+                        format!("\"{t}\"")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            clauses.push("m.rowid IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)".into());
+            values.push(Value::Text(query));
+        }
+
+        for (key, value) in filters {
+            match key.as_str() {
+                "is" => match value.as_str() {
+                    "unread" => clauses.push("m.seen = 0".into()),
+                    "read" => clauses.push("m.seen = 1".into()),
+                    "flagged" | "starred" => clauses.push("m.flagged = 1".into()),
+                    _ => {}
+                },
+                "has" => match value.as_str() {
+                    "attachment" | "attachments" => clauses.push("COALESCE(m.has_attachments, 0) = 1".into()),
+                    _ => {}
+                },
+                "from" | "to" | "subject" | "in" | "account" if value.is_ascii() => {
+                    let pat = format!("%{}%", escape_like(&value));
+                    match key.as_str() {
+                        "from" => {
+                            clauses.push(
+                                "(LOWER(m.from_name) LIKE ? ESCAPE '\\' OR LOWER(m.from_addr) LIKE ? ESCAPE '\\')"
+                                    .into(),
+                            );
+                            values.push(Value::Text(pat.clone()));
+                            values.push(Value::Text(pat));
+                        }
+                        "to" => {
+                            clauses.push("LOWER(COALESCE(m.recipients, '')) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        "subject" => {
+                            clauses.push("LOWER(m.subject) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        "in" => {
+                            clauses.push("LOWER(b.name) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        "account" => {
+                            clauses.push("LOWER(a.name) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => unicode_filters.push((key, value)),
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
         } else {
-            self.search_text(&plain.join(" "), 20000)?
+            format!(" WHERE {}", clauses.join(" AND "))
         };
-        Ok(candidates
+        let sql_limit = if unicode_filters.is_empty() {
+            limit as i64
+        } else {
+            (limit as i64).saturating_mul(20).max(5000)
+        };
+        values.push(Value::Integer(sql_limit));
+
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY}{where_sql} ORDER BY m.date DESC, m.uid DESC LIMIT ?"
+        ))?;
+        let rows = st.query_map(params_from_iter(values), row_to_summary)?;
+        let results: Vec<MessageSummary> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if unicode_filters.is_empty() {
+            return Ok(results);
+        }
+        Ok(results
             .into_iter()
             .filter(|m| {
-                filters.iter().all(|(key, value)| match key.as_str() {
+                unicode_filters.iter().all(|(key, value)| match key.as_str() {
                     "from" => m.from_name.to_lowercase().contains(value) || m.from_addr.to_lowercase().contains(value),
                     "to" => m.to.to_lowercase().contains(value),
                     "subject" => m.subject.to_lowercase().contains(value),
-                    _ => match value.as_str() {
-                        "unread" => !m.seen,
-                        "read" => m.seen,
-                        "flagged" | "starred" => m.flagged,
-                        _ => true,
-                    },
+                    "in" => m.folder.to_lowercase().contains(value) || crate::names::decode(&m.folder).to_lowercase().contains(value),
+                    "account" => m.account.to_lowercase().contains(value),
+                    _ => true,
                 })
             })
             .take(limit as usize)
             .collect())
     }
 
-    fn search_text(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-        // Split the way the index does: letters and digits are words,
-        // everything else separates them. Nothing typed can act as a command.
-        let tokens: Vec<String> = words
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(|w| w.to_string())
-            .collect();
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let query = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                if i + 1 == tokens.len() {
-                    format!("\"{t}\"*")
-                } else {
-                    format!("\"{t}\"")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut st = self.conn.prepare(&format!(
-            "{SUMMARY} WHERE (m.mailbox_id, m.uid) IN
-               (SELECT mailbox_id, uid FROM message_fts WHERE message_fts MATCH ?1)
-             ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
-        ))?;
-        let rows = st.query_map(params![query, limit], row_to_summary)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
     pub fn unread_count(&self, account: &Account) -> Result<u32> {
-        let mailbox_id = self.mailbox_id(account.id, "INBOX")?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, "INBOX")? else {
+            return Ok(0);
+        };
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM message WHERE mailbox_id=?1 AND seen=0",
             params![mailbox_id],
@@ -1720,7 +1838,9 @@ impl Store {
 
     /// The saved copy of a message body in any folder.
     pub fn body_in(&self, account: &Account, folder: &str, uid: u32) -> Result<Option<MessageBody>> {
-        let mailbox_id = self.mailbox_id(account.id, folder)?;
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(None);
+        };
         Ok(self
             .conn
             .query_row(
@@ -1737,6 +1857,17 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -1775,6 +1906,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("mailbox", "seen_state", "TEXT"),
         ("mailbox", "server_unread", "INTEGER"),
         ("message", "recipients", "TEXT"),
+        ("message", "has_attachments", "INTEGER NOT NULL DEFAULT 0"),
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
         ("pending", "target", "TEXT"),
         ("pending", "token", "INTEGER"),
@@ -1800,12 +1932,36 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "UPDATE message SET thread_key = COALESCE(message_id, 'uid:' || mailbox_id || ':' || uid)
          WHERE thread_key IS NULL;
-         CREATE INDEX IF NOT EXISTS message_by_thread ON message(mailbox_id, thread_key);
-         INSERT INTO message_fts(subject, sender, body, mailbox_id, uid)
-           SELECT subject, from_name || ' ' || from_addr, COALESCE(body_text, ''), mailbox_id, uid
-           FROM message
-           WHERE NOT EXISTS (SELECT 1 FROM message_fts LIMIT 1);",
+         CREATE INDEX IF NOT EXISTS message_by_thread ON message(mailbox_id, thread_key);",
     )?;
+    // Version 2 keys message_fts.rowid to message.rowid for O(log N) updates/deletes.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM message_fts;
+             INSERT INTO message_fts(rowid, subject, sender, body, mailbox_id, uid)
+               SELECT rowid, subject, from_name || ' ' || from_addr, COALESCE(body_text, ''), mailbox_id, uid
+               FROM message;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    // Version 3 backfills has_attachments for already-downloaded messages.
+    if version < 3 {
+        let mut st = conn.prepare("SELECT rowid, raw FROM message WHERE raw IS NOT NULL")?;
+        let rows: Vec<(i64, Vec<u8>)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        for (rowid, raw) in rows {
+            if !crate::parts::attachments(&raw).is_empty() {
+                conn.execute("UPDATE message SET has_attachments=1 WHERE rowid=?1", params![rowid])?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 3; COMMIT;")?;
+    }
     Ok(())
 }
 
@@ -1830,6 +1986,7 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
             .join(" "),
         folder: r.get(13)?,
         to: r.get(14)?,
+        has_attachments: r.get(15)?,
     })
 }
 
@@ -1859,10 +2016,10 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         host: r.get(2)?,
         port: r.get(3)?,
         username: r.get(4)?,
-        security: if sec == "plain-local" {
-            Security::PlainLocalOnly
-        } else {
-            Security::Tls
+        security: match sec.as_str() {
+            "plain-local" => Security::PlainLocalOnly,
+            "starttls" => Security::StartTls,
+            _ => Security::Tls,
         },
         smtp,
         oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),

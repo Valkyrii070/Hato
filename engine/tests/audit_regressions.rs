@@ -164,6 +164,7 @@ Hello\r\n";
         thread_key: "m1@example.test".into(),
         preview: String::new(),
         folder: "INBOX".into(),
+        has_attachments: false,
     };
 
     let out = Outgoing::reply_all(&summary, &recipients(raw), "you@example.test", "Hi")
@@ -269,3 +270,256 @@ fn outbox_replace_preserves_row_and_updates_attachments() {
     assert_eq!(items[0].message.attachments[0].name, "b.txt");
     assert_eq!(items[0].message.attachments[0].data, b"beta");
 }
+
+#[tokio::test]
+async fn read_queries_do_not_create_phantom_mailboxes() {
+    let (imap, _server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+
+    assert!(store.folder_messages(&a, "DoesNotExist", 10).unwrap().is_empty());
+    assert!(store.message_in(&a, "DoesNotExist", 1).unwrap().is_none());
+    assert!(store.body_in(&a, "DoesNotExist", 1).unwrap().is_none());
+    assert!(store.conversation_in(&a, "DoesNotExist", "t1").unwrap().is_empty());
+    assert_eq!(store.unread_count(&a).unwrap(), 0);
+
+    let names: Vec<String> = store.folders(&a).unwrap().into_iter().map(|f| f.name).collect();
+    assert!(!names.contains(&"DoesNotExist".to_string()), "read queries created phantom folder: {names:?}");
+}
+
+#[tokio::test]
+async fn sql_search_filters_like_escaping_and_fts_rowid_sync() {
+    let (imap, server) = start().await;
+    {
+        let mut s = server.lock().unwrap();
+        s.inbox().push(message(
+            10,
+            "",
+            "Pat <pat@example.test>",
+            "50% discount_code Übung",
+            "Sat, 19 Dec 2026 12:00:00 +0000",
+            "UniqueSearchToken here",
+        ));
+        s.next_uid = 20;
+    }
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    // LIKE metacharacters (%) must match literally, not as wildcards.
+    let pct = store.search("subject:50%", 20).unwrap();
+    assert_eq!(pct.len(), 1);
+    assert_eq!(pct[0].uid, 10);
+    assert!(store.search("subject:99%", 20).unwrap().is_empty());
+
+    // Unicode case-insensitive subject filter + FTS body match.
+    let uni = store.search("subject:übung UniqueSearchToken", 20).unwrap();
+    assert_eq!(uni.len(), 1);
+    assert_eq!(uni[0].uid, 10);
+
+    // Deleting the message must remove its FTS rowid entry cleanly.
+    store.queue(&a, Action::Delete { uid: 10 }).unwrap();
+    assert!(store.search("UniqueSearchToken", 20).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn contacts_sent_boost_applies_when_searching_by_display_name() {
+    let (imap, server) = start().await;
+    {
+        let mut s = server.lock().unwrap();
+        s.inbox().clear();
+        // Received 3 messages from Alex Zero, 1 from Alex One (email doesn't start with "alex").
+        for uid in 1..=3 {
+            s.inbox().push(message(
+                uid,
+                "\\Seen",
+                "Alex Zero <zero@example.test>",
+                "Update",
+                "Sat, 19 Dec 2026 10:00:00 +0000",
+                "hi",
+            ));
+        }
+        s.inbox().push(message(
+            4,
+            "\\Seen",
+            "Alex One <z9@example.test>",
+            "Hello",
+            "Sat, 19 Dec 2026 10:01:00 +0000",
+            "hi",
+        ));
+        // Sent a message to z9@example.test (no display name in Sent recipients column).
+        s.folder_mut("Sent Messages").messages.push(Msg {
+            uid: 100,
+            flags: vec!["\\Seen".into()],
+            raw: b"From: You <you@example.test>\r\nTo: z9@example.test\r\nSubject: Re: Hello\r\nDate: Sat, 19 Dec 2026 10:05:00 +0000\r\nMessage-ID: <s100@example.test>\r\n\r\nThanks\r\n".to_vec(),
+        });
+        s.next_uid = 200;
+    }
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    let found = store.contacts("Alex", 10).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].address, "z9@example.test", "Sent boost must apply when searching by display name");
+    assert_eq!(found[0].name, "Alex One");
+}
+
+#[tokio::test]
+async fn wait_for_change_until_cancels_promptly() {
+    let (imap, _server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    let start_time = std::time::Instant::now();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = tx.send(true);
+    });
+    let changed = hato_engine::wait_for_change_until(
+        &a,
+        TEST_PASSWORD,
+        std::time::Duration::from_secs(60),
+        rx,
+    )
+    .await
+    .unwrap();
+    canceller.await.unwrap();
+
+    assert!(!changed);
+    assert!(
+        start_time.elapsed() < std::time::Duration::from_secs(3),
+        "IDLE should cancel promptly, took {:?}",
+        start_time.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn condstore_changedsince_syncs_flag_updates_incrementally() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(server.lock().unwrap().changedsince_fetches, 0);
+    assert!(!store.message(&a, 2).unwrap().unwrap().seen);
+
+    // Flip a flag on the server without deleting any messages:
+    // the next sync must take the CONDSTORE CHANGEDSINCE path.
+    server
+        .lock()
+        .unwrap()
+        .inbox()
+        .iter_mut()
+        .find(|m| m.uid == 2)
+        .unwrap()
+        .flags
+        .push("\\Seen".into());
+
+    let report = sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(report.flags_changed, 1);
+    assert_eq!(report.removed, 0);
+    assert!(store.message(&a, 2).unwrap().unwrap().seen);
+    assert!(
+        server.lock().unwrap().changedsince_fetches >= 1,
+        "expected CONDSTORE CHANGEDSINCE fetch to be used"
+    );
+}
+
+#[tokio::test]
+async fn has_attachments_flag_and_rich_search_filters() {
+    let (imap, _server) = start().await;
+    let (smtp, _sent) = start_smtp().await;
+    let store = Store::open_in_memory().unwrap();
+    account(&store, imap);
+    let a = store
+        .set_smtp("test", "127.0.0.1", smtp, SmtpSecurity::PlainLocalOnly, "you@example.test", "You")
+        .unwrap();
+
+    let with_file = Outgoing {
+        to: vec!["sam@example.test".into()],
+        subject: "Quarterly Report".into(),
+        body: "Attached.".into(),
+        attachments: vec![Attachment {
+            name: "q4.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"%PDF-1.4".to_vec(),
+        }],
+        ..Outgoing::default()
+    };
+    send_message(&a, TEST_PASSWORD, &with_file).await.unwrap();
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    let found = store.search("has:attachment in:Sent account:test", 20).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].subject, "Quarterly Report");
+    assert!(found[0].has_attachments);
+
+    // Inbox messages without attachments must not match has:attachment.
+    assert!(store.search("has:attachment in:INBOX", 20).unwrap().is_empty());
+    assert!(store.search("account:other", 20).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn server_search_finds_messages_beyond_local_window() {
+    let (imap, server) = start().await;
+    {
+        let mut s = server.lock().unwrap();
+        s.inbox().clear();
+        // Put an older message at UID 1 and 1,100 newer messages above it so UID 1
+        // falls outside the 1,000-message initial local sync window.
+        s.inbox().push(message(
+            1,
+            "",
+            "Pat <pat@example.test>",
+            "Secret archive note",
+            "Sat, 19 Dec 2026 08:00:00 +0000",
+            "Old message outside local window",
+        ));
+        for uid in 2..=1100u32 {
+            s.inbox().push(message(
+                uid,
+                "\\Seen",
+                "Bot <bot@example.test>",
+                &format!("Noise {uid}"),
+                "Sat, 19 Dec 2026 09:00:00 +0000",
+                "routine",
+            ));
+        }
+        s.next_uid = 1200;
+    }
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert!(store.message(&a, 1).unwrap().is_none(), "UID 1 must be outside local window");
+
+    let remote = hato_engine::search_server(
+        &store,
+        &a,
+        TEST_PASSWORD,
+        "INBOX",
+        "from:pat subject:secret is:unread",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0].uid, 1);
+    assert_eq!(remote[0].subject, "Secret archive note");
+    assert!(!remote[0].seen);
+}
+
+#[test]
+fn security_starttls_round_trips_through_store() {
+    let store = Store::open_in_memory().unwrap();
+    let added = store
+        .add_account("work", "imap.example.org", 143, "me@example.org", Security::StartTls)
+        .unwrap();
+    assert_eq!(added.security, Security::StartTls);
+    assert_eq!(added.port, 143);
+    let loaded = store.account("work").unwrap().unwrap();
+    assert_eq!(loaded.security, Security::StartTls);
+}
+
+

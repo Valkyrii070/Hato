@@ -52,9 +52,8 @@ Stage 4, writing mail and accounts:
   mail can be listed and read. File names from mail are cleaned so they can
   never point outside the folder they are saved in.
 - Reply to All (everyone once, without yourself) and Forward.
-- Drafts are kept in the local store. They stay on this computer; they are
-  not copied to the server's Drafts folder, and attached files are not kept
-  with a draft.
+- Drafts are kept in the local store and synced with the server's Drafts
+  folder (see Stage 7 below). Attached files are not kept with a draft.
 - Accounts can sign in with a short-lived OAuth2 access token (XOAUTH2)
   for IMAP and SMTP, which is how Google accounts work. The engine is handed
   the token; it does not fetch one itself.
@@ -134,7 +133,7 @@ The engine never writes a password or token to disk.
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 47 tests). They run on this computer only and use a
+  the tests (`cargo test`). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -142,9 +141,6 @@ The engine never writes a password or token to disk.
   the test.
 - Conversations follow the reply headers mail apps add. A reply written by
   an app that leaves those headers out shows as its own conversation.
-- Conversations and search cover the inbox only for now. Your own replies
-  live in Sent, so they do not appear in a conversation yet.
-- Sending still needs a connection; there is no outbox yet.
 
 ## Try it
 

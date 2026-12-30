@@ -206,9 +206,63 @@ pub fn references(raw: &[u8]) -> Vec<String> {
     }
 }
 
+/// Splits a comma- or semicolon-separated recipient list while respecting
+/// double-quoted display names (e.g. `"Doe, Jane" <jane@example.com>`).
+pub fn split_addresses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth: usize = 0;
+
+    for ch in text.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                cur.push(ch);
+            }
+            '<' => {
+                angle_depth += 1;
+                cur.push(ch);
+            }
+            '>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' | ';' if angle_depth == 0 => {
+                let piece = cur.trim();
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let piece = cur.trim();
+    if !piece.is_empty() {
+        out.push(piece.to_string());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{html_with_inline_images, safe_name};
+    use super::{html_with_inline_images, safe_name, split_addresses};
 
     #[test]
     fn attachment_names_cannot_leave_the_folder() {
@@ -232,5 +286,17 @@ mod tests {
         assert!(shown.contains("src=\"data:image/png;base64,iVBORw==\""), "{shown}");
         assert!(shown.contains("src=\"data:image/png;base64,AAAA\""), "{shown}");
         assert!(shown.contains("cid:vec%40x"), "svg must not be inlined: {shown}");
+    }
+
+    #[test]
+    fn split_addresses_preserves_quoted_commas() {
+        assert_eq!(
+            split_addresses("\"Doe, Jane\" <jane@example.com>, bob@example.com; \"Smith, Jr., Bob\" <jr@example.com>"),
+            vec![
+                "\"Doe, Jane\" <jane@example.com>",
+                "bob@example.com",
+                "\"Smith, Jr., Bob\" <jr@example.com>",
+            ]
+        );
     }
 }

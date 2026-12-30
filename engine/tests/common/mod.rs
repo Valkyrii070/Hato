@@ -44,6 +44,8 @@ pub struct Server {
     pub has_modseq: bool,
     /// How many times a client has asked for message data.
     pub uid_fetches: u32,
+    /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
+    pub changedsince_fetches: u32,
     pub next_uid: u32,
 }
 
@@ -106,6 +108,110 @@ fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').to_string()
 }
 
+fn tokenize_search(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in query.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+                tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn matches_imap_search(msg: &Msg, query: &str) -> bool {
+    let tokens = tokenize_search(query);
+    let raw_str = String::from_utf8_lossy(&msg.raw).to_lowercase();
+    let header_end = raw_str.find("\r\n\r\n").unwrap_or(raw_str.len());
+    let headers = &raw_str[..header_end];
+    let header_line = |name: &str| -> String {
+        headers
+            .lines()
+            .filter(|l| l.starts_with(name))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].to_uppercase().as_str() {
+            "CHARSET" => i += 2,
+            "UNSEEN" => {
+                if msg.has("\\Seen") {
+                    return false;
+                }
+                i += 1;
+            }
+            "SEEN" => {
+                if !msg.has("\\Seen") {
+                    return false;
+                }
+                i += 1;
+            }
+            "FLAGGED" => {
+                if !msg.has("\\Flagged") {
+                    return false;
+                }
+                i += 1;
+            }
+            "FROM" => {
+                let needle = tokens.get(i + 1).map(|s| s.to_lowercase()).unwrap_or_default();
+                if !header_line("from:").contains(&needle) {
+                    return false;
+                }
+                i += 2;
+            }
+            "TO" => {
+                let needle = tokens.get(i + 1).map(|s| s.to_lowercase()).unwrap_or_default();
+                if !header_line("to:").contains(&needle) {
+                    return false;
+                }
+                i += 2;
+            }
+            "SUBJECT" => {
+                let needle = tokens.get(i + 1).map(|s| s.to_lowercase()).unwrap_or_default();
+                if !header_line("subject:").contains(&needle) {
+                    return false;
+                }
+                i += 2;
+            }
+            "TEXT" => {
+                let needle = tokens.get(i + 1).map(|s| s.to_lowercase()).unwrap_or_default();
+                if !raw_str.contains(&needle) {
+                    return false;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>) {
     let (rd, mut wr) = sock.into_split();
     let mut rd = BufReader::new(rd);
@@ -163,10 +269,11 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let s = state.lock().unwrap();
             out.extend(
                 format!(
-                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}\r\n{tag} OK done\r\n",
+                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}{}\r\n{tag} OK done\r\n",
                     if s.has_idle { " IDLE" } else { "" },
                     if s.has_move { " MOVE" } else { "" },
-                    if s.has_uidplus { " UIDPLUS" } else { "" }
+                    if s.has_uidplus { " UIDPLUS" } else { "" },
+                    if s.has_modseq { " CONDSTORE" } else { "" }
                 )
                 .bytes(),
             );
@@ -229,6 +336,17 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 .map(|m| m.uid.to_string())
                 .collect();
             out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
+        } else if upper.starts_with("UID SEARCH") {
+            let query = rest[10..].trim();
+            let s = state.lock().unwrap();
+            let uids: Vec<String> = s
+                .folder(&selected)
+                .messages
+                .iter()
+                .filter(|m| matches_imap_search(m, query))
+                .map(|m| m.uid.to_string())
+                .collect();
+            out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
         } else if upper.starts_with("FETCH ") {
             // FETCH <sequence set> (UID): positions in the folder, not UIDs.
             let s = state.lock().unwrap();
@@ -276,7 +394,12 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             if state.lock().unwrap().stall {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
-            selected = unquote(&rest[6..]);
+            let arg = rest[6..].trim();
+            let arg = arg
+                .strip_suffix("(CONDSTORE)")
+                .or_else(|| arg.strip_suffix("(condstore)"))
+                .unwrap_or(arg);
+            selected = unquote(arg);
             let s = state.lock().unwrap();
             match s.folders.iter().find(|f| f.name == selected) {
                 Some(f) => {
@@ -312,6 +435,9 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let mut it = rest.splitn(4, ' ');
             let set = it.nth(2).unwrap_or("");
             let items = it.next().unwrap_or("").to_uppercase();
+            if items.contains("CHANGEDSINCE") {
+                s.changedsince_fetches += 1;
+            }
             let msgs = &s.folder(&selected).messages;
             let max = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
             for (i, m) in msgs.iter().enumerate() {
@@ -462,6 +588,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         stall: false,
         has_modseq: true,
         uid_fetches: 0,
+        changedsince_fetches: 0,
         next_uid: 4,
         folders: vec![
             Folder {

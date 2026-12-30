@@ -23,6 +23,7 @@ pub struct OnlineAccount {
     pub email: String,
     pub display_name: String,
     pub imap_host: String,
+    pub imap_starttls: bool,
     pub imap_user: String,
     pub smtp_host: String,
     pub smtp_tls: bool,
@@ -67,17 +68,23 @@ pub fn accounts() -> Vec<OnlineAccount> {
         }
         let email = text(mail, "EmailAddress");
         let imap_host = text(mail, "ImapHost");
-        if email.is_empty() || imap_host.is_empty() || !flag(mail, "ImapUseSsl") {
+        let imap_ssl = flag(mail, "ImapUseSsl");
+        let imap_tls = flag(mail, "ImapUseTls");
+        if email.is_empty() || imap_host.is_empty() || (!imap_ssl && !imap_tls) {
             continue;
         }
         let imap_user = text(mail, "ImapUserName");
+        let smtp_ssl = flag(mail, "SmtpUseSsl");
+        let smtp_starttls = flag(mail, "SmtpUseTls");
+        let smtp_host = if smtp_ssl || smtp_starttls { text(mail, "SmtpHost") } else { String::new() };
         found.push(OnlineAccount {
             path: path.as_str().to_string(),
             provider: text(account, "ProviderName"),
             display_name: text(mail, "Name"),
             imap_user: if imap_user.is_empty() { email.clone() } else { imap_user },
-            smtp_host: text(mail, "SmtpHost"),
-            smtp_tls: flag(mail, "SmtpUseSsl"),
+            imap_starttls: !imap_ssl && imap_tls,
+            smtp_host,
+            smtp_tls: smtp_ssl,
             imap_host,
             email,
         });
@@ -86,8 +93,17 @@ pub fn accounts() -> Vec<OnlineAccount> {
     found
 }
 
-/// Splits "host:port", for servers given with their port.
+/// Splits "host:port" (including bracketed IPv6 literals such as "[::1]:993").
 pub fn host_and_port(text: &str, default_port: u16) -> (String, u16) {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(port) = after.strip_prefix(':').and_then(|p| p.parse().ok()) {
+                return (host.to_string(), port);
+            }
+            return (host.to_string(), default_port);
+        }
+    }
     match text.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') => match port.parse() {
             Ok(p) => (host.to_string(), p),

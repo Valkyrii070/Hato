@@ -64,6 +64,14 @@ pub enum Start {
     Draft(Draft, Vec<Attachment>),
     /// A message taken back out of the Outbox to be changed.
     Outbox(OutboxItem),
+    /// A message prefilled from a `mailto:` link.
+    Mailto {
+        to: String,
+        cc: String,
+        bcc: String,
+        subject: String,
+        body: String,
+    },
 }
 
 /// The account's signature as it is added to a message, or nothing.
@@ -362,6 +370,20 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             *attached.borrow_mut() = item.message.attachments.clone();
             "Message"
         }
+        Start::Mailto { to: m_to, cc: m_cc, bcc: m_bcc, subject: m_subject, body: m_body } => {
+            if let View::Account(name) | View::Folder(name, _) = &*ui.view.borrow() {
+                pick_account(name);
+            }
+            let name = accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default();
+            to.set_text(m_to);
+            cc.set_text(m_cc);
+            bcc.set_text(m_bcc);
+            subject.set_text(m_subject);
+            let sig = signature_block(ui, &name);
+            text.buffer().set_text(&format!("{m_body}{sig}"));
+            cursor_at_top = m_body.is_empty();
+            "New Message"
+        }
     };
     if cursor_at_top {
         let start_iter = text.buffer().start_iter();
@@ -550,17 +572,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let references = references.clone();
         let attached = attached.clone();
         Rc::new(move || {
-            let split = |s: glib::GString| -> Vec<String> {
-                s.split([',', ';'])
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            };
             let b = text.buffer();
             Outgoing {
-                to: split(to.text()),
-                cc: split(cc.text()),
-                bcc: split(bcc.text()),
+                to: hato_engine::split_addresses(&to.text()),
+                cc: hato_engine::split_addresses(&cc.text()),
+                bcc: hato_engine::split_addresses(&bcc.text()),
                 html: buffer_to_html(&b, &format_tags),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),

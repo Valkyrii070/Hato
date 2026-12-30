@@ -12,6 +12,7 @@ struct NewAccount {
     name: String,
     imap_host: String,
     imap_port: u16,
+    imap_starttls: bool,
     username: String,
     smtp_host: String,
     smtp_port: u16,
@@ -28,7 +29,13 @@ fn is_local(host: &str) -> bool {
 /// Saves the account's settings. Connections are always encrypted, except to
 /// a test server on this computer.
 fn save(store: &Store, a: &NewAccount) -> hato_engine::Result<hato_engine::Account> {
-    let security = if is_local(&a.imap_host) { Security::PlainLocalOnly } else { Security::Tls };
+    let security = if is_local(&a.imap_host) {
+        Security::PlainLocalOnly
+    } else if a.imap_starttls {
+        Security::StartTls
+    } else {
+        Security::Tls
+    };
     let smtp_security = if is_local(&a.smtp_host) {
         SmtpSecurity::PlainLocalOnly
     } else if a.smtp_tls {
@@ -108,6 +115,21 @@ pub fn open_add(ui: &Rc<Ui>) {
     let imap_port = adw::SpinRow::with_range(1.0, 65535.0, 1.0);
     imap_port.set_title("Incoming port");
     imap_port.set_value(993.0);
+    let imap_security = adw::ComboRow::builder()
+        .title("Incoming encryption")
+        .model(&gtk::StringList::new(&["TLS (usually port 993)", "STARTTLS (usually port 143)"]))
+        .build();
+    {
+        let imap_port = imap_port.clone();
+        imap_security.connect_selected_notify(move |row| {
+            let port = imap_port.value() as u16;
+            if row.selected() == 1 && port == 993 {
+                imap_port.set_value(143.0);
+            } else if row.selected() == 0 && port == 143 {
+                imap_port.set_value(993.0);
+            }
+        });
+    }
     let smtp_host = adw::EntryRow::builder().title("Outgoing server (SMTP)").build();
     let smtp_port = adw::SpinRow::with_range(1.0, 65535.0, 1.0);
     smtp_port.set_title("Outgoing port");
@@ -124,6 +146,7 @@ pub fn open_add(ui: &Rc<Ui>) {
     servers.add(&username);
     servers.add(&imap_host);
     servers.add(&imap_port);
+    servers.add(&imap_security);
     servers.add(&smtp_host);
     servers.add(&smtp_port);
     servers.add(&smtp_security);
@@ -181,7 +204,13 @@ pub fn open_add(ui: &Rc<Ui>) {
                 toasts.add_toast(adw::Toast::new(&format!("{} has already been added", new.name)));
                 return;
             }
-            let security = if is_local(&new.imap_host) { Security::PlainLocalOnly } else { Security::Tls };
+            let security = if is_local(&new.imap_host) {
+                Security::PlainLocalOnly
+            } else if new.imap_starttls {
+                Security::StartTls
+            } else {
+                Security::Tls
+            };
             let smtp_security = if is_local(&new.smtp_host) {
                 SmtpSecurity::PlainLocalOnly
             } else if new.smtp_tls {
@@ -267,6 +296,7 @@ pub fn open_add(ui: &Rc<Ui>) {
     {
         let finish = finish.clone();
         let toasts = toasts.clone();
+        let imap_security = imap_security.clone();
         add.connect_clicked(move |_| {
             let mail = address.text().trim().to_string();
             let secret = password.text().to_string();
@@ -283,6 +313,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                     name: mail.clone(),
                     imap_host: "imap.mail.me.com".into(),
                     imap_port: 993,
+                    imap_starttls: false,
                     username: mail.clone(),
                     smtp_host: "smtp.mail.me.com".into(),
                     smtp_port: 587,
@@ -302,6 +333,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                     name: mail.clone(),
                     imap_host: imap,
                     imap_port: imap_port.value() as u16,
+                    imap_starttls: imap_security.selected() == 1,
                     username: if user.is_empty() { mail.clone() } else { user },
                     smtp_host: smtp,
                     smtp_port: smtp_port.value() as u16,
@@ -342,7 +374,10 @@ pub fn open_add(ui: &Rc<Ui>) {
                             .build();
                         let finish = finish.clone();
                         button.connect_clicked(move |_| {
-                            let (imap_host, imap_port) = goa::host_and_port(&a.imap_host, 993);
+                            let (imap_host, imap_port) = goa::host_and_port(
+                                &a.imap_host,
+                                if a.imap_starttls { 143 } else { 993 },
+                            );
                             let (smtp_host, smtp_port) =
                                 goa::host_and_port(&a.smtp_host, if a.smtp_tls { 465 } else { 587 });
                             finish(
@@ -350,6 +385,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                                     name: a.email.clone(),
                                     imap_host,
                                     imap_port,
+                                    imap_starttls: a.imap_starttls,
                                     username: a.imap_user.clone(),
                                     smtp_host,
                                     smtp_port,
