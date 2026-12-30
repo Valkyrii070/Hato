@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::store::{is_loopback, Account, Action, MessageBody, Pending, RemoteAttachment, Role, Security, Store};
 use async_imap::imap_proto::{
     BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure, ContentEncoding, Response, SectionPath,
+    StatusAttribute,
 };
 use async_imap::types::{Flag, NameAttribute, UnsolicitedResponse};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -61,6 +62,7 @@ type Session<S> = async_imap::Session<S>;
 enum ImapStream {
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Plain(TcpStream),
+    Deflate(Pin<Box<async_imap::DeflateStream<ImapStream>>>),
 }
 
 impl AsyncRead for ImapStream {
@@ -68,6 +70,7 @@ impl AsyncRead for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ImapStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ImapStream::Deflate(s) => s.as_mut().poll_read(cx, buf),
         }
     }
 }
@@ -77,6 +80,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ImapStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ImapStream::Deflate(s) => s.as_mut().poll_write(cx, buf),
         }
     }
 
@@ -84,6 +88,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             ImapStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ImapStream::Deflate(s) => s.as_mut().poll_flush(cx),
         }
     }
 
@@ -91,6 +96,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ImapStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ImapStream::Deflate(s) => s.as_mut().poll_shutdown(cx),
         }
     }
 }
@@ -251,12 +257,17 @@ async fn connect_fresh_session(account: &Account, password: &str) -> Result<(Poo
             }
         };
         // RFC 5161: ENABLE is only valid in the Authenticated state (before SELECT).
-        let qresync_enabled = match session.capabilities().await {
-            Ok(caps) if caps.has_str("QRESYNC") => {
+        let caps = session.capabilities().await.ok();
+        let qresync_enabled = match &caps {
+            Some(c) if c.has_str("QRESYNC") => {
                 session.run_command_and_check_ok("ENABLE QRESYNC").await.is_ok()
             }
             _ => false,
         };
+        // RFC 4978: negotiate DEFLATE stream compression when advertised.
+        if caps.as_ref().map(|c| c.has_str("COMPRESS=DEFLATE")).unwrap_or(false) {
+            session = session.compress(|d| ImapStream::Deflate(Box::pin(d))).await?;
+        }
         Ok::<_, Error>((session, qresync_enabled))
     };
     let (session, qresync_enabled) = match tokio::time::timeout(sign_in_limit(), connect).await {
@@ -314,13 +325,15 @@ macro_rules! with_session {
 /// in any other folder. The report describes the inbox.
 pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Result<SyncReport> {
     with_session!(account, password, |s, qresync| {
-        let folders = list_folders(&mut s).await?;
+        let (folders, mut status_counts) = list_folders_with_status(&mut s).await?;
         store.set_folders(account.id, &folders)?;
         // Folders with changes waiting go first, so that mail moved into
         // the inbox from elsewhere is there when the inbox is read.
         let sent: Vec<String> = folders.iter().filter(|f| f.1 == Role::Sent).map(|f| f.0.clone()).collect();
+        let pending_items = store.pending(account.id)?;
+        let had_pending = !pending_items.is_empty();
         let mut waiting: Vec<String> = Vec::new();
-        for (_, folder, _) in store.pending(account.id)? {
+        for (_, folder, _) in pending_items {
             if folder != "INBOX" && !sent.contains(&folder) && !waiting.contains(&folder) {
                 waiting.push(folder);
             }
@@ -342,9 +355,16 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
             let _ = sync_mailbox(store, account, &mut s, &drafts, qresync).await;
             synced.push(drafts);
         }
+        // Pending moves/archives/deletes may have changed target folder counts
+        // after the initial LIST-STATUS snapshot, so re-query those fresh.
+        if had_pending {
+            status_counts.clear();
+        }
         // Counts for the folders that have not been opened here.
         for (name, _) in folders.iter().filter(|f| !synced.contains(&f.0)) {
-            if let Ok(m) = s.status(name, "(MESSAGES UNSEEN)").await {
+            if let Some((exists, unseen)) = status_counts.remove(name) {
+                store.set_folder_counts(account.id, name, exists, unseen)?;
+            } else if let Ok(m) = s.status(name, "(MESSAGES UNSEEN)").await {
                 store.set_folder_counts(account.id, name, m.exists, m.unseen.unwrap_or(0))?;
             }
         }
@@ -544,6 +564,12 @@ pub async fn archive(store: &Store, account: &Account, password: &str, uid: u32)
     with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Archive).await)
 }
 
+/// Moves a message out of the inbox into the account's Junk / Spam folder.
+/// Returns the folder it went to.
+pub async fn junk(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
+    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Junk).await)
+}
+
 /// Moves a message to the account's Trash folder. Nothing is erased for good.
 /// Returns the folder it went to.
 pub async fn delete(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
@@ -626,9 +652,62 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
+    Ok(classify_folders(&names))
+}
+
+/// Like `list_folders`, also returning `(MESSAGES, UNSEEN)` counts for every
+/// folder in a single round-trip when the server advertises RFC 5819 `LIST-STATUS`.
+async fn list_folders_with_status<S>(s: &mut Session<S>) -> Result<(Vec<(String, Role)>, HashMap<String, (u32, u32)>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let caps = s.capabilities().await.ok();
+    let has_list_status = caps.as_ref().map(|c| c.has_str("LIST-STATUS")).unwrap_or(false);
+    if has_list_status {
+        let pattern = if caps.as_ref().map(|c| c.has_str("SPECIAL-USE")).unwrap_or(false) {
+            "\"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))"
+        } else {
+            "\"*\" RETURN (STATUS (MESSAGES UNSEEN))"
+        };
+        while s.unsolicited_responses.try_recv().is_ok() {}
+        let listed: Option<Vec<_>> = match s.list(Some(""), Some(pattern)).await {
+            Ok(stream) => stream.try_collect().await.ok(),
+            Err(_) => None,
+        };
+        if let Some(names) = listed {
+            let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
+            while let Ok(unsol) = s.unsolicited_responses.try_recv() {
+                if let UnsolicitedResponse::Status { mailbox, attributes } = unsol {
+                    let mut exists: Option<u32> = None;
+                    let mut unseen: u32 = 0;
+                    for attr in attributes {
+                        match attr {
+                            StatusAttribute::Messages(n) => exists = Some(n),
+                            StatusAttribute::Unseen(n) => unseen = n,
+                            _ => {}
+                        }
+                    }
+                    if let Some(total) = exists {
+                        let key = if mailbox.eq_ignore_ascii_case("INBOX") {
+                            "INBOX".to_string()
+                        } else {
+                            mailbox
+                        };
+                        counts.insert(key, (total, unseen));
+                    }
+                }
+            }
+            return Ok((classify_folders(&names), counts));
+        }
+    }
+    let folders = list_folders(s).await?;
+    Ok((folders, HashMap::new()))
+}
+
+fn classify_folders(names: &[async_imap::types::Name]) -> Vec<(String, Role)> {
     let mut out: Vec<(String, Role)> = Vec::new();
     let mut all_mail_idx: Option<usize> = None;
-    for n in &names {
+    for n in names {
         if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
             continue;
         }
@@ -690,7 +769,7 @@ where
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn usual_names(role: Role) -> &'static [&'static str] {
@@ -718,6 +797,7 @@ fn find_special(folders: &[(String, Role)], which: Special) -> Result<String> {
         Role::Archive => "Archive",
         Role::Trash => "Trash",
         Role::Sent => "Sent",
+        Role::Junk => "Junk",
         _ => "such",
     };
     folders
@@ -940,6 +1020,7 @@ enum BatchKind {
     Seen(bool),
     Flagged(bool),
     Archive,
+    Junk,
     Delete,
     Move(String),
 }
@@ -950,6 +1031,7 @@ impl BatchKind {
             Pending::Act(Action::SetSeen { uid, seen }) => (BatchKind::Seen(*seen), *uid),
             Pending::Act(Action::SetFlagged { uid, flagged }) => (BatchKind::Flagged(*flagged), *uid),
             Pending::Act(Action::Archive { uid }) => (BatchKind::Archive, *uid),
+            Pending::Act(Action::Junk { uid }) => (BatchKind::Junk, *uid),
             Pending::Act(Action::Delete { uid }) => (BatchKind::Delete, *uid),
             Pending::Move { uid, to } => (BatchKind::Move(to.clone()), *uid),
         }
@@ -975,6 +1057,14 @@ where
         BatchKind::Archive => {
             let to = find_special(folders.as_deref().unwrap_or(&[]), Role::Archive)?;
             server_move_selected(s, &set, &to, has_move, has_uidplus).await
+        }
+        BatchKind::Junk => {
+            let to = find_special(folders.as_deref().unwrap_or(&[]), Role::Junk)?;
+            if to == folder {
+                Ok(())
+            } else {
+                server_move_selected(s, &set, &to, has_move, has_uidplus).await
+            }
         }
         BatchKind::Delete => {
             let to = find_special(folders.as_deref().unwrap_or(&[]), Role::Trash)?;
@@ -1018,7 +1108,7 @@ where
     let has_uidplus = caps.has_str("UIDPLUS");
     let needs_folders = items
         .iter()
-        .any(|(_, k, _)| matches!(k, BatchKind::Archive | BatchKind::Delete));
+        .any(|(_, k, _)| matches!(k, BatchKind::Archive | BatchKind::Junk | BatchKind::Delete));
     let folders = if needs_folders {
         Some(list_folders(s).await?)
     } else {

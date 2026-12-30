@@ -109,13 +109,18 @@ pub(crate) struct Ui {
     avatar: adw::Avatar,
     from: gtk::Label,
     meta: gtk::Label,
+    thread_row: gtk::Box,
+    thread_prev: gtk::Button,
+    thread_next: gtk::Button,
+    thread_pos: gtk::Label,
     thread_bar: gtk::Box,
-    thread_scroll: gtk::ScrolledWindow,
     files: gtk::FlowBox,
     pictures_bar: gtk::Box,
     body_stack: gtk::Stack,
     body: gtk::Label,
     web: webkit::WebView,
+    junk_button: gtk::Button,
+    unread_button: gtk::Button,
     flag_button: gtk::Button,
     actions: gtk::Box,
 }
@@ -1638,8 +1643,9 @@ impl Ui {
             self.thread_bar.remove(&child);
         }
         let thread = self.thread.borrow().clone();
-        self.thread_scroll.set_visible(thread.len() > 1);
-        if thread.len() > 1 {
+        let multi = thread.len() > 1;
+        self.thread_row.set_visible(multi);
+        if multi {
             let now = self.now();
             let mut first: Option<gtk::ToggleButton> = None;
             for t in &thread {
@@ -1648,8 +1654,15 @@ impl Ui {
                 } else {
                     who(t).split_whitespace().next().unwrap_or("").to_string()
                 };
+                let mut badge = String::new();
+                if t.flagged {
+                    badge.push_str(" ★");
+                }
+                if t.has_attachments {
+                    badge.push_str(" 📎");
+                }
                 let pill = gtk::ToggleButton::builder()
-                    .label(format!("{name} · {}", clock(t.date, &now)))
+                    .label(format!("{name} · {}{badge}", clock(t.date, &now)))
                     .tooltip_text(format!("Show the message from {} sent {}", who(t), long_date(t.date)))
                     .active(t.uid == m.uid && t.folder == m.folder)
                     .css_classes(["hato-pill"])
@@ -1677,6 +1690,15 @@ impl Ui {
     /// Shows `current` itself: its header, files and text.
     fn show_message(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
+        let thread = self.thread.borrow();
+        if thread.len() > 1 {
+            if let Some(pos) = thread.iter().position(|t| t.uid == m.uid && t.folder == m.folder) {
+                self.thread_pos.set_label(&format!("{} of {}", pos + 1, thread.len()));
+                self.thread_prev.set_sensitive(pos > 0);
+                self.thread_next.set_sensitive(pos + 1 < thread.len());
+            }
+        }
+        drop(thread);
         self.subject.set_label(&m.subject);
         self.avatar.set_text(Some(who(&m)));
         self.from.set_label(who(&m));
@@ -1686,6 +1708,16 @@ impl Ui {
             format!("{}  ·  {}\nTo: {}", m.from_addr, long_date(m.date), m.to)
         });
         self.set_flag_icon(m.flagged);
+        self.set_unread_icon(m.seen);
+        let in_junk = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
+            .as_deref()
+            == Some(self.thread_base.borrow().as_str());
+        self.set_junk_icon(in_junk);
         self.pictures_allowed.set(self.settings.borrow().remote_images);
 
         let body = self.body_of(&m);
@@ -1878,6 +1910,20 @@ impl Ui {
             .set_tooltip_text(Some(if flagged { "Remove Flag" } else { "Flag" }));
     }
 
+    fn set_unread_icon(&self, seen: bool) {
+        self.unread_button
+            .set_icon_name(if seen { "mail-unread-symbolic" } else { "mail-read-symbolic" });
+        self.unread_button
+            .set_tooltip_text(Some(if seen { "Mark as Unread" } else { "Mark as Read" }));
+    }
+
+    fn set_junk_icon(&self, in_junk: bool) {
+        self.junk_button
+            .set_icon_name(if in_junk { "mail-read-symbolic" } else { "dialog-warning-symbolic" });
+        self.junk_button
+            .set_tooltip_text(Some(if in_junk { "Not Junk — Move to Inbox" } else { "Mark as Junk" }));
+    }
+
     // ----- acting on mail -----
 
     /// Does an action on a message: locally now, on the server at the next sync.
@@ -2007,6 +2053,9 @@ impl Ui {
     /// Says what was just done, with a button to take it back. Undo works
     /// until the next check for mail has carried the change out.
     fn offer_undo(self: &Rc<Self>, what: &str, tickets: Vec<i64>) {
+        if tickets.is_empty() {
+            return;
+        }
         let count = tickets.len() as u32;
         let toast = adw::Toast::builder().title(what).button_label("Undo").timeout(8).build();
         let ui = self.clone();
@@ -2015,6 +2064,26 @@ impl Ui {
                 Ok(n) if n == count => {}
                 Ok(_) => ui.toast("It had already been carried out on the mail server"),
                 Err(e) => ui.toast(&e.to_string()),
+            }
+            let updated_cur = ui.current.borrow().as_ref().and_then(|c| {
+                ui.store
+                    .account(&c.account)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| ui.store.message_in(&a, &c.folder, c.uid).ok().flatten())
+            });
+            if let Some(m) = updated_cur {
+                for t in ui
+                    .thread
+                    .borrow_mut()
+                    .iter_mut()
+                    .filter(|t| t.uid == m.uid && t.folder == m.folder && t.account == m.account)
+                {
+                    t.seen = m.seen;
+                    t.flagged = m.flagged;
+                }
+                *ui.current.borrow_mut() = Some(m);
+                ui.show_current();
             }
             ui.refresh();
         });
@@ -2084,6 +2153,81 @@ impl Ui {
         }
         self.set_flag_icon(flagged);
         self.refresh();
+    }
+
+    /// Toggles read/unread on the currently shown message, with Undo.
+    fn toggle_unread(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let seen = !m.seen;
+        if let Some(ticket) = self.act_on(&m, Action::SetSeen { uid: m.uid, seen }) {
+            self.offer_undo(if seen { "Marked read" } else { "Marked unread" }, vec![ticket]);
+        }
+        if let Some(c) = self.current.borrow_mut().as_mut() {
+            c.seen = seen;
+        }
+        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid && t.folder == m.folder) {
+            t.seen = seen;
+        }
+        self.set_unread_icon(seen);
+        self.refresh();
+    }
+
+    /// Moves the open conversation to Junk, or back to Inbox if already in Junk.
+    fn junk_current(self: &Rc<Self>) {
+        if self.current.borrow().is_none() {
+            return;
+        }
+        let base = self.thread_base.borrow().clone();
+        let here: Vec<MessageSummary> = self.thread.borrow().iter().filter(|t| t.folder == base).cloned().collect();
+        let Some(first) = here.first() else { return };
+        let junk_folder = self
+            .store
+            .account(&first.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten());
+        if junk_folder.as_deref() == Some(base.as_str()) {
+            self.move_current("INBOX");
+            return;
+        }
+        if junk_folder.is_none() {
+            self.toast("This account has no Junk folder");
+            return;
+        }
+        let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        let tickets: Vec<i64> = here
+            .iter()
+            .filter_map(|t| self.act_on(t, Action::Junk { uid: t.uid }))
+            .collect();
+        self.offer_undo("Moved to Junk", tickets);
+        *self.current.borrow_mut() = None;
+        self.thread.borrow_mut().clear();
+        self.refresh();
+        let count = self.messages.borrow().len() as i32;
+        if count > 0 {
+            let next = index.min(count - 1);
+            self.list.select_row(self.list.row_at_index(next).as_ref());
+        } else {
+            self.split.set_show_content(false);
+        }
+    }
+
+    /// Steps backward (`-1`) or forward (`+1`) through messages in the open conversation.
+    fn step_thread(self: &Rc<Self>, delta: isize) {
+        let Some(cur) = self.current.borrow().clone() else { return };
+        let thread = self.thread.borrow().clone();
+        if thread.len() <= 1 {
+            return;
+        }
+        let Some(pos) = thread.iter().position(|t| t.uid == cur.uid && t.folder == cur.folder) else {
+            return;
+        };
+        let next = pos as isize + delta;
+        if next < 0 || next >= thread.len() as isize {
+            return;
+        }
+        *self.current.borrow_mut() = Some(thread[next as usize].clone());
+        self.show_current();
     }
 
     fn about(&self) {
@@ -2309,6 +2453,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let reply_all = icon_button("mail-reply-all-symbolic", "Reply to All");
     let forward = icon_button("mail-forward-symbolic", "Forward");
     let archive = icon_button("folder-symbolic", "Archive");
+    let junk_button = icon_button("dialog-warning-symbolic", "Mark as Junk");
     let delete = icon_button("user-trash-symbolic", "Move to Trash");
     let move_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     let move_scroll = gtk::ScrolledWindow::builder()
@@ -2323,12 +2468,14 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .tooltip_text("Move to Folder")
         .popover(&gtk::Popover::builder().child(&move_scroll).build())
         .build();
+    let unread_button = icon_button("mail-unread-symbolic", "Mark as Unread");
     let flag_button = icon_button("non-starred-symbolic", "Flag");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    for b in [&reply, &reply_all, &forward, &archive, &delete] {
+    for b in [&reply, &reply_all, &forward, &archive, &junk_button, &delete] {
         actions.append(b);
     }
     actions.append(&move_button);
+    actions.append(&unread_button);
     actions.append(&flag_button);
     let read_header = adw::HeaderBar::builder().show_title(false).build();
     read_header.pack_start(&actions);
@@ -2352,13 +2499,31 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     sender_row.append(&avatar);
     sender_row.append(&names);
 
+    let thread_prev = icon_button("go-previous-symbolic", "Older message in conversation (Alt+Up)");
+    thread_prev.add_css_class("flat");
+    let thread_next = icon_button("go-next-symbolic", "Newer message in conversation (Alt+Down)");
+    thread_next.add_css_class("flat");
+    let thread_pos = gtk::Label::builder()
+        .css_classes(["hato-dim", "numeric"])
+        .margin_end(4)
+        .build();
     let thread_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let thread_scroll = gtk::ScrolledWindow::builder()
         .vscrollbar_policy(gtk::PolicyType::Never)
         .hscrollbar_policy(gtk::PolicyType::External)
+        .hexpand(true)
         .child(&thread_bar)
+        .build();
+    let thread_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .valign(gtk::Align::Center)
         .visible(false)
         .build();
+    thread_row.append(&thread_prev);
+    thread_row.append(&thread_next);
+    thread_row.append(&thread_pos);
+    thread_row.append(&thread_scroll);
     let files = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .max_children_per_line(4)
@@ -2431,7 +2596,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .build();
     card.append(&subject);
     card.append(&sender_row);
-    card.append(&thread_scroll);
+    card.append(&thread_row);
     card.append(&files);
     card.append(&pictures_bar);
     card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -2560,13 +2725,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         avatar,
         from,
         meta,
+        thread_row,
+        thread_prev: thread_prev.clone(),
+        thread_next: thread_next.clone(),
+        thread_pos,
         thread_bar,
-        thread_scroll,
         files,
         pictures_bar,
         body_stack,
         body,
         web: web.clone(),
+        junk_button: junk_button.clone(),
+        unread_button: unread_button.clone(),
         flag_button: flag_button.clone(),
         actions,
     });
@@ -2703,11 +2873,27 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     {
         let ui = ui.clone();
+        junk_button.connect_clicked(move |_| ui.junk_current());
+    }
+    {
+        let ui = ui.clone();
         delete.connect_clicked(move |_| ui.remove_current(false));
     }
     {
         let ui = ui.clone();
+        unread_button.connect_clicked(move |_| ui.toggle_unread());
+    }
+    {
+        let ui = ui.clone();
         flag_button.connect_clicked(move |_| ui.toggle_flag());
+    }
+    {
+        let ui = ui.clone();
+        thread_prev.connect_clicked(move |_| ui.step_thread(-1));
+    }
+    {
+        let ui = ui.clone();
+        thread_next.connect_clicked(move |_| ui.step_thread(1));
     }
     {
         let ui = ui.clone();
@@ -2819,6 +3005,27 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     add_action("new-folder", |ui| ui.new_folder());
     add_action("rename-folder", |ui| ui.rename_folder());
     add_action("delete-folder", |ui| ui.delete_folder());
+    add_action("compose", |ui| compose::open(ui, compose::Start::New));
+    add_action("reply", |ui| {
+        if let Some(m) = ui.current.borrow().clone() {
+            compose::open(ui, compose::Start::Reply(m));
+        }
+    });
+    add_action("reply-all", |ui| {
+        if let Some(m) = ui.current.borrow().clone() {
+            compose::open(ui, compose::Start::ReplyAll(m));
+        }
+    });
+    add_action("forward", |ui| {
+        if let Some(m) = ui.current.borrow().clone() {
+            compose::open(ui, compose::Start::Forward(m));
+        }
+    });
+    add_action("archive", |ui| ui.remove_current(true));
+    add_action("junk", |ui| ui.junk_current());
+    add_action("toggle-unread", |ui| ui.toggle_unread());
+    add_action("prev-in-thread", |ui| ui.step_thread(-1));
+    add_action("next-in-thread", |ui| ui.step_thread(1));
     {
         let show = gio::SimpleAction::new("show", None);
         let window = window.clone();
@@ -2826,6 +3033,15 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         app.add_action(&show);
     }
     app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+    app.set_accels_for_action("win.compose", &["<Control>n"]);
+    app.set_accels_for_action("win.reply", &["<Control>r"]);
+    app.set_accels_for_action("win.reply-all", &["<Control><Shift>r"]);
+    app.set_accels_for_action("win.forward", &["<Control><Shift>f"]);
+    app.set_accels_for_action("win.archive", &["<Control>e"]);
+    app.set_accels_for_action("win.junk", &["<Control><Shift>j"]);
+    app.set_accels_for_action("win.toggle-unread", &["<Control><Shift>u"]);
+    app.set_accels_for_action("win.prev-in-thread", &["<Alt>Up"]);
+    app.set_accels_for_action("win.next-in-thread", &["<Alt>Down"]);
 
     // ----- checking for mail on its own -----
     {

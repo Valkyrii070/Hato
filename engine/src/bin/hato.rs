@@ -146,7 +146,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             store.set_smtp(positional[1], positional[2], port, security, positional[3], &display)?;
             println!("Sending for {} goes through {}:{} as {}", positional[1], positional[2], port, positional[3]);
         }
-        Some(cmd @ ("read" | "unread" | "flag" | "unflag" | "archive" | "delete")) if positional.len() == 3 => {
+        Some(cmd @ ("read" | "unread" | "flag" | "unflag" | "archive" | "junk" | "delete")) if positional.len() == 3 => {
             let account = need_account(&store, positional[1])?;
             let uid = uid_arg(positional[2])?;
             if args.iter().any(|a| a == "--later") {
@@ -158,6 +158,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                         "flag" => Action::SetFlagged { uid, flagged: true },
                         "unflag" => Action::SetFlagged { uid, flagged: false },
                         "archive" => Action::Archive { uid },
+                        "junk" => Action::Junk { uid },
                         _ => Action::Delete { uid },
                     },
                 )?;
@@ -175,6 +176,10 @@ async fn run(args: Vec<String>) -> Result<()> {
                 "unflag" => set_flagged(&store, &account, &password, uid, false).await?,
                 "archive" => {
                     let folder = archive(&store, &account, &password, uid).await?;
+                    println!("Moved to {folder}");
+                }
+                "junk" => {
+                    let folder = hato_engine::junk(&store, &account, &password, uid).await?;
                     println!("Moved to {folder}");
                 }
                 _ => {

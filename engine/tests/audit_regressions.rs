@@ -758,5 +758,99 @@ async fn qresync_vanished_removes_expunged_messages_incrementally() {
     assert!(msgs.iter().find(|m| m.uid == 1).unwrap().flagged);
 }
 
+#[tokio::test]
+async fn list_status_populates_unopened_folder_counts_in_one_round_trip() {
+    let (imap, server) = start().await;
+    {
+        let mut s = server.lock().unwrap();
+        s.has_list_status = true;
+        s.folder_mut("Projects").messages.push(common::message(
+            10,
+            "",
+            "Alice <alice@example.test>",
+            "Project alpha",
+            "Tue, 22 Dec 2026 10:00:00 +0000",
+            "Unread project note 1",
+        ));
+        s.folder_mut("Projects").messages.push(common::message(
+            11,
+            "\\Seen",
+            "Bob <bob@example.test>",
+            "Project beta",
+            "Tue, 22 Dec 2026 11:00:00 +0000",
+            "Read project note 2",
+        ));
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    {
+        let s = server.lock().unwrap();
+        assert_eq!(s.list_status_calls, 1, "should fetch folder counts via LIST-STATUS");
+        assert_eq!(s.status_calls, 0, "should not issue separate per-folder STATUS commands");
+    }
+
+    let folders = store.folders(&a).unwrap();
+    let projects = folders.iter().find(|f| f.name == "Projects").unwrap();
+    assert_eq!(projects.total, 2);
+    assert_eq!(projects.unread, 1);
+}
+
+#[tokio::test]
+async fn compress_deflate_syncs_and_fetches_over_compressed_stream() {
+    let (imap, server) = start().await;
+    server.lock().unwrap().has_compress = true;
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    let report = sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(report.added, 3);
+
+    // Second operation reuses the same DEFLATE-compressed pooled session.
+    let body = hato_engine::fetch_body(&store, &a, TEST_PASSWORD, 1).await.unwrap();
+    assert!(body.text.contains("Wednesday through Friday"));
+
+    let s = server.lock().unwrap();
+    assert_eq!(s.compress_calls, 1, "should negotiate COMPRESS DEFLATE once on connect");
+    assert_eq!(s.logins, 1, "should reuse compressed pooled session");
+}
+
+#[tokio::test]
+async fn junk_action_moves_to_junk_and_supports_undo() {
+    let (imap, server) = start().await;
+    server.lock().unwrap().folders.push(common::Folder {
+        name: "Junk",
+        role: "\\Junk",
+        messages: vec![],
+    });
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(store.inbox(&a, 20).unwrap().len(), 3);
+
+    // Queue Action::Junk offline, then verify Undo restores the message locally.
+    let ticket = store.queue(&a, Action::Junk { uid: 2 }).unwrap();
+    assert_eq!(store.inbox(&a, 20).unwrap().len(), 2);
+    assert_eq!(store.undo(&[ticket]).unwrap(), 1);
+    assert_eq!(store.inbox(&a, 20).unwrap().len(), 3);
+
+    // Re-queue Action::Junk and sync: server moves UID 2 into Junk.
+    store.queue(&a, Action::Junk { uid: 2 }).unwrap();
+    let report = sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(report.actions_sent, 1);
+    assert_eq!(report.actions_failed, 0);
+    assert_eq!(server.lock().unwrap().folder("Junk").messages.len(), 1);
+    assert!(!server.lock().unwrap().folder("INBOX").messages.iter().any(|m| m.uid == 2));
+
+    // Direct online hato_engine::junk moves UID 3 to Junk immediately.
+    let dest = hato_engine::junk(&store, &a, TEST_PASSWORD, 3).await.unwrap();
+    assert_eq!(dest, "Junk");
+    assert_eq!(server.lock().unwrap().folder("Junk").messages.len(), 2);
+}
+
+
 
 
