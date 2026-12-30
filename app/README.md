@@ -99,12 +99,22 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
 Marking read, flagging, archiving and deleting change the local store at once
 and are queued for the server, so they work offline.
 
+**Added in the audit batches**
+
+- Search Server looks on the mail server for mail older than what has been
+  brought in.
+- Hato can be the system's handler for `mailto:` links, opening a new
+  message filled in from the link.
+- Files attached to a draft are kept with it.
+- After the network comes back or the computer wakes, connections are
+  re-made by themselves.
+- Accounts can use port 143 with STARTTLS.
+
 ## What is not built yet
 
 - More formatting when writing: lists, links, colours, pictures. Formatting
   is not kept when a message is saved as a draft, or taken back out of the
   Outbox to be changed. A message left to wait in the Outbox keeps it.
-- Files attached to a draft are not kept when the draft is saved here.
 - Undo for sending.
 - Selecting several conversations at once.
 - Changing the signature when you switch the From account in a message

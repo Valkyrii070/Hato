@@ -854,3 +854,29 @@ async fn junk_action_moves_to_junk_and_supports_undo() {
 
 
 
+
+#[tokio::test]
+async fn sessions_let_go_from_the_pool_sign_out() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    hato_engine::sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    // The session is kept warm, so nothing has signed out yet.
+    assert_eq!(server.lock().unwrap().logouts, 0);
+    hato_engine::close_pooled_sessions(&a);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(server.lock().unwrap().logouts, 1, "the server is told, not left to time the connection out");
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_search_non_ascii_text_says_so_plainly() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    hato_engine::sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    server.lock().unwrap().refuse_charset_search = true;
+    let err = hato_engine::search_server(&store, &a, TEST_PASSWORD, "INBOX", "Grüße", 10).await.unwrap_err();
+    assert!(err.to_string().contains("accented or non-English"), "{err}");
+    // Plain text is unaffected.
+    hato_engine::search_server(&store, &a, TEST_PASSWORD, "INBOX", "cabin", 10).await.unwrap();
+}

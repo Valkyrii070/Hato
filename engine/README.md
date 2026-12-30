@@ -53,7 +53,7 @@ Stage 4, writing mail and accounts:
   never point outside the folder they are saved in.
 - Reply to All (everyone once, without yourself) and Forward.
 - Drafts are kept in the local store and synced with the server's Drafts
-  folder (see Stage 7 below). Attached files are not kept with a draft.
+  folder (see Stage 7 below). Attached files are kept with a draft.
 - Accounts can sign in with a short-lived OAuth2 access token (XOAUTH2)
   for IMAP and SMTP, which is how Google accounts work. The engine is handed
   the token; it does not fetch one itself.
@@ -127,6 +127,24 @@ Stage 8:
   ones, 200 at a time, newest first.
 - Formatted mail: set `Outgoing::html` and the message is sent with both
   the formatted and the plain text.
+
+Stage 9, the audit batches:
+
+- Signed-in connections are reused. A small pool keeps up to two per
+  account for two minutes, checks one is alive before using it, and signs
+  out of those it lets go. Pooled connections are dropped on a refused
+  sign-in, when an account is removed, and after a network change.
+- IMAP on port 143 with STARTTLS. The connection is refused if the server
+  will not switch to encryption, and anything received before the switch
+  is discarded.
+- Only what changed is asked for where the server can say: CONDSTORE
+  (`CHANGEDSINCE`) for flag changes, and QRESYNC (`VANISHED`) for removals.
+- Server search (`search_server`) finds mail older than what has been
+  brought in. A server that refuses non-English search text is reported
+  plainly instead of looking like "nothing found".
+- Attached files are kept with drafts, locally and in the copy on the
+  server. Large messages are fetched in parts on demand.
+- Waiting for new mail can be cancelled at once.
 
 The engine never writes a password or token to disk.
 
@@ -206,11 +224,10 @@ GNOME keyring comes with the app.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
-  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`, `tests/drafts.rs`, `tests/parity.rs`, `tests/undo.rs`,
+  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`, `tests/drafts.rs`, `tests/parity.rs`, `tests/undo.rs`, `tests/audit_regressions.rs`,
   `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
-A first run against a real mail server. After that: IMAP on port 143 with
-STARTTLS, asking the server only for what changed (the counter is used so
-far only to skip unchanged folders), and keeping attached files with drafts.
+A first run against a real mail server: everything above has only met the
+built-in test servers.

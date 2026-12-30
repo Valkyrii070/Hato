@@ -191,44 +191,90 @@ fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSession>>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn take_pooled(key: &PoolKey) -> Option<(Session<ImapStream>, bool)> {
-    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let list = pool.get_mut(key)?;
-    while let Some(entry) = list.pop() {
-        if now.duration_since(entry.last_used) <= POOL_IDLE_TTL {
-            return Some((entry.session, entry.qresync_enabled));
-        }
+/// Signs out of sessions that are being let go, in the background, so the
+/// server is told and does not count them against its connection limit
+/// until they time out. Outside a runtime they are simply dropped.
+fn say_goodbye(sessions: Vec<Session<ImapStream>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    for mut session in sessions {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+        });
     }
-    pool.remove(key);
-    None
+}
+
+fn take_pooled(key: &PoolKey) -> Option<(Session<ImapStream>, bool)> {
+    let mut expired = Vec::new();
+    let found = {
+        let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut found = None;
+        if let Some(list) = pool.get_mut(key) {
+            while let Some(entry) = list.pop() {
+                if now.duration_since(entry.last_used) <= POOL_IDLE_TTL {
+                    found = Some((entry.session, entry.qresync_enabled));
+                    break;
+                }
+                expired.push(entry.session);
+            }
+            if list.is_empty() {
+                pool.remove(key);
+            }
+        }
+        found
+    };
+    say_goodbye(expired);
+    found
 }
 
 fn return_session(key: PoolKey, session: Session<ImapStream>, qresync_enabled: bool) {
-    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    // Prune expired sessions across all keys so finished test runtimes don't linger.
-    pool.retain(|_, list| {
-        list.retain(|e| now.duration_since(e.last_used) <= POOL_IDLE_TTL);
-        !list.is_empty()
-    });
-    let list = pool.entry(key).or_default();
-    if list.len() >= MAX_IDLE_PER_KEY {
-        list.remove(0);
+    let mut let_go = Vec::new();
+    {
+        let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // Prune expired sessions across all keys so finished test runtimes don't
+        // linger. Only this runtime's sessions can still be signed out of.
+        let here = key.runtime;
+        pool.retain(|k, list| {
+            let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(list)
+                .into_iter()
+                .partition(|e| now.duration_since(e.last_used) <= POOL_IDLE_TTL);
+            *list = keep;
+            if k.runtime == here {
+                let_go.extend(old.into_iter().map(|e| e.session));
+            }
+            !list.is_empty()
+        });
+        let list = pool.entry(key).or_default();
+        if list.len() >= MAX_IDLE_PER_KEY {
+            let_go.push(list.remove(0).session);
+        }
+        list.push(PooledSession {
+            session,
+            last_used: now,
+            qresync_enabled,
+        });
     }
-    list.push(PooledSession {
-        session,
-        last_used: now,
-        qresync_enabled,
-    });
+    say_goodbye(let_go);
 }
 
 /// Drops any idle pooled IMAP sessions for `account` (for example after
 /// removing the account or when its credentials are rejected).
 pub fn close_pooled_sessions(account: &Account) {
     let host = account.host.to_ascii_lowercase();
-    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
-    pool.retain(|k, _| !(k.host == host && k.port == account.port && k.username == account.username));
+    let here = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let mut let_go = Vec::new();
+    {
+        let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|k, list| {
+            let theirs = k.host == host && k.port == account.port && k.username == account.username;
+            if theirs && Some(k.runtime) == here {
+                let_go.extend(std::mem::take(list).into_iter().map(|e| e.session));
+            }
+            !theirs
+        });
+    }
+    say_goodbye(let_go);
 }
 
 /// Drops every idle pooled IMAP session (for example after a network change or
@@ -318,7 +364,9 @@ macro_rules! with_session {
 
 /// Brings the local copy of the inbox in step with the server.
 ///
-/// The password is used for this one sign-in and is not kept anywhere.
+/// The password is used to sign in and is not kept anywhere. The signed-in
+/// connection itself is kept for up to two minutes so the next operation
+/// can reuse it; see the session pool above.
 ///
 /// It also refreshes the list of folders, brings the Sent folder in step (so
 /// your own replies show in conversations), and carries out changes queued
@@ -1437,7 +1485,25 @@ pub async fn search_server(
     }
     with_session!(account, password, |s| {
         s.select(folder).await?;
-        let mut uids: Vec<u32> = s.uid_search(&criteria).await?.into_iter().collect();
+        let found = s.uid_search(&criteria).await?;
+        // The IMAP library reports a refused search as "nothing found". Text
+        // beyond plain ASCII is sent as UTF-8, which strict servers refuse,
+        // so an empty result for such text is asked about once more in a
+        // way that shows the refusal, to say so plainly.
+        if found.is_empty() && criteria.starts_with("CHARSET ") {
+            let refused = matches!(
+                s.run_command_and_check_ok(format!("UID SEARCH {criteria}")).await,
+                Err(async_imap::error::Error::Bad(_)) | Err(async_imap::error::Error::No(_))
+            );
+            if refused {
+                return Err(Error::Other(
+                    "this mail server cannot search for accented or non-English text; \
+                     the mail already on this computer can still be searched"
+                        .into(),
+                ));
+            }
+        }
+        let mut uids: Vec<u32> = found.into_iter().collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(limit as usize);
         let mut results = Vec::with_capacity(uids.len());
