@@ -124,3 +124,28 @@ window.hato scrolledwindow.hato-compose-card {
 .hato-compose-text text {
   background: none;
 }
+
+/* Conversations, attachments and notes in the reading pane */
+.hato-thread-count {
+  background-color: alpha(@window_fg_color, 0.12);
+  border-radius: 99px;
+  padding: 0 7px;
+  font-size: 0.85em;
+  font-weight: 700;
+}
+.hato-pill {
+  border-radius: 99px;
+  padding: 4px 12px;
+  font-weight: 500;
+}
+.hato-chip {
+  background-color: alpha(@window_fg_color, 0.07);
+  border-radius: 12px;
+  padding: 6px 10px;
+  font-weight: 500;
+}
+.hato-note {
+  background-color: alpha(@accent_bg_color, 0.12);
+  border-radius: 14px;
+  padding: 10px 14px;
+}

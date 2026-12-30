@@ -354,7 +354,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
             Folder { name: "Sent Messages", role: "\\Sent", messages: vec![] },
         ],
     }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", fixed_port("HATO_TEST_IMAP_PORT"))).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let st = state.clone();
     tokio::spawn(async move {
@@ -376,10 +376,16 @@ pub struct Sent {
     pub auth: String,
 }
 
+/// A fixed port from the environment, for running the servers by hand; any
+/// free port otherwise.
+fn fixed_port(var: &str) -> u16 {
+    std::env::var(var).ok().and_then(|p| p.parse().ok()).unwrap_or(0)
+}
+
 /// Starts the test SMTP server. It accepts any sign-in and records what it is given.
 pub async fn start_smtp() -> (u16, Arc<Mutex<Vec<Sent>>>) {
     let sent: Arc<Mutex<Vec<Sent>>> = Arc::new(Mutex::new(Vec::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", fixed_port("HATO_TEST_SMTP_PORT"))).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let store = sent.clone();
     tokio::spawn(async move {

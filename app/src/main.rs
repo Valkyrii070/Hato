@@ -7,43 +7,71 @@
 //!   hato            opens your mail (the store the engine keeps)
 //!   hato --demo     opens made-up sample mail, with no account needed
 
+mod accounts;
 mod compose;
+mod goa;
+mod secrets;
+mod settings;
 mod worker;
 
 use adw::prelude::*;
-use gtk::{gdk, glib, pango};
-use hato_engine::{sync_inbox, Account, Action, MessageSummary, Store};
+use gtk::{gdk, gio, glib, pango};
+use hato_engine::{sync_inbox, Account, Action, Draft, MessageBody, MessageSummary, Store};
+use settings::Settings;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use webkit::prelude::*;
 
 const APP_ID: &str = "io.github.valkyrii070.Hato";
 
 /// What the message list is showing.
 #[derive(Clone, PartialEq)]
-enum View {
+pub(crate) enum View {
     AllInboxes,
     Unread,
     Flagged,
+    Drafts,
     Account(String),
 }
 
-struct Ui {
-    store: Store,
+/// What one row of the list stands for beyond its newest message.
+#[derive(Clone, Copy)]
+struct Group {
+    count: usize,
+    unread: bool,
+    flagged: bool,
+}
+
+pub(crate) struct Ui {
+    pub(crate) store: Store,
     /// Where the mail store is on disk. `None` for the sample mail.
-    db: Option<PathBuf>,
-    /// Passwords typed this session, by account name. Never written to disk.
-    passwords: RefCell<HashMap<String, String>>,
-    window: adw::ApplicationWindow,
+    pub(crate) db: Option<PathBuf>,
+    app: adw::Application,
+    pub(crate) settings: RefCell<Settings>,
+    /// Passwords typed this session, by account name.
+    pub(crate) passwords: RefCell<HashMap<String, String>>,
+    /// Accounts whose saved password the server has refused.
+    rejected: RefCell<HashSet<String>>,
+    pub(crate) window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     sync_button: gtk::Button,
-    view: RefCell<View>,
+    pub(crate) view: RefCell<View>,
     search: RefCell<String>,
+    /// One entry per row: the newest message of each conversation.
     messages: RefCell<Vec<MessageSummary>>,
+    groups: RefCell<Vec<Group>>,
+    drafts: RefCell<Vec<Draft>>,
+    /// The message in the reading pane, and the conversation it belongs to.
     current: RefCell<Option<MessageSummary>>,
-    /// Set while the list is being rebuilt, so selection signals are ignored.
+    thread: RefCell<Vec<MessageSummary>>,
+    /// Set while lists are being rebuilt, so selection signals are ignored.
     busy: Cell<bool>,
+    syncing: Cell<bool>,
+    last_check: Cell<i64>,
+    /// Remote pictures were allowed for the message being shown.
+    pictures_allowed: Cell<bool>,
 
     nav: gtk::ListBox,
     nav_views: RefCell<Vec<Option<View>>>,
@@ -56,7 +84,13 @@ struct Ui {
     avatar: adw::Avatar,
     from: gtk::Label,
     meta: gtk::Label,
+    thread_bar: gtk::Box,
+    thread_scroll: gtk::ScrolledWindow,
+    files: gtk::FlowBox,
+    pictures_bar: gtk::Box,
+    body_stack: gtk::Stack,
     body: gtk::Label,
+    web: webkit::WebView,
     flag_button: gtk::Button,
     actions: gtk::Box,
 }
@@ -72,11 +106,25 @@ pub(crate) fn plain(e: &hato_engine::Error) -> String {
     }
 }
 
+pub(crate) fn human_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 fn db_path() -> PathBuf {
     if let Ok(p) = std::env::var("HATO_DB") {
         return PathBuf::from(p);
     }
     glib::user_data_dir().join("hato").join("hato.db")
+}
+
+fn unix_now() -> i64 {
+    glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0)
 }
 
 fn clock(ts: i64, now: &glib::DateTime) -> String {
@@ -108,18 +156,99 @@ fn who(m: &MessageSummary) -> &str {
     }
 }
 
+/// Wraps a message's HTML so that it cannot run scripts or fetch anything
+/// from the internet, except pictures once they have been allowed.
+fn safe_page(html: &str, pictures: bool) -> String {
+    let img = if pictures { "img-src data: cid: https: http:;" } else { "img-src data: cid:;" };
+    format!(
+        "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         style-src 'unsafe-inline'; {img}\"><meta name=\"color-scheme\" content=\"light\">\
+         <style>body{{font-family:sans-serif;font-size:15px;margin:4px 2px;overflow-wrap:anywhere}}\
+         img{{max-width:100%;height:auto}}</style></head>{html}"
+    )
+}
+
+fn has_remote_pictures(html: &str) -> bool {
+    let lower = html.to_lowercase();
+    ["src=\"http", "src='http", "src=http", "url(http", "url(\"http", "url('http", "background=\"http"]
+        .iter()
+        .any(|p| lower.contains(p))
+}
+
 impl Ui {
-    fn toast(&self, text: &str) {
+    pub(crate) fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::new(text));
     }
 
-    /// Calls `then` with the account's password, asking for it the first
-    /// time. It is kept in memory until Hato closes and never written down.
-    fn with_password(self: &Rc<Self>, account: &Account, then: impl FnOnce(String) + 'static) {
-        if let Some(p) = self.passwords.borrow().get(&account.name).cloned() {
-            then(p);
+    pub(crate) fn body_of(&self, m: &MessageSummary) -> Option<MessageBody> {
+        let account = self.store.account(&m.account).ok().flatten()?;
+        self.store.body(&account, m.uid).ok().flatten()
+    }
+
+    // ----- signing in -----
+
+    /// Calls `then` with what the account signs in with: a token from GNOME
+    /// Settings, or its password from this session, the keyring, or (when
+    /// `interactive`) a prompt. `None` means there is nothing to sign in with.
+    pub(crate) fn credential(
+        self: &Rc<Self>,
+        account: &Account,
+        interactive: bool,
+        then: impl FnOnce(Option<String>) + 'static,
+    ) {
+        let then: Box<dyn FnOnce(Option<String>)> = Box::new(then);
+        if account.oauth {
+            let (host, user) = (account.host.clone(), account.username.clone());
+            let ui = self.clone();
+            worker::run_plain(
+                move |_rt| goa::token(&host, &user),
+                move |result| match result.and_then(|r| r) {
+                    Ok(token) => then(Some(token)),
+                    Err(why) => {
+                        if interactive {
+                            ui.toast(&why);
+                        }
+                        then(None);
+                    }
+                },
+            );
             return;
         }
+        if let Some(p) = self.passwords.borrow().get(&account.name).cloned() {
+            then(Some(p));
+            return;
+        }
+        let ui = self.clone();
+        let account = account.clone();
+        let for_keyring = account.clone();
+        let ask = move |then: Box<dyn FnOnce(Option<String>)>| {
+            if interactive {
+                ui.ask_password(&account, then);
+            } else {
+                then(None);
+            }
+        };
+        if self.settings.borrow().keyring && !self.rejected.borrow().contains(&for_keyring.name) {
+            let ui = self.clone();
+            let name = for_keyring.name.clone();
+            let a = for_keyring;
+            worker::run_plain(
+                move |rt| rt.block_on(secrets::lookup(&a)),
+                move |result| match result.and_then(|r| r) {
+                    Ok(Some(p)) => {
+                        ui.passwords.borrow_mut().insert(name, p.clone());
+                        then(Some(p));
+                    }
+                    _ => ask(then),
+                },
+            );
+        } else {
+            ask(then);
+        }
+    }
+
+    fn ask_password(self: &Rc<Self>, account: &Account, then: Box<dyn FnOnce(Option<String>)>) {
+        let keyring = self.settings.borrow().keyring;
         let entry = gtk::PasswordEntry::builder()
             .show_peek_icon(true)
             .activates_default(true)
@@ -128,8 +257,14 @@ impl Ui {
         let dialog = adw::AlertDialog::builder()
             .heading(format!("Password for {}", account.name))
             .body(format!(
-                "Signing in as {} on {}. Hato keeps the password until you close it, and never writes it to disk.",
-                account.username, account.host
+                "Signing in as {} on {}. {}",
+                account.username,
+                account.host,
+                if keyring {
+                    "The password is kept in your keyring."
+                } else {
+                    "Hato keeps the password until you close it, and never writes it to disk."
+                }
             ))
             .extra_child(&entry)
             .default_response("connect")
@@ -148,28 +283,40 @@ impl Ui {
         }
         dialog.set_focus(Some(&entry));
         let ui = self.clone();
-        let name = account.name.clone();
+        let account = account.clone();
         let then = RefCell::new(Some(then));
         dialog.connect_response(None, move |_, response| {
-            if response != "connect" {
-                return;
-            }
+            let Some(then) = then.borrow_mut().take() else { return };
             let password = entry.text().to_string();
-            if password.is_empty() {
+            if response != "connect" || password.is_empty() {
+                then(None);
                 return;
             }
-            ui.passwords.borrow_mut().insert(name.clone(), password.clone());
-            if let Some(then) = then.borrow_mut().take() {
-                then(password);
+            ui.passwords.borrow_mut().insert(account.name.clone(), password.clone());
+            ui.rejected.borrow_mut().remove(&account.name);
+            if keyring {
+                let (a, p) = (account.clone(), password.clone());
+                let ui = ui.clone();
+                worker::run_plain(
+                    move |rt| rt.block_on(secrets::save(&a, &p)),
+                    move |r| {
+                        if r.and_then(|r| r).is_err() {
+                            ui.toast("The password could not be saved in the keyring");
+                        }
+                    },
+                );
             }
+            then(Some(password));
         });
         dialog.present(Some(&self.window));
     }
 
-    /// Asks for the passwords of `accounts` one at a time, then calls `then`.
-    fn with_passwords(
+    /// Collects what each account signs in with, one at a time. Accounts
+    /// with nothing to sign in with are left out.
+    fn credentials(
         self: &Rc<Self>,
         mut accounts: Vec<Account>,
+        interactive: bool,
         mut have: Vec<(Account, String)>,
         then: Box<dyn FnOnce(Vec<(Account, String)>)>,
     ) {
@@ -180,66 +327,97 @@ impl Ui {
         let account = accounts.remove(0);
         let ui = self.clone();
         let this = account.clone();
-        self.with_password(&account, move |password| {
-            have.push((this, password));
-            ui.with_passwords(accounts, have, then);
+        self.credential(&account, interactive, move |secret| {
+            if let Some(secret) = secret {
+                have.push((this, secret));
+            }
+            ui.credentials(accounts, interactive, have, then);
         });
     }
 
-    /// Syncs the accounts in view with their servers. Queued actions go out first.
-    fn sync(self: &Rc<Self>) {
+    // ----- syncing -----
+
+    /// Checks for mail because the user asked.
+    pub(crate) fn sync(self: &Rc<Self>) {
+        self.sync_with(true);
+    }
+
+    /// Syncs with the servers. Queued actions go out first. When not
+    /// `interactive` it never asks for anything and stays quiet unless new
+    /// mail arrives.
+    fn sync_with(self: &Rc<Self>, interactive: bool) {
         let Some(db) = self.db.clone() else {
-            self.toast("Sample mail cannot be synced");
+            if interactive {
+                self.toast("Sample mail cannot be synced");
+            }
             return;
         };
-        let mut accounts = self.store.accounts().unwrap_or_default();
-        if let View::Account(name) = &*self.view.borrow() {
-            accounts.retain(|a| &a.name == name);
-        }
-        if accounts.is_empty() {
-            self.toast("There are no accounts to sync yet");
+        if self.syncing.get() {
             return;
         }
+        let mut accounts = self.store.accounts().unwrap_or_default();
+        if interactive {
+            if let View::Account(name) = &*self.view.borrow() {
+                accounts.retain(|a| &a.name == name);
+            }
+        }
+        if accounts.is_empty() {
+            if interactive {
+                self.toast("There are no accounts to check yet");
+            }
+            return;
+        }
+        self.syncing.set(true);
+        self.last_check.set(unix_now());
         let ui = self.clone();
-        self.with_passwords(
+        self.credentials(
             accounts,
+            interactive,
             Vec::new(),
             Box::new(move |signed_in| {
+                if signed_in.is_empty() {
+                    ui.syncing.set(false);
+                    return;
+                }
                 ui.sync_button.set_sensitive(false);
-                ui.list_title.set_subtitle("Checking for mail…");
+                if interactive {
+                    ui.list_title.set_subtitle("Checking for mail…");
+                }
                 let ui2 = ui.clone();
                 worker::run(
                     db,
                     move |store, rt| {
                         signed_in
                             .into_iter()
-                            .map(|(account, password)| {
+                            .map(|(account, secret)| {
                                 let r = rt
-                                    .block_on(sync_inbox(store, &account, &password))
+                                    .block_on(sync_inbox(store, &account, &secret))
                                     .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
-                                (account.name, r)
+                                (account, r)
                             })
                             .collect::<Vec<_>>()
                     },
                     move |results| {
+                        ui2.syncing.set(false);
                         ui2.sync_button.set_sensitive(true);
                         let mut new = 0;
                         let mut undone = 0;
                         let mut problems: Vec<String> = Vec::new();
                         match results {
                             Ok(results) => {
-                                for (name, r) in results {
+                                for (account, r) in results {
                                     match r {
                                         Ok(r) => {
                                             new += r.added;
                                             undone += r.actions_failed;
                                         }
                                         Err((sign_in, why)) => {
-                                            if sign_in {
-                                                // Ask again next time instead of repeating a wrong password.
-                                                ui2.passwords.borrow_mut().remove(&name);
+                                            if sign_in && !account.oauth {
+                                                // Ask again next time instead of repeating a refused password.
+                                                ui2.passwords.borrow_mut().remove(&account.name);
+                                                ui2.rejected.borrow_mut().insert(account.name.clone());
                                             }
-                                            problems.push(format!("{name}: {why}"));
+                                            problems.push(format!("{}: {why}", account.name));
                                         }
                                     }
                                 }
@@ -247,8 +425,16 @@ impl Ui {
                             Err(why) => problems.push(why),
                         }
                         ui2.refresh();
+                        if new > 0 {
+                            ui2.notify(new);
+                        }
+                        if !interactive && new == 0 {
+                            return;
+                        }
                         if let Some(p) = problems.first() {
-                            ui2.toast(p);
+                            if interactive {
+                                ui2.toast(p);
+                            }
                         } else if undone > 0 {
                             ui2.toast(&format!("{undone} changes were refused by the server and undone"));
                         } else if new == 1 {
@@ -264,24 +450,38 @@ impl Ui {
         );
     }
 
-    fn reply(self: &Rc<Self>) {
-        let Some(m) = self.current.borrow().clone() else { return };
-        let text = self
-            .store
-            .account(&m.account)
-            .ok()
-            .flatten()
-            .and_then(|a| self.store.body(&a, m.uid).ok().flatten())
-            .map(|b| b.text)
-            .unwrap_or_default();
-        compose::open(self, Some((m, text)));
+    /// Tells the desktop about new mail when Hato is not the window in front.
+    fn notify(&self, new: u32) {
+        if !self.settings.borrow().notify || self.window.is_active() {
+            return;
+        }
+        let newest = self.store.all_inboxes(1).unwrap_or_default();
+        let note = match (new, newest.first()) {
+            (1, Some(m)) => {
+                let n = gio::Notification::new(who(m));
+                n.set_body(Some(&m.subject));
+                n
+            }
+            _ => {
+                let n = gio::Notification::new(&format!("{new} new messages"));
+                if let Some(m) = newest.first() {
+                    n.set_body(Some(&format!("Newest from {}", who(m))));
+                }
+                n
+            }
+        };
+        note.set_default_action("app.show");
+        self.app.send_notification(Some("new-mail"), &note);
     }
+
+    // ----- the list -----
 
     fn now(&self) -> glib::DateTime {
         glib::DateTime::now_local().expect("the system clock is readable")
     }
 
-    fn load(&self) -> Vec<MessageSummary> {
+    /// The rows to show: one per conversation when that is switched on.
+    fn load(&self) -> (Vec<MessageSummary>, Vec<Group>) {
         let search = self.search.borrow().clone();
         let all = if search.trim().is_empty() {
             self.store.all_inboxes(500)
@@ -290,34 +490,62 @@ impl Ui {
         }
         .unwrap_or_default();
         let view = self.view.borrow().clone();
-        all.into_iter()
-            .filter(|m| match &view {
-                View::AllInboxes => true,
-                View::Unread => !m.seen,
-                View::Flagged => m.flagged,
-                View::Account(name) => &m.account == name,
-            })
-            .collect()
+        let wanted = all.into_iter().filter(|m| match &view {
+            View::AllInboxes => true,
+            View::Unread => !m.seen,
+            View::Flagged => m.flagged,
+            View::Account(name) => &m.account == name,
+            View::Drafts => false,
+        });
+        let together = self.settings.borrow().conversations;
+        let mut rows: Vec<MessageSummary> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
+        // Newest first, so the first message met in a conversation stands for it.
+        for m in wanted {
+            let key = (m.account.clone(), m.thread_key.clone());
+            match seen.get(&key) {
+                Some(&i) if together => {
+                    groups[i].count += 1;
+                    groups[i].unread |= !m.seen;
+                    groups[i].flagged |= m.flagged;
+                }
+                _ => {
+                    seen.insert(key, rows.len());
+                    groups.push(Group { count: 1, unread: !m.seen, flagged: m.flagged });
+                    rows.push(m);
+                }
+            }
+        }
+        (rows, groups)
     }
 
-    fn row(&self, m: &MessageSummary, now: &glib::DateTime) -> gtk::Box {
+    fn row(&self, m: &MessageSummary, g: Group, now: &glib::DateTime) -> gtk::Box {
         let dot = gtk::Box::builder()
             .valign(gtk::Align::Start)
             .margin_top(6)
             .css_classes(["hato-dot"])
             .build();
-        dot.set_opacity(if m.seen { 0.0 } else { 1.0 });
+        dot.set_opacity(if g.unread { 1.0 } else { 0.0 });
 
         let sender = gtk::Label::builder()
             .label(who(m))
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(if m.seen { vec!["hato-sender", "read"] } else { vec!["hato-sender"] })
+            .css_classes(if g.unread { vec!["hato-sender"] } else { vec!["hato-sender", "read"] })
             .build();
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         top.append(&sender);
-        if m.flagged {
+        if g.count > 1 {
+            let count = gtk::Label::builder()
+                .label(g.count.to_string())
+                .tooltip_text(format!("{} messages in this conversation", g.count))
+                .css_classes(["hato-thread-count", "numeric"])
+                .build();
+            top.append(&count);
+        }
+        if g.flagged {
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("hato-star");
             star.set_tooltip_text(Some("Flagged"));
@@ -350,24 +578,72 @@ impl Ui {
         row
     }
 
+    fn draft_row(&self, d: &Draft, now: &glib::DateTime) -> gtk::Box {
+        let to = if d.to.trim().is_empty() { "No recipient yet".to_string() } else { format!("To: {}", d.to) };
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        top.append(
+            &gtk::Label::builder()
+                .label(to)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["hato-sender", "read"])
+                .build(),
+        );
+        top.append(&gtk::Label::builder().label(clock(d.updated, now)).css_classes(["hato-time"]).build());
+        let subject = if d.subject.trim().is_empty() { "No subject" } else { d.subject.as_str() };
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_margin_start(17);
+        text.append(&top);
+        text.append(&gtk::Label::builder().label(subject).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build());
+        text.append(
+            &gtk::Label::builder()
+                .label(d.body.trim().lines().next().unwrap_or(""))
+                .xalign(0.0)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["hato-dim"])
+                .build(),
+        );
+        text
+    }
+
     /// Rebuilds the list and the counts from the store. Keeps the open
-    /// message selected when it is still in the list.
-    fn refresh(&self) {
+    /// conversation selected when it is still in the list.
+    pub(crate) fn refresh(self: &Rc<Self>) {
         self.busy.set(true);
-        let messages = self.load();
         self.list.remove_all();
         let now = self.now();
-        for m in &messages {
-            self.list.append(&self.row(m, &now));
+        if *self.view.borrow() == View::Drafts {
+            let drafts = self.store.drafts().unwrap_or_default();
+            for d in &drafts {
+                self.list.append(&self.draft_row(d, &now));
+            }
+            *self.drafts.borrow_mut() = drafts;
+            self.messages.borrow_mut().clear();
+            self.groups.borrow_mut().clear();
+            *self.current.borrow_mut() = None;
+            self.thread.borrow_mut().clear();
+            self.show_current();
+            self.busy.set(false);
+            self.update_titles();
+            return;
+        }
+        let (messages, groups) = self.load();
+        for (m, g) in messages.iter().zip(&groups) {
+            self.list.append(&self.row(m, *g, &now));
         }
         let keep = self.current.borrow().as_ref().and_then(|c| {
-            messages.iter().position(|m| m.uid == c.uid && m.account == c.account)
+            messages
+                .iter()
+                .position(|m| m.account == c.account && (m.uid == c.uid || m.thread_key == c.thread_key))
         });
         *self.messages.borrow_mut() = messages;
+        *self.groups.borrow_mut() = groups;
         match keep {
             Some(i) => self.list.select_row(self.list.row_at_index(i as i32).as_ref()),
             None => {
                 *self.current.borrow_mut() = None;
+                self.thread.borrow_mut().clear();
                 self.show_current();
             }
         }
@@ -378,23 +654,33 @@ impl Ui {
     fn update_titles(&self) {
         let unread_total = self.store.unread_total().unwrap_or(0);
         let all = self.store.all_inboxes(5000).unwrap_or_default();
+        let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0);
         for (view, label) in self.nav_counts.borrow().iter() {
             let n = match view {
                 View::AllInboxes | View::Unread => unread_total as usize,
                 View::Flagged => all.iter().filter(|m| m.flagged).count(),
+                View::Drafts => drafts,
                 View::Account(name) => all.iter().filter(|m| &m.account == name && !m.seen).count(),
             };
             label.set_label(&if n > 0 { n.to_string() } else { String::new() });
         }
-        let title = match &*self.view.borrow() {
+        let view = self.view.borrow().clone();
+        let title = match &view {
             View::AllInboxes => "All Inboxes".to_string(),
             View::Unread => "Unread".to_string(),
             View::Flagged => "Flagged".to_string(),
+            View::Drafts => "Drafts".to_string(),
             View::Account(name) => name.clone(),
         };
         let shown = self.messages.borrow().len();
-        let unread_shown = self.messages.borrow().iter().filter(|m| !m.seen).count();
-        let sub = if !self.search.borrow().trim().is_empty() {
+        let unread_shown = self.groups.borrow().iter().filter(|g| g.unread).count();
+        let sub = if view == View::Drafts {
+            match drafts {
+                0 => "No drafts".to_string(),
+                1 => "1 draft".to_string(),
+                n => format!("{n} drafts"),
+            }
+        } else if !self.search.borrow().trim().is_empty() {
             format!("{shown} found")
         } else if unread_shown > 0 {
             format!("{unread_shown} unread")
@@ -407,29 +693,171 @@ impl Ui {
         self.list_title.set_subtitle(&sub);
     }
 
-    /// Fills the reading pane from `current`.
-    fn show_current(&self) {
+    /// Rebuilds the mailboxes in the sidebar, after accounts change.
+    pub(crate) fn rebuild_nav(self: &Rc<Self>) {
+        self.busy.set(true);
+        self.nav.remove_all();
+        let mut views: Vec<Option<View>> = Vec::new();
+        let mut counts: Vec<(View, gtk::Label)> = Vec::new();
+        let mut add = |icon: &str, name: &str, view: View| {
+            let (row, count) = nav_row(icon, name);
+            self.nav.append(&row);
+            views.push(Some(view.clone()));
+            counts.push((view, count));
+        };
+        add("mail-read-symbolic", "All Inboxes", View::AllInboxes);
+        add("mail-unread-symbolic", "Unread", View::Unread);
+        add("starred-symbolic", "Flagged", View::Flagged);
+        add("document-edit-symbolic", "Drafts", View::Drafts);
+        let accounts = self.store.accounts().unwrap_or_default();
+        if !accounts.is_empty() {
+            let head = gtk::Label::builder().label("Accounts").xalign(0.0).css_classes(["hato-section"]).build();
+            let row = gtk::ListBoxRow::builder().child(&head).selectable(false).activatable(false).build();
+            self.nav.append(&row);
+            views.push(None);
+        }
+        for a in &accounts {
+            let (row, count) = nav_row("avatar-default-symbolic", &a.name);
+            self.nav.append(&row);
+            views.push(Some(View::Account(a.name.clone())));
+            counts.push((View::Account(a.name.clone()), count));
+        }
+        let at = views
+            .iter()
+            .position(|v| v.as_ref() == Some(&*self.view.borrow()))
+            .unwrap_or(0);
+        if at == 0 {
+            *self.view.borrow_mut() = View::AllInboxes;
+        }
+        *self.nav_views.borrow_mut() = views;
+        *self.nav_counts.borrow_mut() = counts;
+        self.nav.select_row(self.nav.row_at_index(at as i32).as_ref());
+        self.busy.set(false);
+        self.refresh();
+    }
+
+    // ----- the reading pane -----
+
+    /// Fills the reading pane from `current` and `thread`.
+    fn show_current(self: &Rc<Self>) {
         let current = self.current.borrow().clone();
         self.actions.set_sensitive(current.is_some());
         let Some(m) = current else {
-            self.stack.set_visible_child_name("empty");
+            let welcome = self.db.is_some() && self.store.accounts().map(|a| a.is_empty()).unwrap_or(false);
+            self.stack.set_visible_child_name(if welcome { "welcome" } else { "empty" });
             return;
         };
+
+        // One pill per message when the conversation has several.
+        while let Some(child) = self.thread_bar.first_child() {
+            self.thread_bar.remove(&child);
+        }
+        let thread = self.thread.borrow().clone();
+        self.thread_scroll.set_visible(thread.len() > 1);
+        if thread.len() > 1 {
+            let now = self.now();
+            let mut first: Option<gtk::ToggleButton> = None;
+            for t in &thread {
+                let name = who(t).split_whitespace().next().unwrap_or("").to_string();
+                let pill = gtk::ToggleButton::builder()
+                    .label(format!("{name} · {}", clock(t.date, &now)))
+                    .tooltip_text(format!("Show the message from {} sent {}", who(t), long_date(t.date)))
+                    .active(t.uid == m.uid)
+                    .css_classes(["hato-pill"])
+                    .build();
+                match &first {
+                    Some(f) => pill.set_group(Some(f)),
+                    None => first = Some(pill.clone()),
+                }
+                let ui = self.clone();
+                let t = t.clone();
+                pill.connect_toggled(move |p| {
+                    if p.is_active() && ui.current.borrow().as_ref().map(|c| c.uid) != Some(t.uid) {
+                        *ui.current.borrow_mut() = Some(t.clone());
+                        ui.show_message();
+                    }
+                });
+                self.thread_bar.append(&pill);
+            }
+        }
+        self.show_message();
+        self.stack.set_visible_child_name("message");
+    }
+
+    /// Shows `current` itself: its header, files and text.
+    fn show_message(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
         self.subject.set_label(&m.subject);
         self.avatar.set_text(Some(who(&m)));
         self.from.set_label(who(&m));
         self.meta.set_label(&format!("{}  ·  {}", m.from_addr, long_date(m.date)));
-        let text = self
-            .store
-            .account(&m.account)
-            .ok()
-            .flatten()
-            .and_then(|a| self.store.body(&a, m.uid).ok().flatten())
-            .map(|b| b.text)
-            .unwrap_or_else(|| "This message has not been downloaded yet.".to_string());
-        self.body.set_label(text.trim_end());
         self.set_flag_icon(m.flagged);
-        self.stack.set_visible_child_name("message");
+        self.pictures_allowed.set(self.settings.borrow().remote_images);
+
+        let body = self.body_of(&m);
+        self.files.remove_all();
+        let infos = body.as_ref().map(|b| hato_engine::attachments(&b.raw)).unwrap_or_default();
+        self.files.set_visible(!infos.is_empty());
+        for info in infos {
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
+            inner.append(&gtk::Label::new(Some(&format!("{}  ·  {}", info.name, human_size(info.size)))));
+            let button = gtk::Button::builder()
+                .child(&inner)
+                .tooltip_text(format!("Save {}", info.name))
+                .css_classes(["hato-chip"])
+                .build();
+            let ui = self.clone();
+            let m = m.clone();
+            button.connect_clicked(move |_| ui.save_attachment(&m, info.index, &info.name));
+            self.files.insert(&button, -1);
+        }
+        self.show_body(body);
+    }
+
+    fn show_body(&self, body: Option<MessageBody>) {
+        match body {
+            Some(MessageBody { html: Some(html), .. }) if !html.trim().is_empty() => {
+                let allowed = self.pictures_allowed.get();
+                self.pictures_bar.set_visible(!allowed && has_remote_pictures(&html));
+                self.web.load_html(&safe_page(&html, allowed), None);
+                self.body_stack.set_visible_child_name("html");
+            }
+            Some(b) => {
+                self.pictures_bar.set_visible(false);
+                self.body.set_label(b.text.trim_end());
+                self.body_stack.set_visible_child_name("text");
+            }
+            None => {
+                self.pictures_bar.set_visible(false);
+                self.body.set_label("This message has not been downloaded yet. Check for mail to fetch it.");
+                self.body_stack.set_visible_child_name("text");
+            }
+        }
+    }
+
+    fn save_attachment(self: &Rc<Self>, m: &MessageSummary, index: usize, name: &str) {
+        let Some(data) = self.body_of(m).and_then(|b| hato_engine::attachment_data(&b.raw, index)) else {
+            self.toast("That file could not be read from the message");
+            return;
+        };
+        let dialog = gtk::FileDialog::builder().title("Save Attachment").initial_name(name).modal(true).build();
+        let ui = self.clone();
+        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let Ok(file) = result else { return };
+            let saved = file.replace_contents(
+                &data,
+                None,
+                false,
+                gio::FileCreateFlags::REPLACE_DESTINATION,
+                gio::Cancellable::NONE,
+            );
+            let shown = file.basename().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            match saved {
+                Ok(_) => ui.toast(&format!("Saved {shown}")),
+                Err(e) => ui.toast(&format!("{shown} could not be saved: {}", e.message())),
+            }
+        });
     }
 
     fn set_flag_icon(&self, flagged: bool) {
@@ -439,23 +867,47 @@ impl Ui {
             .set_tooltip_text(Some(if flagged { "Remove Flag" } else { "Flag" }));
     }
 
-    /// Does an action on the open message: locally now, on the server at the next sync.
-    fn act(&self, make: impl Fn(&MessageSummary) -> Action) {
-        let Some(m) = self.current.borrow().clone() else { return };
+    // ----- acting on mail -----
+
+    /// Does an action on a message: locally now, on the server at the next sync.
+    fn act_on(&self, m: &MessageSummary, action: Action) {
         let Ok(Some(account)) = self.store.account(&m.account) else { return };
-        if let Err(e) = self.store.queue(&account, make(&m)) {
+        if let Err(e) = self.store.queue(&account, action) {
             eprintln!("hato: {e}");
         }
     }
 
     fn open(ui: &Rc<Ui>, index: usize) {
         let Some(m) = ui.messages.borrow().get(index).cloned() else { return };
-        let was_unread = !m.seen;
-        *ui.current.borrow_mut() = Some(m);
+        let together = ui.settings.borrow().conversations;
+        let mut thread = if together {
+            ui.store
+                .account(&m.account)
+                .ok()
+                .flatten()
+                .and_then(|a| ui.store.conversation(&a, &m.thread_key).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if thread.is_empty() {
+            thread = vec![m.clone()];
+        }
+        thread.sort_by_key(|t| t.date);
+        let unread: Vec<MessageSummary> = thread.iter().filter(|t| !t.seen).cloned().collect();
+        // Open at the newest message of the conversation.
+        let shown = thread.last().cloned().unwrap_or(m);
+        *ui.current.borrow_mut() = Some(shown);
+        *ui.thread.borrow_mut() = thread;
         ui.show_current();
         ui.split.set_show_content(true);
-        if was_unread {
-            ui.act(|m| Action::SetSeen { uid: m.uid, seen: true });
+        if !unread.is_empty() {
+            for t in &unread {
+                ui.act_on(t, Action::SetSeen { uid: t.uid, seen: true });
+            }
+            for t in ui.thread.borrow_mut().iter_mut() {
+                t.seen = true;
+            }
             if let Some(c) = ui.current.borrow_mut().as_mut() {
                 c.seen = true;
             }
@@ -466,17 +918,17 @@ impl Ui {
         }
     }
 
-    /// Archives or deletes the open message, then opens the next one.
-    fn remove_current(&self, archive: bool) {
+    /// Archives or deletes the open conversation, then opens the next one.
+    fn remove_current(self: &Rc<Self>, archive: bool) {
+        if self.current.borrow().is_none() {
+            return;
+        }
         let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
-        self.act(|m| {
-            if archive {
-                Action::Archive { uid: m.uid }
-            } else {
-                Action::Delete { uid: m.uid }
-            }
-        });
+        for t in self.thread.borrow().iter() {
+            self.act_on(t, if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } });
+        }
         *self.current.borrow_mut() = None;
+        self.thread.borrow_mut().clear();
         self.refresh();
         let count = self.messages.borrow().len() as i32;
         if count > 0 {
@@ -487,21 +939,45 @@ impl Ui {
         }
     }
 
-    fn toggle_flag(&self) {
-        let Some(flagged) = self.current.borrow().as_ref().map(|m| m.flagged) else { return };
-        self.act(|m| Action::SetFlagged { uid: m.uid, flagged: !flagged });
+    fn toggle_flag(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let flagged = !m.flagged;
+        self.act_on(&m, Action::SetFlagged { uid: m.uid, flagged });
         if let Some(c) = self.current.borrow_mut().as_mut() {
-            c.flagged = !flagged;
+            c.flagged = flagged;
         }
-        self.set_flag_icon(!flagged);
+        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid) {
+            t.flagged = flagged;
+        }
+        self.set_flag_icon(flagged);
         self.refresh();
+    }
+
+    fn about(&self) {
+        let about = adw::AboutDialog::builder()
+            .application_name("Hato")
+            .application_icon(APP_ID)
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments("Mail for GNOME")
+            .website("https://github.com/Valkyrii070/Hato")
+            .issue_url("https://github.com/Valkyrii070/Hato/issues")
+            .license_type(gtk::License::Gpl30)
+            .build();
+        about.present(Some(&self.window));
     }
 }
 
 fn nav_row(icon: &str, name: &str) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.append(&gtk::Image::from_icon_name(icon));
-    row.append(&gtk::Label::builder().label(name).xalign(0.0).hexpand(true).build());
+    row.append(
+        &gtk::Label::builder()
+            .label(name)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::Middle)
+            .build(),
+    );
     let count = gtk::Label::builder().css_classes(["hato-count", "numeric"]).build();
     row.append(&count);
     (row, count)
@@ -514,22 +990,23 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
 }
 
 fn build(app: &adw::Application, demo: bool, open_first: bool) {
-    let (store, db) = if demo {
+    let (store, db, settings) = if demo {
         let s = Store::open_in_memory().expect("an in-memory store opens");
-        let now = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
-        s.fill_with_demo_mail(now).expect("sample mail loads");
-        (s, None)
+        s.fill_with_demo_mail(unix_now()).expect("sample mail loads");
+        (s, None, Settings::temporary())
     } else {
         let path = db_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         match Store::open(&path) {
-            Ok(s) => (s, Some(path)),
+            Ok(s) => (s, Some(path), Settings::load()),
             Err(e) => {
                 eprintln!("hato: could not open the mail store: {e}");
                 return;
             }
         }
     };
-    let accounts = store.accounts().unwrap_or_default();
 
     // ----- sidebar -----
     let brand = gtk::Label::builder().label("Hato").css_classes(["hato-brand"]).build();
@@ -539,8 +1016,16 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .show_start_title_buttons(false)
         .build();
     side_header.pack_start(&brand);
-    let menu = icon_button("open-menu-symbolic", "Main Menu");
-    menu.set_sensitive(false);
+    let menu_model = gio::Menu::new();
+    menu_model.append(Some("Add Account…"), Some("win.add-account"));
+    menu_model.append(Some("Preferences"), Some("win.preferences"));
+    menu_model.append(Some("About Hato"), Some("win.about"));
+    let menu = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main Menu")
+        .menu_model(&menu_model)
+        .primary(true)
+        .build();
     side_header.pack_end(&menu);
 
     let new_inner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -559,30 +1044,6 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["hato-nav"])
         .build();
-    let mut nav_views: Vec<Option<View>> = Vec::new();
-    let mut nav_counts: Vec<(View, gtk::Label)> = Vec::new();
-    let mut add_nav = |icon: &str, name: &str, view: View| {
-        let (row, count) = nav_row(icon, name);
-        nav.append(&row);
-        nav_views.push(Some(view.clone()));
-        nav_counts.push((view, count));
-    };
-    add_nav("mail-read-symbolic", "All Inboxes", View::AllInboxes);
-    add_nav("mail-unread-symbolic", "Unread", View::Unread);
-    add_nav("starred-symbolic", "Flagged", View::Flagged);
-    if !accounts.is_empty() {
-        let head = gtk::Label::builder().label("Accounts").xalign(0.0).css_classes(["hato-section"]).build();
-        let row = gtk::ListBoxRow::builder().child(&head).selectable(false).activatable(false).build();
-        nav.append(&row);
-        nav_views.push(None);
-    }
-    for a in &accounts {
-        let (row, count) = nav_row("avatar-default-symbolic", &a.name);
-        nav.append(&row);
-        nav_views.push(Some(View::Account(a.name.clone())));
-        nav_counts.push((View::Account(a.name.clone()), count));
-    }
-
     let side_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -627,8 +1088,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list.set_placeholder(Some(
         &adw::StatusPage::builder()
             .icon_name("mail-read-symbolic")
-            .title("No Mail")
-            .description("Nothing here matches.")
+            .title("Nothing Here")
             .css_classes(["compact"])
             .build(),
     ));
@@ -645,14 +1105,15 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
 
     // ----- reading pane -----
     let reply = icon_button("mail-reply-sender-symbolic", "Reply");
+    let reply_all = icon_button("mail-reply-all-symbolic", "Reply to All");
+    let forward = icon_button("mail-forward-symbolic", "Forward");
     let archive = icon_button("folder-symbolic", "Archive");
     let delete = icon_button("user-trash-symbolic", "Move to Trash");
     let flag_button = icon_button("non-starred-symbolic", "Flag");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    actions.append(&reply);
-    actions.append(&archive);
-    actions.append(&delete);
-    actions.append(&flag_button);
+    for b in [&reply, &reply_all, &forward, &archive, &delete, &flag_button] {
+        actions.append(b);
+    }
     let read_header = adw::HeaderBar::builder().show_title(false).build();
     read_header.pack_start(&actions);
 
@@ -674,31 +1135,80 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let sender_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     sender_row.append(&avatar);
     sender_row.append(&names);
+
+    let thread_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let thread_scroll = gtk::ScrolledWindow::builder()
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .child(&thread_bar)
+        .visible(false)
+        .build();
+    let files = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .max_children_per_line(4)
+        .column_spacing(6)
+        .row_spacing(6)
+        .visible(false)
+        .build();
+    let pictures_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .visible(false)
+        .css_classes(["hato-note"])
+        .build();
+    pictures_bar.append(
+        &gtk::Label::builder()
+            .label("Pictures from the internet are hidden, so the sender cannot tell you opened this.")
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build(),
+    );
+    let show_pictures = gtk::Button::with_label("Show Pictures");
+    show_pictures.set_valign(gtk::Align::Center);
+    pictures_bar.append(&show_pictures);
+
     let body = gtk::Label::builder()
         .xalign(0.0)
         .yalign(0.0)
         .wrap(true)
         .wrap_mode(pango::WrapMode::WordChar)
         .selectable(true)
-        .vexpand(true)
         .css_classes(["hato-body"])
         .build();
+    let body_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&body)
+        .build();
+    let web = webkit::WebView::new();
+    if let Some(s) = webkit::prelude::WebViewExt::settings(&web) {
+        // Mail never needs scripts.
+        s.set_enable_javascript(false);
+        s.set_enable_javascript_markup(false);
+        s.set_enable_html5_database(false);
+        s.set_enable_html5_local_storage(false);
+        s.set_enable_page_cache(false);
+    }
+    let body_stack = gtk::Stack::builder().vexpand(true).build();
+    body_stack.add_named(&body_scroll, Some("text"));
+    body_stack.add_named(&web, Some("html"));
+
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(18)
+        .spacing(16)
         .css_classes(["hato-reader"])
         .margin_start(6)
         .margin_end(12)
         .margin_bottom(12)
+        .vexpand(true)
         .build();
     card.append(&subject);
     card.append(&sender_row);
+    card.append(&thread_scroll);
+    card.append(&files);
+    card.append(&pictures_bar);
     card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    card.append(&body);
-    let read_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&adw::Clamp::builder().maximum_size(900).child(&card).build())
-        .build();
+    card.append(&body_stack);
     let stack = gtk::Stack::new();
     stack.add_named(
         &adw::StatusPage::builder()
@@ -707,7 +1217,22 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             .build(),
         Some("empty"),
     );
-    stack.add_named(&read_scroll, Some("message"));
+    let add_first = gtk::Button::builder()
+        .label("Add Account")
+        .halign(gtk::Align::Center)
+        .action_name("win.add-account")
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    stack.add_named(
+        &adw::StatusPage::builder()
+            .icon_name(APP_ID)
+            .title("Welcome to Hato")
+            .description("Add a mail account to get started.")
+            .child(&add_first)
+            .build(),
+        Some("welcome"),
+    );
+    stack.add_named(&adw::Clamp::builder().maximum_size(900).child(&card).build(), Some("message"));
     let read_view = adw::ToolbarView::builder().content(&stack).build();
     read_view.add_top_bar(&read_header);
 
@@ -736,6 +1261,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Hato")
+        .icon_name(APP_ID)
         .default_width(1280)
         .default_height(800)
         .width_request(360)
@@ -765,18 +1291,27 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let ui = Rc::new(Ui {
         store,
         db,
+        app: app.clone(),
+        settings: RefCell::new(settings),
         passwords: RefCell::new(HashMap::new()),
+        rejected: RefCell::new(HashSet::new()),
         window: window.clone(),
         toasts,
         sync_button: sync_button.clone(),
         view: RefCell::new(View::AllInboxes),
         search: RefCell::new(String::new()),
         messages: RefCell::new(Vec::new()),
+        groups: RefCell::new(Vec::new()),
+        drafts: RefCell::new(Vec::new()),
         current: RefCell::new(None),
+        thread: RefCell::new(Vec::new()),
         busy: Cell::new(false),
+        syncing: Cell::new(false),
+        last_check: Cell::new(0),
+        pictures_allowed: Cell::new(false),
         nav: nav.clone(),
-        nav_views: RefCell::new(nav_views),
-        nav_counts: RefCell::new(nav_counts),
+        nav_views: RefCell::new(Vec::new()),
+        nav_counts: RefCell::new(Vec::new()),
         list: list.clone(),
         list_title,
         split: split.clone(),
@@ -785,7 +1320,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         avatar,
         from,
         meta,
+        thread_bar,
+        thread_scroll,
+        files,
+        pictures_bar,
+        body_stack,
         body,
+        web: web.clone(),
         flag_button: flag_button.clone(),
         actions,
     });
@@ -795,6 +1336,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         let ui = ui.clone();
         let outer = outer.clone();
         nav.connect_row_selected(move |_, row| {
+            if ui.busy.get() {
+                return;
+            }
             let Some(row) = row else { return };
             let Some(Some(view)) = ui.nav_views.borrow().get(row.index() as usize).cloned() else { return };
             if *ui.view.borrow() != view {
@@ -810,7 +1354,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         list.connect_row_selected(move |_, row| {
-            if ui.busy.get() {
+            if ui.busy.get() || *ui.view.borrow() == View::Drafts {
                 return;
             }
             if let Some(row) = row {
@@ -819,16 +1363,25 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         });
     }
     {
-        // Clicking the message that is already selected opens it again,
-        // which matters on a narrow window after going back to the list.
         let ui = ui.clone();
-        list.connect_row_activated(move |_, row| {
+        list.connect_row_activated(move |list, row| {
+            if *ui.view.borrow() == View::Drafts {
+                // A draft opens in the compose window.
+                let draft = ui.drafts.borrow().get(row.index() as usize).cloned();
+                list.unselect_all();
+                if let Some(d) = draft {
+                    compose::open(&ui, compose::Start::Draft(d));
+                }
+                return;
+            }
+            // Clicking the conversation that is already selected opens it
+            // again, which matters on a narrow window after going back.
             let same = ui
                 .messages
                 .borrow()
                 .get(row.index() as usize)
                 .zip(ui.current.borrow().as_ref())
-                .map(|(m, c)| m.uid == c.uid && m.account == c.account)
+                .map(|(m, c)| m.account == c.account && (m.uid == c.uid || m.thread_key == c.thread_key))
                 .unwrap_or(false);
             if same {
                 ui.split.set_show_content(true);
@@ -848,12 +1401,19 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     {
         let ui = ui.clone();
-        new_message.connect_clicked(move |_| compose::open(&ui, None));
+        new_message.connect_clicked(move |_| compose::open(&ui, compose::Start::New));
     }
-    {
+    let starter = |button: &gtk::Button, make: fn(MessageSummary) -> compose::Start| {
         let ui = ui.clone();
-        reply.connect_clicked(move |_| ui.reply());
-    }
+        button.connect_clicked(move |_| {
+            if let Some(m) = ui.current.borrow().clone() {
+                compose::open(&ui, make(m));
+            }
+        });
+    };
+    starter(&reply, compose::Start::Reply);
+    starter(&reply_all, compose::Start::ReplyAll);
+    starter(&forward, compose::Start::Forward);
     {
         let ui = ui.clone();
         archive.connect_clicked(move |_| ui.remove_current(true));
@@ -866,9 +1426,98 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         let ui = ui.clone();
         flag_button.connect_clicked(move |_| ui.toggle_flag());
     }
+    {
+        let ui = ui.clone();
+        show_pictures.connect_clicked(move |_| {
+            ui.pictures_allowed.set(true);
+            let body = ui.current.borrow().as_ref().and_then(|m| ui.body_of(m));
+            ui.show_body(body);
+        });
+    }
+    {
+        // A link in a message never opens inside Hato. Its real address is
+        // shown first, because the text of a link can say anything.
+        let ui = ui.clone();
+        web.connect_decide_policy(move |_, decision, kind| {
+            if kind == webkit::PolicyDecisionType::Response {
+                return false;
+            }
+            let Some(nav) = decision.downcast_ref::<webkit::NavigationPolicyDecision>() else {
+                decision.ignore();
+                return true;
+            };
+            let Some(mut action) = nav.navigation_action() else {
+                decision.ignore();
+                return true;
+            };
+            if action.navigation_type() == webkit::NavigationType::Other {
+                // The message itself being loaded.
+                return false;
+            }
+            decision.ignore();
+            let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+            if !(uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("mailto:")) {
+                return true;
+            }
+            let ask = adw::AlertDialog::builder()
+                .heading("Open This Link?")
+                .body(&uri)
+                .default_response("cancel")
+                .close_response("cancel")
+                .build();
+            ask.add_response("cancel", "Cancel");
+            ask.add_response("open", "Open in Browser");
+            let window = ui.window.clone();
+            ask.connect_response(None, move |_, response| {
+                if response == "open" {
+                    gtk::UriLauncher::new(&uri).launch(Some(&window), gio::Cancellable::NONE, |_| {});
+                }
+            });
+            ask.present(Some(&ui.window));
+            true
+        });
+    }
 
-    ui.nav.select_row(ui.nav.row_at_index(0).as_ref());
-    ui.refresh();
+    // ----- menu -----
+    let add_action = |name: &str, run: fn(&Rc<Ui>)| {
+        let action = gio::SimpleAction::new(name, None);
+        let ui = ui.clone();
+        action.connect_activate(move |_, _| run(&ui));
+        window.add_action(&action);
+    };
+    add_action("add-account", |ui| accounts::open_add(ui));
+    add_action("preferences", |ui| accounts::open_preferences(ui));
+    add_action("about", |ui| ui.about());
+    {
+        let show = gio::SimpleAction::new("show", None);
+        let window = window.clone();
+        show.connect_activate(move |_, _| window.present());
+        app.add_action(&show);
+    }
+    app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+
+    // ----- checking for mail on its own -----
+    {
+        let ui = ui.clone();
+        glib::timeout_add_seconds_local(30, move || {
+            let minutes = ui.settings.borrow().check_minutes as i64;
+            if minutes > 0 && unix_now() - ui.last_check.get() >= minutes * 60 {
+                ui.sync_with(false);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    {
+        // Once at start, quietly: only accounts that can sign in without asking.
+        let ui = ui.clone();
+        glib::timeout_add_seconds_local_once(1, move || {
+            if ui.settings.borrow().check_minutes > 0 {
+                ui.sync_with(false);
+            }
+        });
+    }
+
+    ui.rebuild_nav();
     // Nothing is opened unasked: opening a message marks it read.
     if open_first {
         if let Some(first) = ui.list.row_at_index(0) {
@@ -893,9 +1542,19 @@ fn main() -> glib::ExitCode {
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
+            // Lets the icon be found when running from the source folder.
+            let icons = gtk::IconTheme::for_display(&display);
+            icons.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
         }
     });
-    app.connect_activate(move |app| build(app, demo, open_first));
+    app.connect_activate(move |app| {
+        // A second launch brings the window forward instead of opening another.
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
+        build(app, demo, open_first)
+    });
     // Our own flags are read above; GTK gets none.
     app.run_with_args::<&str>(&[])
 }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hato
+GenericName=Mail
+Comment=Read and write mail
+Exec=hato
+Icon=io.github.valkyrii070.Hato
+Terminal=false
+Categories=GNOME;GTK;Network;Email;
+StartupNotify=true
+DBusActivatable=false
