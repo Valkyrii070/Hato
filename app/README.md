@@ -104,6 +104,8 @@ Not tested:
   iCloud's folder names.
 - With the real GNOME Online Accounts and a real Google account. The stand-in
   follows GNOME's published interface, but Google's side has not been seen.
+- The timed check for mail: it was not left running long enough to see
+  one fire.
 - Notifications appearing: there is no notification area on the virtual
   display. The code path runs without error.
 
