@@ -571,6 +571,7 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                     Ok(()) => {
                         ui.passwords.borrow_mut().remove(&a.name);
                         ui.unwatch(&a.name);
+                        hato_engine::close_pooled_sessions(&a);
                         if !a.oauth {
                             let a = a.clone();
                             worker::run_plain(move |rt| rt.block_on(secrets::forget(&a)), |_| {});
