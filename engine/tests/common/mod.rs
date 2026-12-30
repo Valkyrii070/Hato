@@ -40,6 +40,10 @@ pub struct Server {
     pub has_idle: bool,
     /// When set, the server stops answering, like a connection gone dead.
     pub stall: bool,
+    /// Whether the server reports a change counter when a folder is opened.
+    pub has_modseq: bool,
+    /// How many times a client has asked for message data.
+    pub uid_fetches: u32,
     pub next_uid: u32,
 }
 
@@ -275,21 +279,36 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             selected = unquote(&rest[6..]);
             let s = state.lock().unwrap();
             match s.folders.iter().find(|f| f.name == selected) {
-                Some(f) => out.extend(
-                    format!(
-                        "* {} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Flagged \\Deleted)\r\n\
-                         * OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n\
-                         {tag} OK [READ-WRITE] selected\r\n",
-                        f.messages.len(),
-                        s.uid_validity,
-                        s.next_uid
+                Some(f) => {
+                    // A change counter, as CONDSTORE servers give: here a
+                    // fingerprint of the folder, so any change shows.
+                    let counter = if s.has_modseq {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        for m in &f.messages {
+                            (m.uid, &m.flags).hash(&mut h);
+                        }
+                        format!("* OK [HIGHESTMODSEQ {}] ok\r\n", (h.finish() >> 2).max(1))
+                    } else {
+                        String::new()
+                    };
+                    out.extend(
+                        format!(
+                            "* {} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Flagged \\Deleted)\r\n\
+                             * OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n{counter}\
+                             {tag} OK [READ-WRITE] selected\r\n",
+                            f.messages.len(),
+                            s.uid_validity,
+                            s.next_uid
+                        )
+                        .bytes(),
                     )
-                    .bytes(),
-                ),
+                }
                 None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
             }
         } else if upper.starts_with("UID FETCH") {
-            let s = state.lock().unwrap();
+            let mut s = state.lock().unwrap();
+            s.uid_fetches += 1;
             let mut it = rest.splitn(4, ' ');
             let set = it.nth(2).unwrap_or("");
             let items = it.next().unwrap_or("").to_uppercase();
@@ -441,6 +460,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_uidplus: true,
         has_idle: true,
         stall: false,
+        has_modseq: true,
+        uid_fetches: 0,
         next_uid: 4,
         folders: vec![
             Folder {

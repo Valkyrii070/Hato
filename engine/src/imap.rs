@@ -33,6 +33,9 @@ pub struct SyncReport {
     pub actions_failed: u32,
     /// Older messages on the server that have not been brought in yet.
     pub not_loaded: u32,
+    /// True when the server showed that nothing had changed since the last
+    /// sync, so nothing was read.
+    pub unchanged: bool,
 }
 
 /// Messages larger than this are downloaded when first opened, not during sync.
@@ -765,6 +768,25 @@ where
         store.set_uid_validity(mailbox_id, v)?;
     }
 
+    // Where the server keeps a change counter, an unchanged counter means
+    // there is nothing to read: skip the whole comparison.
+    let state = mailbox
+        .highest_modseq
+        .map(|m| format!("{m}/{}/{}/{:?}", mailbox.exists, mailbox.uid_next.unwrap_or(0), mailbox.uid_validity));
+    let untouched = report.actions_sent == 0 && report.actions_failed == 0 && !report.rebuilt;
+    if untouched && state.is_some() && state == store.seen_state(mailbox_id)? {
+        report.unchanged = true;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        store.mark_synced(mailbox_id, now)?;
+        report.not_loaded = mailbox.exists.saturating_sub(store.uids(mailbox_id)?.len() as u32);
+        return Ok(report);
+    }
+    // Until this sync has finished, the stored state proves nothing.
+    store.set_seen_state(mailbox_id, None)?;
+
     // 1. Messages already stored: pick up flag changes and deletions.
     let known = store.uids(mailbox_id)?;
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
@@ -894,7 +916,13 @@ where
 
     // 3. Download the text of new messages, newest first, so they can be read
     //    and searched offline. Very large ones wait until they are opened.
+    //    Messages an earlier sync had no room for are caught up on here.
     new_uids.retain(|(_, size)| *size <= BODY_DOWNLOAD_MAX_BYTES);
+    for waiting in store.without_body(mailbox_id, BODY_DOWNLOAD_MAX_BYTES, BODY_DOWNLOAD_MAX_COUNT)? {
+        if !new_uids.iter().any(|n| n.0 == waiting.0) {
+            new_uids.push(waiting);
+        }
+    }
     new_uids.sort_by(|a, b| b.0.cmp(&a.0));
     new_uids.truncate(BODY_DOWNLOAD_MAX_COUNT);
     for chunk in new_uids.chunks(50) {
@@ -919,6 +947,11 @@ where
         .unwrap_or(0);
     store.mark_synced(mailbox_id, now)?;
     report.not_loaded = mailbox.exists.saturating_sub(store.uids(mailbox_id)?.len() as u32);
+    // Remember the server's state only when every message that could be
+    // kept offline has been, so the short cut never leaves any behind.
+    if store.without_body(mailbox_id, BODY_DOWNLOAD_MAX_BYTES, 1)?.is_empty() {
+        store.set_seen_state(mailbox_id, state.as_deref())?;
+    }
     Ok(report)
 }
 

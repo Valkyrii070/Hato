@@ -169,7 +169,7 @@ pub struct Draft {
     pub origin_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct MessageSummary {
     pub uid: u32,
     pub subject: String,
@@ -301,6 +301,15 @@ CREATE TABLE IF NOT EXISTS outbox_file (
   name TEXT NOT NULL,
   mime TEXT NOT NULL,
   data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS undo_stash (
+  pending_id INTEGER NOT NULL,
+  mailbox_id INTEGER NOT NULL,
+  uid INTEGER NOT NULL,
+  subject TEXT, from_name TEXT, from_addr TEXT, date INTEGER,
+  seen INTEGER, flagged INTEGER, size INTEGER,
+  message_id TEXT, thread_key TEXT, recipients TEXT,
+  body_text TEXT, body_html TEXT, raw BLOB
 );
 CREATE TABLE IF NOT EXISTS draft_gone (
   account TEXT NOT NULL,
@@ -676,10 +685,12 @@ impl Store {
                 ("flagged", v)
             }
             Action::Archive { .. } => {
+                self.stash(mailbox_id, uid)?;
                 self.remove_message(mailbox_id, uid)?;
                 ("archive", true)
             }
             Action::Delete { .. } => {
+                self.stash(mailbox_id, uid)?;
                 self.remove_message(mailbox_id, uid)?;
                 ("delete", true)
             }
@@ -688,6 +699,7 @@ impl Store {
             "INSERT INTO pending(account_id, kind, uid, value, mailbox) VALUES (?1,?2,?3,?4,?5)",
             params![account.id, kind, uid, value, folder],
         )?;
+        self.claim_stash()?;
         Ok(())
     }
 
@@ -701,12 +713,106 @@ impl Store {
         if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
             return Err(Error::Other(format!("message {uid} is not in {}", if folder == "INBOX" { "the inbox" } else { folder })));
         }
+        self.stash(mailbox_id, uid)?;
         self.remove_message(mailbox_id, uid)?;
         self.conn.execute(
             "INSERT INTO pending(account_id, kind, uid, value, mailbox, target) VALUES (?1,'move',?2,1,?3,?4)",
             params![account.id, uid, folder, to],
         )?;
+        self.claim_stash()?;
         Ok(())
+    }
+
+    // ----- undo -----
+
+    /// Keeps a copy of a message that is about to leave the local store, so
+    /// the action can be undone until the server has carried it out.
+    fn stash(&self, mailbox_id: i64, uid: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO undo_stash
+             SELECT 0, mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size,
+                    message_id, thread_key, recipients, body_text, body_html, raw
+             FROM message WHERE mailbox_id=?1 AND uid=?2",
+            params![mailbox_id, uid],
+        )?;
+        Ok(())
+    }
+
+    /// Ties the copy just kept to the action just queued.
+    fn claim_stash(&self) -> Result<()> {
+        let id = self.conn.last_insert_rowid();
+        self.conn
+            .execute("UPDATE undo_stash SET pending_id=?1 WHERE pending_id=0", params![id])?;
+        Ok(())
+    }
+
+    /// Takes back the `count` most recently queued actions that the server
+    /// has not carried out yet: archived, deleted and moved messages return
+    /// to where they were, and read and flag changes are reversed. Returns
+    /// how many were taken back, which is fewer if a sync got there first.
+    pub fn undo_last(&self, count: u32) -> Result<u32> {
+        let mut st = self.conn.prepare(
+            "SELECT p.id, p.kind, p.uid, p.value, b.id FROM pending p
+             JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
+             ORDER BY p.id DESC LIMIT ?1",
+        )?;
+        let rows: Vec<(i64, String, u32, bool, i64)> = st
+            .query_map(params![count], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut undone = 0;
+        for (id, kind, uid, value, mailbox_id) in rows {
+            match kind.as_str() {
+                "seen" | "flagged" => {
+                    if let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) {
+                        if kind == "seen" {
+                            self.set_flags(mailbox_id, uid, !value, flagged)?;
+                        } else {
+                            self.set_flags(mailbox_id, uid, seen, !value)?;
+                        }
+                    }
+                }
+                _ => {
+                    let kept = self
+                        .conn
+                        .query_row(
+                            "SELECT subject, from_name, from_addr, date, seen, flagged, size, message_id,
+                                    thread_key, recipients, body_text, body_html, raw
+                             FROM undo_stash WHERE pending_id=?1",
+                            params![id],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, bool>(4)?,
+                                    r.get::<_, bool>(5)?,
+                                    r.get::<_, u32>(6)?,
+                                    r.get::<_, Option<String>>(7)?,
+                                    r.get::<_, String>(8)?,
+                                    r.get::<_, Option<String>>(9)?,
+                                    r.get::<_, Option<String>>(10)?,
+                                    r.get::<_, Option<String>>(11)?,
+                                    r.get::<_, Option<Vec<u8>>>(12)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    // Without the kept copy there is nothing to put back.
+                    let Some(k) = kept else { continue };
+                    self.insert_message(
+                        mailbox_id, uid, &k.0, &k.1, &k.2, k.3, k.4, k.5, k.6, k.7.as_deref(), &k.8,
+                        k.9.as_deref().unwrap_or(""),
+                    )?;
+                    if let Some(raw) = &k.12 {
+                        self.save_body(mailbox_id, uid, k.10.as_deref().unwrap_or(""), k.11.as_deref(), raw)?;
+                    }
+                }
+            }
+            self.clear_pending(id)?;
+            undone += 1;
+        }
+        Ok(undone)
     }
 
     /// Total unread across every account's inbox.
@@ -754,16 +860,45 @@ impl Store {
 
     pub(crate) fn clear_pending(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
+        self.conn.execute("DELETE FROM undo_stash WHERE pending_id=?1", params![id])?;
         Ok(())
+    }
+
+    /// What the server said about a folder when it was last read in full,
+    /// to tell cheaply whether anything has changed since.
+    pub(crate) fn seen_state(&self, mailbox_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT seen_state FROM mailbox WHERE id=?1", params![mailbox_id], |r| r.get(0))?)
+    }
+
+    pub(crate) fn set_seen_state(&self, mailbox_id: i64, state: Option<&str>) -> Result<()> {
+        self.conn
+            .execute("UPDATE mailbox SET seen_state=?2 WHERE id=?1", params![mailbox_id, state])?;
+        Ok(())
+    }
+
+    /// Messages small enough to keep for offline reading whose text has not
+    /// been downloaded yet, newest first.
+    pub(crate) fn without_body(&self, mailbox_id: i64, max_size: u32, limit: usize) -> Result<Vec<(u32, u32)>> {
+        let mut st = self.conn.prepare(
+            "SELECT uid, size FROM message WHERE mailbox_id=?1 AND raw IS NULL AND size<=?2
+             ORDER BY uid DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![mailbox_id, max_size, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Drops the actions queued for one folder, when its message numbers
     /// have become void.
     pub(crate) fn clear_pending_in(&self, account_id: i64, folder: &str) -> Result<u32> {
-        Ok(self.conn.execute(
+        let n = self.conn.execute(
             "DELETE FROM pending WHERE account_id=?1 AND mailbox=?2",
             params![account_id, folder],
-        )? as u32)
+        )? as u32;
+        self.conn
+            .execute("DELETE FROM undo_stash WHERE pending_id NOT IN (SELECT id FROM pending)", [])?;
+        Ok(n)
     }
 
     // ----- folders -----
@@ -782,7 +917,7 @@ impl Store {
 
     pub(crate) fn set_floor_uid(&self, mailbox_id: i64, floor: u32) -> Result<()> {
         self.conn
-            .execute("UPDATE mailbox SET floor_uid=?2 WHERE id=?1", params![mailbox_id, floor])?;
+            .execute("UPDATE mailbox SET floor_uid=?2, seen_state=NULL WHERE id=?1", params![mailbox_id, floor])?;
         Ok(())
     }
 
@@ -1442,6 +1577,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("draft", "origin_id", "TEXT"),
         ("draft", "dirty", "INTEGER NOT NULL DEFAULT 1"),
         ("mailbox", "server_total", "INTEGER"),
+        ("mailbox", "seen_state", "TEXT"),
         ("mailbox", "server_unread", "INTEGER"),
         ("message", "recipients", "TEXT"),
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
