@@ -115,10 +115,17 @@ async fn run(args: Vec<String>) -> Result<()> {
     match positional.first().map(|s| s.as_str()) {
         Some("add") if positional.len() == 4 => {
             let local = args.iter().any(|a| a == "--local-test");
+            let starttls = args.iter().any(|a| a == "--starttls");
             let port = flag_value(&args, "--port")
                 .and_then(|p| p.parse().ok())
-                .unwrap_or(if local { 143 } else { 993 });
-            let security = if local { Security::PlainLocalOnly } else { Security::Tls };
+                .unwrap_or(if local || starttls { 143 } else { 993 });
+            let security = if local {
+                Security::PlainLocalOnly
+            } else if starttls {
+                Security::StartTls
+            } else {
+                Security::Tls
+            };
             let a = store.add_account(positional[1], positional[2], port, positional[3], security)?;
             println!("Added {} ({} on {}:{})", a.name, a.username, a.host, a.port);
         }
@@ -321,7 +328,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         _ => {
             eprintln!(
-                "hato-cli add <name> <host> <user> [--port N] [--local-test]\n\
+                "hato-cli add <name> <host> <user> [--port N] [--starttls] [--local-test]\n\
                  hato-cli smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
                  hato-cli sync [name]\nhato-cli list <name> [--limit N]\n\
                  hato-cli inbox [--limit N]\nhato-cli threads [name] [--limit N]\nhato-cli search <words>\n\

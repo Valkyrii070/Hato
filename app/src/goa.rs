@@ -23,6 +23,7 @@ pub struct OnlineAccount {
     pub email: String,
     pub display_name: String,
     pub imap_host: String,
+    pub imap_starttls: bool,
     pub imap_user: String,
     pub smtp_host: String,
     pub smtp_tls: bool,
@@ -67,7 +68,9 @@ pub fn accounts() -> Vec<OnlineAccount> {
         }
         let email = text(mail, "EmailAddress");
         let imap_host = text(mail, "ImapHost");
-        if email.is_empty() || imap_host.is_empty() || !flag(mail, "ImapUseSsl") {
+        let imap_ssl = flag(mail, "ImapUseSsl");
+        let imap_tls = flag(mail, "ImapUseTls");
+        if email.is_empty() || imap_host.is_empty() || (!imap_ssl && !imap_tls) {
             continue;
         }
         let imap_user = text(mail, "ImapUserName");
@@ -79,6 +82,7 @@ pub fn accounts() -> Vec<OnlineAccount> {
             provider: text(account, "ProviderName"),
             display_name: text(mail, "Name"),
             imap_user: if imap_user.is_empty() { email.clone() } else { imap_user },
+            imap_starttls: !imap_ssl && imap_tls,
             smtp_host,
             smtp_tls: smtp_ssl,
             imap_host,

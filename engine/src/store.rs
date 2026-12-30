@@ -7,8 +7,10 @@ use std::path::Path;
 /// How the connection to the server is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
-    /// TLS from the first byte (port 993). The only choice for real servers.
+    /// TLS from the first byte (usually port 993).
     Tls,
+    /// Starts unencrypted and upgrades to TLS before signing in (usually port 143).
+    StartTls,
     /// No encryption. Accepted only for a server on this computer, for tests.
     PlainLocalOnly,
 }
@@ -192,6 +194,8 @@ pub struct MessageSummary {
     pub folder: String,
     /// The addresses it was sent to, separated by commas.
     pub to: String,
+    /// True once the downloaded message is known to carry file attachments.
+    pub has_attachments: bool,
 }
 
 /// A group of messages that reply to one another, as one row in the list.
@@ -324,7 +328,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 
 const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged,
   m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key, substr(COALESCE(m.body_text, ''), 1, 240),
-  b.name, COALESCE(m.recipients, '')
+  b.name, COALESCE(m.recipients, ''), COALESCE(m.has_attachments, 0)
   FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id";
 
 impl Store {
@@ -405,6 +409,7 @@ impl Store {
         }
         let sec = match security {
             Security::Tls => "tls",
+            Security::StartTls => "starttls",
             Security::PlainLocalOnly => "plain-local",
         };
         self.in_transaction(|| {
@@ -1519,6 +1524,7 @@ impl Store {
         raw: &[u8],
     ) -> Result<()> {
         self.in_transaction(|| {
+            let has_attachments = !crate::parts::attachments(raw).is_empty();
             let rowid: Option<i64> = self
                 .conn
                 .query_row(
@@ -1528,8 +1534,8 @@ impl Store {
                 )
                 .optional()?;
             self.conn.execute(
-                "UPDATE message SET body_text=?3, body_html=?4, raw=?5 WHERE mailbox_id=?1 AND uid=?2",
-                params![mailbox_id, uid, text, html, raw],
+                "UPDATE message SET body_text=?3, body_html=?4, raw=?5, has_attachments=?6 WHERE mailbox_id=?1 AND uid=?2",
+                params![mailbox_id, uid, text, html, raw, has_attachments],
             )?;
             if let Some(rowid) = rowid {
                 self.conn.execute(
@@ -1673,16 +1679,20 @@ impl Store {
     /// so results appear while typing. Message text is searched once it has
     /// been downloaded.
     ///
-    /// Words can be narrowed with `from:`, `to:`, `subject:`, `is:unread`,
-    /// `is:read` and `is:flagged` (or `is:starred`), for example
-    /// `from:ingrid is:unread cabin`.
+    /// Words can be narrowed with `from:`, `to:`, `subject:`, `in:`, `account:`,
+    /// `has:attachment`, `is:unread`, `is:read` and `is:flagged` (or `is:starred`),
+    /// for example `from:ingrid is:unread has:attachment cabin`.
     pub fn search(&self, words: &str, limit: u32) -> Result<Vec<MessageSummary>> {
         let mut plain: Vec<&str> = Vec::new();
         let mut filters: Vec<(String, String)> = Vec::new();
         for term in words.split_whitespace() {
             match term.split_once(':') {
                 Some((key, value))
-                    if !value.is_empty() && matches!(key.to_lowercase().as_str(), "from" | "to" | "subject" | "is") =>
+                    if !value.is_empty()
+                        && matches!(
+                            key.to_lowercase().as_str(),
+                            "from" | "to" | "subject" | "is" | "has" | "in" | "account"
+                        ) =>
                 {
                     filters.push((key.to_lowercase(), value.to_lowercase()));
                 }
@@ -1728,7 +1738,11 @@ impl Store {
                     "flagged" | "starred" => clauses.push("m.flagged = 1".into()),
                     _ => {}
                 },
-                "from" | "to" | "subject" if value.is_ascii() => {
+                "has" => match value.as_str() {
+                    "attachment" | "attachments" => clauses.push("COALESCE(m.has_attachments, 0) = 1".into()),
+                    _ => {}
+                },
+                "from" | "to" | "subject" | "in" | "account" if value.is_ascii() => {
                     let pat = format!("%{}%", escape_like(&value));
                     match key.as_str() {
                         "from" => {
@@ -1745,6 +1759,14 @@ impl Store {
                         }
                         "subject" => {
                             clauses.push("LOWER(m.subject) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        "in" => {
+                            clauses.push("LOWER(b.name) LIKE ? ESCAPE '\\'".into());
+                            values.push(Value::Text(pat));
+                        }
+                        "account" => {
+                            clauses.push("LOWER(a.name) LIKE ? ESCAPE '\\'".into());
                             values.push(Value::Text(pat));
                         }
                         _ => {}
@@ -1781,6 +1803,8 @@ impl Store {
                     "from" => m.from_name.to_lowercase().contains(value) || m.from_addr.to_lowercase().contains(value),
                     "to" => m.to.to_lowercase().contains(value),
                     "subject" => m.subject.to_lowercase().contains(value),
+                    "in" => m.folder.to_lowercase().contains(value) || crate::names::decode(&m.folder).to_lowercase().contains(value),
+                    "account" => m.account.to_lowercase().contains(value),
                     _ => true,
                 })
             })
@@ -1882,6 +1906,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("mailbox", "seen_state", "TEXT"),
         ("mailbox", "server_unread", "INTEGER"),
         ("message", "recipients", "TEXT"),
+        ("message", "has_attachments", "INTEGER NOT NULL DEFAULT 0"),
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
         ("pending", "target", "TEXT"),
         ("pending", "token", "INTEGER"),
@@ -1922,6 +1947,21 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
+    // Version 3 backfills has_attachments for already-downloaded messages.
+    if version < 3 {
+        let mut st = conn.prepare("SELECT rowid, raw FROM message WHERE raw IS NOT NULL")?;
+        let rows: Vec<(i64, Vec<u8>)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        for (rowid, raw) in rows {
+            if !crate::parts::attachments(&raw).is_empty() {
+                conn.execute("UPDATE message SET has_attachments=1 WHERE rowid=?1", params![rowid])?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 3; COMMIT;")?;
+    }
     Ok(())
 }
 
@@ -1946,6 +1986,7 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
             .join(" "),
         folder: r.get(13)?,
         to: r.get(14)?,
+        has_attachments: r.get(15)?,
     })
 }
 
@@ -1975,10 +2016,10 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         host: r.get(2)?,
         port: r.get(3)?,
         username: r.get(4)?,
-        security: if sec == "plain-local" {
-            Security::PlainLocalOnly
-        } else {
-            Security::Tls
+        security: match sec.as_str() {
+            "plain-local" => Security::PlainLocalOnly,
+            "starttls" => Security::StartTls,
+            _ => Security::Tls,
         },
         smtp,
         oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),

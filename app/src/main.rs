@@ -50,6 +50,7 @@ struct Group {
     count: usize,
     unread: bool,
     flagged: bool,
+    has_attachments: bool,
 }
 
 pub(crate) struct Ui {
@@ -787,10 +788,16 @@ impl Ui {
                     groups[i].count += 1;
                     groups[i].unread |= !m.seen;
                     groups[i].flagged |= m.flagged;
+                    groups[i].has_attachments |= m.has_attachments;
                 }
                 _ => {
                     seen.insert(key, rows.len());
-                    groups.push(Group { count: 1, unread: !m.seen, flagged: m.flagged });
+                    groups.push(Group {
+                        count: 1,
+                        unread: !m.seen,
+                        flagged: m.flagged,
+                        has_attachments: m.has_attachments,
+                    });
                     rows.push(m);
                 }
             }
@@ -823,6 +830,12 @@ impl Ui {
                 .css_classes(["hato-thread-count", "numeric"])
                 .build();
             top.append(&count);
+        }
+        if g.has_attachments {
+            let clip = gtk::Image::from_icon_name("mail-attachment-symbolic");
+            clip.add_css_class("dim-label");
+            clip.set_tooltip_text(Some("Has attachments"));
+            top.append(&clip);
         }
         if g.flagged {
             let star = gtk::Image::from_icon_name("starred-symbolic");
