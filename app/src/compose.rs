@@ -333,9 +333,24 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             cursor_at_top = true;
             // The original's files go along with it.
             if let Some(b) = &body {
-                for info in hato_engine::attachments(&b.raw) {
-                    if let Some(data) = hato_engine::attachment_data(&b.raw, info.index) {
-                        attached.borrow_mut().push(Attachment { name: info.name, mime: info.mime, data });
+                let raw_files = hato_engine::attachments(&b.raw);
+                if !raw_files.is_empty() {
+                    for info in raw_files {
+                        if let Some(data) = hato_engine::attachment_data(&b.raw, info.index) {
+                            attached.borrow_mut().push(Attachment { name: info.name, mime: info.mime, data });
+                        }
+                    }
+                } else if let Ok(Some(acct)) = ui.store.account(&m.account) {
+                    if let Ok(parts) = ui.store.message_parts(&acct, &m.folder, m.uid) {
+                        for part in parts {
+                            if let Ok(Some(data)) = ui.store.cached_part_data(&acct, &m.folder, m.uid, &part.section) {
+                                attached.borrow_mut().push(Attachment {
+                                    name: part.name,
+                                    mime: part.mime,
+                                    data,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -664,7 +679,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 .body(if attached.borrow().is_empty() {
                     "You can pick it up again from Drafts."
                 } else {
-                    "You can pick it up again from Drafts. Attached files are not kept with a draft."
+                    "You can pick it up again from Drafts, including attached files."
                 })
                 .default_response("save")
                 .close_response("back")
@@ -677,11 +692,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let ui = ui.clone();
             let finished = finished.clone();
             let window2 = window.clone();
+            let files = attached.borrow().clone();
             dialog.connect_response(None, move |_, response| {
                 match response {
                     "save" => {
                         let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
-                        match ui.store.save_draft(&now, unix) {
+                        match ui.store.save_draft_with_attachments(&now, &files, unix) {
                             Ok(_) => ui.toast("Saved to Drafts"),
                             Err(e) => ui.toast(&format!("The draft could not be saved: {e}")),
                         }

@@ -1,11 +1,10 @@
 //! Drafts on the server, so a message started on one device can be finished
 //! on another.
 //!
-//! Drafts are saved locally first. At each sync the engine uploads changed
-//! drafts to the account's Drafts folder and removes the copies it made
-//! before. A draft that came from another device is never removed by an
-//! edit here, only once it has been sent, because the copy made here does
-//! not carry attached files.
+//! Drafts are saved locally first, along with any attached files. At each
+//! sync the engine uploads changed drafts to the account's Drafts folder and
+//! removes the copies it made before. A draft that came from another device
+//! is kept until it has been sent.
 
 use crate::parts;
 use crate::store::{Account, Draft, MessageBody, MessageSummary};
@@ -148,9 +147,50 @@ fn header_addresses(text: &str) -> String {
         .join(", ")
 }
 
+/// Escapes a MIME parameter value for use inside double quotes, stripping
+/// CR/LF and RFC 2047-encoding non-ASCII filenames.
+fn quoted_param(value: &str) -> String {
+    let cleaned = sanitize_header_atom(value);
+    let encoded = if cleaned.is_ascii() {
+        cleaned
+    } else {
+        header_text(&cleaned).replace("\r\n ", " ")
+    };
+    encoded.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Sanitizes a MIME type (`type/subtype`) so headers cannot be corrupted.
+fn safe_mime(mime: &str) -> String {
+    let cleaned: String = mime
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '+' | '.'))
+        .collect();
+    if cleaned.contains('/') && !cleaned.starts_with('/') && !cleaned.ends_with('/') {
+        cleaned
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
+/// Appends base64-encoded bytes wrapped to 76-character CRLF lines.
+fn push_base64_lines(out: &mut Vec<u8>, data: &[u8]) {
+    let coded = STANDARD.encode(data);
+    for line in coded.as_bytes().chunks(76) {
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// The draft as a message, for the Drafts folder. Unlike mail being sent it
 /// may have no recipient or a half-typed one, so nothing is checked.
-pub(crate) fn draft_raw(account: &Account, draft: &Draft, copy_id: &str, now: i64) -> Vec<u8> {
+pub(crate) fn draft_raw(
+    account: &Account,
+    draft: &Draft,
+    attachments: &[crate::send::Attachment],
+    copy_id: &str,
+    now: i64,
+) -> Vec<u8> {
     let bracket = |id: &str| {
         let clean = sanitize_header_atom(id);
         format!("<{}>", clean.trim().trim_matches(|c| c == '<' || c == '>'))
@@ -183,20 +223,77 @@ pub(crate) fn draft_raw(account: &Account, draft: &Draft, copy_id: &str, now: i6
         let chain: Vec<String> = draft.references.iter().map(|r| bracket(r)).collect();
         head.push_str(&format!("References: {}\r\n", chain.join("\r\n ")));
     }
-    head.push_str("X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-    let coded = STANDARD.encode(draft.body.replace("\r\n", "\n").replace('\n', "\r\n"));
-    let mut raw = head.into_bytes();
-    for line in coded.as_bytes().chunks(76) {
-        raw.extend_from_slice(line);
-        raw.extend_from_slice(b"\r\n");
+    let body_crlf = draft.body.replace("\r\n", "\n").replace('\n', "\r\n");
+    if attachments.is_empty() {
+        head.push_str(
+            "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+        );
+        let mut raw = head.into_bytes();
+        push_base64_lines(&mut raw, body_crlf.as_bytes());
+        return raw;
     }
+
+    // Standard base64 never emits `-` or `_`, so this boundary cannot collide
+    // with any encoded part body.
+    let boundary = format!("----hato_draft_{}_{}", draft.id, now);
+    head.push_str(&format!(
+        "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    let mut raw = head.into_bytes();
+    raw.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    push_base64_lines(&mut raw, body_crlf.as_bytes());
+
+    for att in attachments {
+        let mime = safe_mime(&att.mime);
+        let name = if att.name.trim().is_empty() {
+            "attachment".to_string()
+        } else {
+            quoted_param(&att.name)
+        };
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        push_base64_lines(&mut raw, &att.data);
+    }
+    raw.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     raw
 }
 
 #[cfg(test)]
 mod tests {
     use super::{draft_raw, header_addresses, header_text, mail_date};
+    use crate::parts;
+    use crate::send::Attachment;
     use crate::store::{Account, Draft, Security, Smtp, SmtpSecurity};
+
+    fn test_account() -> Account {
+        Account {
+            id: 1,
+            name: "test".into(),
+            host: "127.0.0.1".into(),
+            port: 143,
+            username: "you".into(),
+            security: Security::PlainLocalOnly,
+            smtp: Some(Smtp {
+                host: "127.0.0.1".into(),
+                port: 25,
+                security: SmtpSecurity::PlainLocalOnly,
+                from_addr: "you@example.test".into(),
+                from_name: "You".into(),
+            }),
+            oauth: false,
+            signature: String::new(),
+            save_sent: true,
+        }
+    }
 
     #[test]
     fn dates_and_headers_are_spelled_for_mail() {
@@ -214,24 +311,8 @@ mod tests {
 
     #[test]
     fn draft_raw_blocks_crlf_header_injection() {
-        let account = Account {
-            id: 1,
-            name: "test".into(),
-            host: "127.0.0.1".into(),
-            port: 143,
-            username: "you".into(),
-            security: Security::PlainLocalOnly,
-            smtp: Some(Smtp {
-                host: "127.0.0.1".into(),
-                port: 25,
-                security: SmtpSecurity::PlainLocalOnly,
-                from_addr: "you@example.test\r\nBcc: evil@example.test".into(),
-                from_name: "You".into(),
-            }),
-            oauth: false,
-            signature: String::new(),
-            save_sent: true,
-        };
+        let mut account = test_account();
+        account.smtp.as_mut().unwrap().from_addr = "you@example.test\r\nBcc: evil@example.test".into();
         let draft = Draft {
             account: "test".into(),
             to: "Müller <m@example.test>".into(),
@@ -241,12 +322,48 @@ mod tests {
             references: vec!["ref1@x>\r\nX-Injected-Ref: yes".into()],
             ..Draft::default()
         };
-        let raw = String::from_utf8(draft_raw(&account, &draft, "copy@x\r\nX-Evil: 1", 0)).unwrap();
+        let raw = String::from_utf8(draft_raw(&account, &draft, &[], "copy@x\r\nX-Evil: 1", 0)).unwrap();
         let headers = raw.split("\r\n\r\n").next().unwrap();
         assert!(!headers.contains("\r\nX-Injected:"), "{headers}");
         assert!(!headers.contains("\r\nX-Injected-Ref:"), "{headers}");
         assert!(!headers.contains("\r\nX-Evil:"), "{headers}");
         assert!(!headers.contains("\r\nBcc: evil@example.test"), "{headers}");
         assert!(headers.contains("To: =?UTF-8?B?TcO8bGxlcg==?= <m@example.test>"), "{headers}");
+    }
+
+    #[test]
+    fn draft_raw_round_trips_attachments() {
+        let account = test_account();
+        let draft = Draft {
+            id: 42,
+            account: "test".into(),
+            to: "a@example.test".into(),
+            subject: "Report".into(),
+            body: "See attached PDF.".into(),
+            ..Draft::default()
+        };
+        let pdf = b"%PDF-1.7\nhello binary \x00\xff".to_vec();
+        let files = vec![
+            Attachment {
+                name: "report.pdf".into(),
+                mime: "application/pdf".into(),
+                data: pdf.clone(),
+            },
+            Attachment {
+                name: "notes.txt".into(),
+                mime: "text/plain".into(),
+                data: b"Line 1\nLine 2".to_vec(),
+            },
+        ];
+        let raw = draft_raw(&account, &draft, &files, "draft-42@example.test", 1_700_000_000);
+        let listed = parts::attachments(&raw);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "report.pdf");
+        assert_eq!(listed[0].mime, "application/pdf");
+        assert_eq!(parts::attachment_data(&raw, listed[0].index).unwrap(), pdf);
+        assert_eq!(listed[1].name, "notes.txt");
+        assert_eq!(parts::attachment_data(&raw, listed[1].index).unwrap(), b"Line 1\nLine 2");
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.body_text(0).unwrap().trim(), "See attached PDF.");
     }
 }
