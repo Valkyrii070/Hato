@@ -174,27 +174,63 @@ pub async fn sync_folder(store: &Store, account: &Account, password: &str, folde
 /// Servers drop idle connections after about half an hour; keep `max_wait`
 /// under that and call again.
 pub async fn wait_for_change(account: &Account, password: &str, max_wait: std::time::Duration) -> Result<bool> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    wait_for_change_until(account, password, max_wait, rx).await
+}
+
+/// Like `wait_for_change`, but stops promptly when `cancel` becomes `true`
+/// (or its sender is dropped).
+pub async fn wait_for_change_until(
+    account: &Account,
+    password: &str,
+    max_wait: std::time::Duration,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
+    if *cancel.borrow() {
+        return Ok(false);
+    }
     let late = |_| stalled();
+    let cancelled = async {
+        while !*cancel.borrow() {
+            if cancel.changed().await.is_err() {
+                return;
+            }
+        }
+    };
     match account.security {
         Security::Tls => {
             let connect = async { sign_in(tls_stream(account).await?, account, password).await };
-            let s = tokio::time::timeout(sign_in_limit(), connect).await.map_err(late)??;
-            idle_once(s, max_wait).await
+            let s = tokio::select! {
+                res = tokio::time::timeout(sign_in_limit(), connect) => res.map_err(late)??,
+                _ = cancelled => return Ok(false),
+            };
+            idle_once(s, max_wait, cancel).await
         }
         Security::PlainLocalOnly => {
             let connect = async { sign_in(plain_stream(account).await?, account, password).await };
-            let s = tokio::time::timeout(sign_in_limit(), connect).await.map_err(late)??;
-            idle_once(s, max_wait).await
+            let s = tokio::select! {
+                res = tokio::time::timeout(sign_in_limit(), connect) => res.map_err(late)??,
+                _ = cancelled => return Ok(false),
+            };
+            idle_once(s, max_wait, cancel).await
         }
     }
 }
 
-async fn idle_once<S>(mut s: Session<S>, max_wait: std::time::Duration) -> Result<bool>
+async fn idle_once<S>(
+    mut s: Session<S>,
+    max_wait: std::time::Duration,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let step = idle_step_limit();
     let late = |_| stalled();
+    if *cancel.borrow() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.logout()).await;
+        return Ok(false);
+    }
     if !tokio::time::timeout(step, s.capabilities()).await.map_err(late)??.has_str("IDLE") {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.logout()).await;
         return Err(Error::Other("this server cannot announce new mail".into()));
@@ -202,10 +238,29 @@ where
     tokio::time::timeout(step, s.select("INBOX")).await.map_err(late)??;
     let mut idle = s.idle();
     tokio::time::timeout(step, idle.init()).await.map_err(late)??;
-    let changed = {
-        let (wait, _stop) = idle.wait_with_timeout(max_wait);
-        matches!(wait.await?, async_imap::extensions::idle::IdleResponse::NewData(_))
+    let (changed, was_cancelled) = {
+        let (wait, stop) = idle.wait_with_timeout(max_wait);
+        let cancel_fut = async {
+            while !*cancel.borrow() {
+                if cancel.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            res = wait => (matches!(res?, async_imap::extensions::idle::IdleResponse::NewData(_)), false),
+            _ = cancel_fut => {
+                drop(stop);
+                (false, true)
+            }
+        }
     };
+    if was_cancelled {
+        if let Ok(Ok(mut s)) = tokio::time::timeout(std::time::Duration::from_secs(2), idle.done()).await {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.logout()).await;
+        }
+        return Ok(false);
+    }
     let mut s = tokio::time::timeout(step, idle.done()).await.map_err(late)??;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.logout()).await;
     Ok(changed)
@@ -1022,9 +1077,26 @@ where
     let mut new_uids: Vec<(u32, u32)> = Vec::new();
     let mut sets: Vec<String> = Vec::new();
     if mailbox.exists > 0 {
-        sets.push(format!("{}:*", max_uid.saturating_add(1).max(floor)));
+        let start = max_uid.saturating_add(1).max(floor);
+        // Fetch just the new UIDs first so large first syncs stream headers in
+        // bounded chunks instead of buffering 1,000+ headers in memory at once.
+        let arrived: Vec<_> = s
+            .uid_fetch(format!("{start}:*"), "(UID)")
+            .await?
+            .try_collect()
+            .await?;
+        let mut fresh: Vec<u32> = arrived
+            .iter()
+            .filter_map(|f| f.uid)
+            .filter(|&uid| uid > max_uid && uid >= floor)
+            .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
+        for chunk in fresh.chunks(200) {
+            sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
+        }
     }
-    for chunk in missing.chunks(100) {
+    for chunk in missing.chunks(200) {
         sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
     }
     for set in sets {

@@ -182,10 +182,15 @@ async fn run(args: Vec<String>) -> Result<()> {
             let mut body = String::new();
             std::io::stdin().read_to_string(&mut body)?;
             let out = if cmd == "reply" {
+                let uid = uid_arg(positional[2])?;
                 let original = store
-                    .message(&account, uid_arg(positional[2])?)?
+                    .message(&account, uid)?
                     .ok_or_else(|| Error::Other("that message is not in the inbox".into()))?;
-                Outgoing::reply_to(&original, &body)
+                let reply = Outgoing::reply_to(&original, &body);
+                match store.body(&account, uid)? {
+                    Some(b) => reply.in_conversation(&b.raw),
+                    None => reply,
+                }
             } else {
                 Outgoing {
                     to: vec![positional[2].clone()],
@@ -213,7 +218,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 None => store.accounts()?,
             };
             if accounts.is_empty() {
-                println!("No accounts yet. Add one with: hato add");
+                println!("No accounts yet. Add one with: hato-cli add");
             }
             let mut failed = false;
             for account in accounts {
@@ -290,8 +295,8 @@ async fn run(args: Vec<String>) -> Result<()> {
             let limit = flag_value(&args, "--limit").and_then(|p| p.parse().ok()).unwrap_or(25);
             let unread = store.unread_count(&account)?;
             match store.last_sync(&account)? {
-                Some(t) => println!("All Inboxes  {unread} unread  (as of {} UTC)", when(t)),
-                None => println!("Not synced yet. Run: hato sync {}", account.name),
+                Some(t) => println!("{}  {unread} unread  (as of {} UTC)", account.name, when(t)),
+                None => println!("Not synced yet. Run: hato-cli sync {}", account.name),
             }
             for m in store.inbox(&account, limit)? {
                 print_row(&m, false);
@@ -317,14 +322,14 @@ async fn run(args: Vec<String>) -> Result<()> {
         _ => {
             eprintln!(
                 "hato-cli add <name> <host> <user> [--port N] [--local-test]\n\
-                 hato smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
-                 hato sync [name]\nhato list <name> [--limit N]\n\
-                 hato inbox [--limit N]\nhato threads [name] [--limit N]\nhato search <words>\n\
-                 hato show <name> <uid> [--offline]\n\
-                 hato read|unread|flag|unflag|archive|delete <name> <uid> [--later]\n\
-                 hato reply <name> <uid>   (text from standard input)\n\
-                 hato send <name> <to> --subject \"Subject\"   (text from standard input)\n\
-                 hato accounts"
+                 hato-cli smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
+                 hato-cli sync [name]\nhato-cli list <name> [--limit N]\n\
+                 hato-cli inbox [--limit N]\nhato-cli threads [name] [--limit N]\nhato-cli search <words>\n\
+                 hato-cli show <name> <uid> [--offline]\n\
+                 hato-cli read|unread|flag|unflag|archive|delete <name> <uid> [--later]\n\
+                 hato-cli reply <name> <uid>   (text from standard input)\n\
+                 hato-cli send <name> <to> --subject \"Subject\"   (text from standard input)\n\
+                 hato-cli accounts"
             );
             std::process::exit(2);
         }

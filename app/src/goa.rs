@@ -71,13 +71,16 @@ pub fn accounts() -> Vec<OnlineAccount> {
             continue;
         }
         let imap_user = text(mail, "ImapUserName");
+        let smtp_ssl = flag(mail, "SmtpUseSsl");
+        let smtp_starttls = flag(mail, "SmtpUseTls");
+        let smtp_host = if smtp_ssl || smtp_starttls { text(mail, "SmtpHost") } else { String::new() };
         found.push(OnlineAccount {
             path: path.as_str().to_string(),
             provider: text(account, "ProviderName"),
             display_name: text(mail, "Name"),
             imap_user: if imap_user.is_empty() { email.clone() } else { imap_user },
-            smtp_host: text(mail, "SmtpHost"),
-            smtp_tls: flag(mail, "SmtpUseSsl"),
+            smtp_host,
+            smtp_tls: smtp_ssl,
             imap_host,
             email,
         });
@@ -86,8 +89,17 @@ pub fn accounts() -> Vec<OnlineAccount> {
     found
 }
 
-/// Splits "host:port", for servers given with their port.
+/// Splits "host:port" (including bracketed IPv6 literals such as "[::1]:993").
 pub fn host_and_port(text: &str, default_port: u16) -> (String, u16) {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(port) = after.strip_prefix(':').and_then(|p| p.parse().ok()) {
+                return (host.to_string(), port);
+            }
+            return (host.to_string(), default_port);
+        }
+    }
     match text.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') => match port.parse() {
             Ok(p) => (host.to_string(), p),

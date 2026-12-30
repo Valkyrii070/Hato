@@ -79,7 +79,7 @@ pub(crate) struct Ui {
     confirmed_forever: Cell<bool>,
     older_button: gtk::Button,
     /// Accounts whose inbox is being watched for instant delivery.
-    watching: RefCell<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    watching: RefCell<HashMap<String, watch::Watcher>>,
     changed: async_channel::Sender<String>,
     move_button: gtk::MenuButton,
     move_list: gtk::ListBox,
@@ -644,19 +644,18 @@ impl Ui {
             return;
         }
         let mut watching = self.watching.borrow_mut();
-        let running = watching
-            .get(&account.name)
-            .map(|stop| !stop.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(false);
+        let running = watching.get(&account.name).map(|w| w.is_running()).unwrap_or(false);
         if !running {
-            watching.insert(account.name.clone(), watch::start(account.clone(), secret, self.changed.clone()));
+            if let Some(watcher) = watch::start(account.clone(), secret, self.changed.clone()) {
+                watching.insert(account.name.clone(), watcher);
+            }
         }
     }
 
     /// Stops instant delivery for an account that is being removed.
     pub(crate) fn unwatch(&self, name: &str) {
-        if let Some(stop) = self.watching.borrow_mut().remove(name) {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(watcher) = self.watching.borrow_mut().remove(name) {
+            watcher.stop();
         }
     }
 
@@ -799,7 +798,7 @@ impl Ui {
         (rows, groups)
     }
 
-    fn row(&self, m: &MessageSummary, g: Group, now: &glib::DateTime) -> gtk::Box {
+    fn row(&self, m: &MessageSummary, g: Group, now: &glib::DateTime, sent_folders: &HashMap<String, String>) -> gtk::Box {
         let dot = gtk::Box::builder()
             .valign(gtk::Align::Start)
             .margin_top(6)
@@ -807,7 +806,7 @@ impl Ui {
             .build();
         dot.set_opacity(if g.unread { 1.0 } else { 0.0 });
 
-        let from_me = self.is_sent_folder(&m.account, &m.folder);
+        let from_me = m.folder != "INBOX" && sent_folders.get(&m.account).map(|s| s.as_str()) == Some(m.folder.as_str());
         let sender = gtk::Label::builder()
             .label(if from_me && !m.to.is_empty() { format!("To: {}", m.to) } else { who(m).to_string() })
             .xalign(0.0)
@@ -856,6 +855,16 @@ impl Ui {
         row.append(&dot);
         row.append(&text);
         row
+    }
+
+    fn sent_folders_map(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for a in self.store.accounts().unwrap_or_default() {
+            if let Ok(Some(sent)) = self.store.folder_with_role(&a, Role::Sent) {
+                out.insert(a.name, sent);
+            }
+        }
+        out
     }
 
     fn is_sent_folder(&self, account: &str, folder: &str) -> bool {
@@ -965,8 +974,9 @@ impl Ui {
             return;
         }
         let (messages, groups) = self.load();
+        let sent_folders = self.sent_folders_map();
         for (m, g) in messages.iter().zip(&groups) {
-            self.list.append(&self.row(m, *g, &now));
+            self.list.append(&self.row(m, *g, &now, &sent_folders));
         }
         let keep = self.current.borrow().as_ref().and_then(|c| {
             messages
@@ -2506,6 +2516,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             if action.navigation_type() != webkit::NavigationType::LinkClicked || !is_allowed_external_uri(&uri) {
                 return true;
             }
+            if let Some(mailto) = parse_mailto(&uri) {
+                compose::open(&ui, mailto);
+                return true;
+            }
             let ask = adw::AlertDialog::builder()
                 .heading("Open This Link?")
                 .body(&uri)
@@ -2614,9 +2628,76 @@ fn main() -> glib::ExitCode {
     app.run_with_args::<&str>(&[])
 }
 
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn strip_header_breaks(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn parse_mailto(uri: &str) -> Option<compose::Start> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("mailto:") {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    let (raw_to, query) = match rest.split_once('?') {
+        Some((to, q)) => (to, Some(q)),
+        None => (rest, None),
+    };
+    let mut to = strip_header_breaks(&percent_decode_uri(raw_to));
+    let mut cc = String::new();
+    let mut bcc = String::new();
+    let mut subject = String::new();
+    let mut body = String::new();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            let Some((k, v)) = pair.split_once('=') else { continue };
+            let decoded = percent_decode_uri(v);
+            match k.to_ascii_lowercase().as_str() {
+                "to" => {
+                    let extra = strip_header_breaks(&decoded);
+                    if !extra.is_empty() {
+                        if !to.is_empty() {
+                            to.push_str(", ");
+                        }
+                        to.push_str(&extra);
+                    }
+                }
+                "cc" => cc = strip_header_breaks(&decoded),
+                "bcc" => bcc = strip_header_breaks(&decoded),
+                "subject" => subject = strip_header_breaks(&decoded),
+                "body" => body = decoded,
+                _ => {}
+            }
+        }
+    }
+    Some(compose::Start::Mailto { to, cc, bcc, subject, body })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{has_remote_pictures, is_allowed_external_uri, is_allowed_internal_navigation, safe_page};
+    use super::{
+        compose, goa, has_remote_pictures, is_allowed_external_uri, is_allowed_internal_navigation, parse_mailto,
+        safe_page,
+    };
 
     #[test]
     fn safe_page_strips_meta_refresh_base_link_and_scripts() {
@@ -2656,5 +2737,28 @@ mod tests {
         assert!(has_remote_pictures("<img src=\"//cdn.example.com/a.png\">"));
         assert!(has_remote_pictures("<div style=\"background: url( https://example.com/bg.jpg )\">"));
         assert!(!has_remote_pictures("<img src=\"data:image/png;base64,AAAA\">"));
+    }
+
+    #[test]
+    fn parse_mailto_decodes_fields_and_strips_header_newlines() {
+        let Some(compose::Start::Mailto { to, cc, bcc, subject, body }) =
+            parse_mailto("MAILTO:alice@example.test?cc=bob%40example.test&subject=Hello%20World%0D%0ABcc:evil&body=Line%201%0ALine%202")
+        else {
+            panic!("expected Mailto start");
+        };
+        assert_eq!(to, "alice@example.test");
+        assert_eq!(cc, "bob@example.test");
+        assert_eq!(bcc, "");
+        assert_eq!(subject, "Hello World  Bcc:evil");
+        assert_eq!(body, "Line 1\nLine 2");
+        assert!(parse_mailto("https://example.com").is_none());
+    }
+
+    #[test]
+    fn goa_host_and_port_handles_ipv6_literals() {
+        assert_eq!(goa::host_and_port("[::1]:993", 143), ("::1".to_string(), 993));
+        assert_eq!(goa::host_and_port("[2001:db8::1]", 993), ("2001:db8::1".to_string(), 993));
+        assert_eq!(goa::host_and_port("imap.gmail.com:993", 143), ("imap.gmail.com".to_string(), 993));
+        assert_eq!(goa::host_and_port("imap.gmail.com", 993), ("imap.gmail.com".to_string(), 993));
     }
 }

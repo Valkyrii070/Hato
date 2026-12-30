@@ -1,67 +1,100 @@
-//! Instant delivery: one background thread per account waits on the server
-//! (IMAP IDLE) and tells the window when something changes.
+//! Instant delivery: one async task per account waits on the server
+//! (IMAP IDLE) on the shared Tokio runtime and notifies the window when
+//! something changes. Dropping or stopping a `Watcher` cancels IDLE promptly.
 
-use crate::goa;
-use hato_engine::{wait_for_change, Account, Error};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use crate::{goa, worker};
+use hato_engine::{wait_for_change_until, Account, Error};
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Servers drop idle connections after about half an hour.
 const ONE_WAIT: Duration = Duration::from_secs(9 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
-    let mut left = total;
-    while !stop.load(Ordering::Relaxed) && !left.is_zero() {
-        let step = left.min(Duration::from_millis(500));
-        std::thread::sleep(step);
-        left -= step;
+/// Handle to a running IDLE watcher. Calling `stop()` or dropping the handle
+/// cancels the watcher immediately.
+pub struct Watcher {
+    stop: watch::Sender<bool>,
+}
+
+impl Watcher {
+    pub fn is_running(&self) -> bool {
+        !*self.stop.borrow() && !self.stop.is_closed()
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn sleep_unless_stopped(rx: &mut watch::Receiver<bool>, total: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(total) => false,
+        _ = wait_cancelled(rx) => true,
     }
 }
 
 /// Starts watching an account's inbox. `password` is what it signs in with;
 /// accounts from GNOME Settings ask for a fresh token each time instead.
 /// The account's name is sent on `changed` whenever the server reports a
-/// change. Set the returned flag to stop; the thread ends at its next wake.
-pub fn start(account: Account, password: String, changed: async_channel::Sender<String>) -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        while !stop2.load(Ordering::Relaxed) {
+/// change.
+pub fn start(account: Account, password: String, changed: async_channel::Sender<String>) -> Option<Watcher> {
+    let rt = worker::runtime().ok()?;
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    rt.spawn(async move {
+        while !*stop_rx.borrow() {
             let secret = if account.oauth {
-                match goa::token(&account.host, &account.username) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        sleep_unless_stopped(&stop2, RETRY_AFTER);
+                let host = account.host.clone();
+                let user = account.username.clone();
+                let fetched = tokio::task::spawn_blocking(move || goa::token(&host, &user)).await;
+                match fetched {
+                    Ok(Ok(t)) => t,
+                    _ => {
+                        if sleep_unless_stopped(&mut stop_rx, RETRY_AFTER).await {
+                            return;
+                        }
                         continue;
                     }
                 }
             } else {
                 password.clone()
             };
-            match rt.block_on(wait_for_change(&account, &secret, ONE_WAIT)) {
+            match wait_for_change_until(&account, &secret, ONE_WAIT, stop_rx.clone()).await {
                 Ok(true) => {
-                    if stop2.load(Ordering::Relaxed) || changed.send_blocking(account.name.clone()).is_err() {
+                    if *stop_rx.borrow() || changed.send(account.name.clone()).await.is_err() {
                         return;
                     }
                 }
                 Ok(false) => {}
                 // No connection for now: try again in a while.
                 Err(Error::Connect(_)) | Err(Error::Io(_)) | Err(Error::Imap(_)) => {
-                    sleep_unless_stopped(&stop2, RETRY_AFTER);
+                    if sleep_unless_stopped(&mut stop_rx, RETRY_AFTER).await {
+                        return;
+                    }
                 }
                 // A refused password, or a server that cannot announce mail:
                 // stop, and leave it to the timed check. Watching starts
                 // again after the next successful sign-in.
                 Err(_) => {
-                    stop2.store(true, Ordering::Relaxed);
-                    let _ = changed.send_blocking(format!("\u{0}stopped:{}", account.name));
+                    let _ = changed.send(format!("\u{0}stopped:{}", account.name)).await;
                     return;
                 }
             }
         }
     });
-    stop
+    Some(Watcher { stop: stop_tx })
 }
