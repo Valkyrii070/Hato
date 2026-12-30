@@ -46,12 +46,27 @@ Working offline:
 - If the server has reset the mailbox in the meantime, queued actions are
   dropped, so they can never land on the wrong message.
 
-Passwords are asked for in the terminal and never written to disk.
+Stage 4, writing mail and accounts:
+
+- Files can be attached to outgoing mail, and the attachments of received
+  mail can be listed and read. File names from mail are cleaned so they can
+  never point outside the folder they are saved in.
+- Reply to All (everyone once, without yourself) and Forward.
+- Drafts are kept in the local store. They stay on this computer; they are
+  not copied to the server's Drafts folder, and attached files are not kept
+  with a draft.
+- Accounts can sign in with a short-lived OAuth2 access token (XOAUTH2)
+  for IMAP and SMTP, which is how Google accounts work. The engine is handed
+  the token; it does not fetch one itself.
+- An account and its mail can be removed from this computer without touching
+  the server.
+
+The engine never writes a password or token to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 17 tests). They run on this computer only and use a
+  the tests (`cargo test`, 23 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -120,12 +135,17 @@ GNOME keyring comes with the app.
 - `src/store.rs`: the local SQLite store.
 - `src/imap.rs`: sign-in, sync, body download, flags, archive and delete.
 - `src/send.rs`: sending over SMTP and saving the copy in Sent.
+- `src/parts.rs`: the recipients and attachments of a downloaded message.
+- `examples/test_server.rs`: runs the test servers by hand, with sample mail
+  that includes a conversation, a formatted message and an attachment. Set
+  `HATO_TEST_IMAP_PORT` and `HATO_TEST_SMTP_PORT` for fixed ports.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
-- `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`:
-  end-to-end tests.
+- `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
+  `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
-Gmail through the GNOME Settings account, new-mail notifications, an outbox
-for sending offline, and the Sent folder in conversations.
+A first run against a real mail server, instant new-mail delivery (IDLE), an
+outbox for sending offline, drafts on the server, and the Sent folder in
+conversations.

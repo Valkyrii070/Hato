@@ -25,17 +25,6 @@ fn is_local(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Splits "host:port" as GNOME Settings may give it.
-fn host_and_port(text: &str, default_port: u16) -> (String, u16) {
-    match text.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => match port.parse() {
-            Ok(p) => (host.to_string(), p),
-            Err(_) => (text.to_string(), default_port),
-        },
-        _ => (text.to_string(), default_port),
-    }
-}
-
 /// Saves the account's settings. Connections are always encrypted, except to
 /// a test server on this computer.
 fn save(store: &Store, a: &NewAccount) -> hato_engine::Result<hato_engine::Account> {
@@ -314,9 +303,9 @@ pub fn open_add(ui: &Rc<Ui>) {
                             .build();
                         let finish = finish.clone();
                         button.connect_clicked(move |_| {
-                            let (imap_host, imap_port) = host_and_port(&a.imap_host, 993);
+                            let (imap_host, imap_port) = goa::host_and_port(&a.imap_host, 993);
                             let (smtp_host, smtp_port) =
-                                host_and_port(&a.smtp_host, if a.smtp_tls { 465 } else { 587 });
+                                goa::host_and_port(&a.smtp_host, if a.smtp_tls { 465 } else { 587 });
                             finish(
                                 NewAccount {
                                     name: a.email.clone(),

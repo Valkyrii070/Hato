@@ -194,6 +194,7 @@ impl Ui {
         self: &Rc<Self>,
         account: &Account,
         interactive: bool,
+        over: Option<gtk::Widget>,
         then: impl FnOnce(Option<String>) + 'static,
     ) {
         let then: Box<dyn FnOnce(Option<String>)> = Box::new(then);
@@ -223,7 +224,7 @@ impl Ui {
         let for_keyring = account.clone();
         let ask = move |then: Box<dyn FnOnce(Option<String>)>| {
             if interactive {
-                ui.ask_password(&account, then);
+                ui.ask_password(&account, over, then);
             } else {
                 then(None);
             }
@@ -247,7 +248,13 @@ impl Ui {
         }
     }
 
-    fn ask_password(self: &Rc<Self>, account: &Account, then: Box<dyn FnOnce(Option<String>)>) {
+    /// Asks for a password in a dialog over `over`, or over the main window.
+    fn ask_password(
+        self: &Rc<Self>,
+        account: &Account,
+        over: Option<gtk::Widget>,
+        then: Box<dyn FnOnce(Option<String>)>,
+    ) {
         let keyring = self.settings.borrow().keyring;
         let entry = gtk::PasswordEntry::builder()
             .show_peek_icon(true)
@@ -308,7 +315,10 @@ impl Ui {
             }
             then(Some(password));
         });
-        dialog.present(Some(&self.window));
+        match over {
+            Some(widget) => dialog.present(Some(&widget)),
+            None => dialog.present(Some(&self.window)),
+        }
     }
 
     /// Collects what each account signs in with, one at a time. Accounts
@@ -327,7 +337,7 @@ impl Ui {
         let account = accounts.remove(0);
         let ui = self.clone();
         let this = account.clone();
-        self.credential(&account, interactive, move |secret| {
+        self.credential(&account, interactive, None, move |secret| {
             if let Some(secret) = secret {
                 have.push((this, secret));
             }

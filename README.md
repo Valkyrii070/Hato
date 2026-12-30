@@ -10,10 +10,13 @@ its own Rust mail engine.
   searches offline, groups mail into conversations, and can mark read, flag,
   archive, delete and send. All of it is tested against built-in test servers,
   not yet against a real mail server. See `engine/README.md`.
-- `app/`: the GTK4 and libadwaita window. It browses, searches and triages
-  mail, checks for new mail, and writes and replies. Adding an account from
-  inside the app and saving passwords in the keyring are not built yet. Try
-  it with `cargo run -- --demo`. See `app/README.md`.
+- `app/`: the GTK4 and libadwaita app. It reads mail as conversations, shows
+  formatted mail safely, saves and sends attachments, writes, replies,
+  forwards and keeps drafts, adds iCloud and other accounts, uses Google
+  accounts from GNOME Settings, keeps passwords in the keyring, checks for
+  mail by itself and notifies. Tested against the built-in test servers, not
+  yet on a real GNOME desktop or with a real account. Try it with
+  `cargo run -- --demo`. See `app/README.md`.
 
 ![Hato main window](app/screenshots/main-light.png)
 

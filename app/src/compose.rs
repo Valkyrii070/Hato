@@ -435,7 +435,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let send_button = send_button.clone();
             let finished = finished.clone();
             let draft_id = draft_id.clone();
-            ui.credential(&account.clone(), true, move |secret| {
+            let over: gtk::Widget = window.clone().upcast();
+            ui.credential(&account.clone(), true, Some(over), move |secret| {
                 let Some(password) = secret else { return };
                 send_button.set_sensitive(false);
                 send_button.set_label("Sending…");

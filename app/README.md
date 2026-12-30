@@ -7,62 +7,127 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
 
 ## What works
 
+**Reading**
+
 - Three panes: mailboxes, message list, reading pane, in the tinted
   card-and-pill look from the design. Colours follow the system accent and
   light or dark style.
-- All Inboxes, Unread, Flagged, and one entry per account, with unread counts.
-- Opening a message marks it read. Archive, Move to Trash and Flag work from
-  the toolbar; after archive or delete the next message opens.
+- All Inboxes, Unread, Flagged, Drafts, and one entry per account, with counts.
+- Conversations: a message and its replies are one row with a count. In the
+  reading pane each message of the conversation has a pill to switch to it.
+  Archive and Move to Trash act on the whole conversation. This can be
+  switched off in Preferences.
+- Formatted (HTML) mail is shown as the sender laid it out. Scripts never
+  run. Pictures from the internet stay hidden until you press Show Pictures,
+  so senders cannot tell that you opened a message. A link never opens
+  inside Hato: you are shown its real address first, then it opens in your
+  browser.
+- Attachments are listed under the sender and can be saved.
 - Search as you type, across all accounts.
 - Narrow windows: the mailboxes slide over, then the list and the message
   take turns with a back button.
 
-These actions change the local store at once and are queued for the server.
+![A formatted message](screenshots/html-mail.png)
 
-- Check for Mail (the round arrow above the list) sends queued changes and
-  fetches new mail, in the background, for the accounts in view.
-- New Message and Reply open a compose window. Replies are addressed,
-  titled and quoted for you, and are threaded with the original.
-- The first time an account needs its password, Hato asks for it. It is kept
-  in memory until Hato closes and is never written to disk. A refused
-  password is forgotten so you are asked again.
+**Writing**
+
+- New Message, Reply, Reply to All and Forward. Replies are addressed, titled
+  and quoted for you; a forward takes the original's attachments along.
+- Attach files with the paperclip (up to 25 MB in total).
+- Closing a message you have changed asks whether to save it as a draft.
+  Drafts are kept on this computer and reopen from the Drafts mailbox.
 
 ![Reply window](screenshots/reply.png)
 
+**Accounts and signing in**
+
+- Add Account (main menu, or the welcome page): iCloud with an app-specific
+  password, or any other IMAP and SMTP provider. The sign-in is checked
+  before the account is kept. Connections are always encrypted.
+- Google accounts are not signed in to inside Hato. As in Geary, you add the
+  account under Online Accounts in GNOME Settings, and Hato lists it under
+  "From GNOME Settings". GNOME hands Hato a short-lived token each time it
+  connects; Hato never sees the Google password.
+- Passwords are kept in the GNOME keyring (Secret Service), never in a file
+  of Hato's own. With the keyring switched off in Preferences, Hato asks once
+  each time it is opened. A refused password is asked for again.
+- Accounts are removed under Preferences. That removes the mail from this
+  computer and the password from the keyring, and nothing from the server.
+
+**Checking for mail**
+
+- Check for Mail (the round arrow) sends queued changes and fetches new mail
+  in the background.
+- Hato also checks by itself every 10 minutes (changeable, or off), using
+  only accounts it can sign in to without asking.
+- A desktop notification is sent for new mail when Hato is not the window in
+  front.
+
+Marking read, flagging, archiving and deleting change the local store at once
+and are queued for the server, so they work offline.
+
 ## What is not built yet
 
-- Adding an account from inside the app: for now use `hato-cli add` and
-  `hato-cli smtp` once (see `../engine/README.md`).
-- Saving the password in the GNOME keyring, and Google accounts through
-  GNOME Settings.
-- Drafts, attachments, Reply All and Forward.
-- HTML mail: messages are shown as plain text.
-- Conversations as one row, notifications, preferences, the Hato icon.
+- Instant delivery of new mail (IDLE): for now new mail arrives at the next
+  check.
+- Drafts on the server, an outbox for sending offline, and the Sent folder.
+- Formatting when writing (messages are sent as plain text), signatures,
+  contacts and address completion.
+- Moving mail to other folders, and browsing folders other than the inbox.
+- Printing, and keyboard shortcuts beyond Ctrl+comma for Preferences.
 
 ## What has and has not been tested
 
-- Tested: the window was run on a virtual display and driven with real
-  clicks and typing. With the sample mail: open, flag, archive, delete,
-  filter, search, light and dark, wide and narrow. Against the test mail
-  servers built into the engine, on the same computer: sign in, a refused
-  password, Check for Mail, a reply and its delivery to the test server.
-- Not tested: on a real GNOME desktop, with a real mail server (so no
-  encrypted connection yet), with a touchpad or touchscreen, or with a
-  screen reader.
+Tested, by running the window on a virtual display and driving it with real
+clicks and typing:
+
+- With the sample mail: open, flag, archive, delete, filter, search, light and
+  dark, wide and narrow.
+- Against the test mail servers built into the engine, on the same computer:
+  adding an account through the Add Account screen, a refused password,
+  Check for Mail, conversations, a formatted message (script blocked,
+  pictures hidden then shown, link asked about), saving an attachment,
+  attaching a file, Reply to All, Forward with its attachment, saving and
+  reopening and sending a draft, Preferences, and removing an account.
+- With a real GNOME Keyring service running headless: the password was saved,
+  used again after closing and reopening Hato without asking, and removed
+  with the account.
+- With a stand-in for GNOME Online Accounts (`examples/mock_goa.rs`): the
+  account was listed, added, synced and sent from with a token, and nothing
+  was put in the keyring.
+
+Not tested:
+
+- On a real GNOME desktop, with a touchpad or touchscreen, or with a screen
+  reader.
+- With a real mail server, so encrypted connections are unproven, and so are
+  iCloud's folder names.
+- With the real GNOME Online Accounts and a real Google account. The stand-in
+  follows GNOME's published interface, but Google's side has not been seen.
+- Notifications appearing: there is no notification area on the virtual
+  display. The code path runs without error.
 
 ## Run it
 
-Needs GTK 4.14 or newer and libadwaita 1.5 or newer (Ubuntu 24.04 and later).
+Needs GTK 4.14, libadwaita 1.5 and WebKitGTK 6 or newer (Ubuntu 24.04 and
+later).
 
-    sudo apt install build-essential libgtk-4-dev libadwaita-1-dev
+    sudo apt install build-essential libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
     cd app
     cargo run -- --demo        # made-up sample mail, no account needed
-    cargo run                  # your mail, from the store the engine keeps
+    cargo run                  # your mail
 
-To try signing in, syncing and sending without a real account, start the
-test servers in another terminal and follow what it prints:
+To install it for your user, with its icon among your apps:
 
-    cd engine && cargo run --example test_server
+    ./install.sh
+
+To try adding an account, syncing and sending without a real account, start
+the test servers in another terminal and follow what it prints:
+
+    cd engine && HATO_TEST_IMAP_PORT=14143 HATO_TEST_SMTP_PORT=14025 cargo run --example test_server
+
+Then in Hato choose Add Account, Other, and enter user name `you`, both
+servers `127.0.0.1`, and the two ports. Everything stays on your computer.
 
 | Dark | Narrow |
 |---|---|

@@ -86,12 +86,23 @@ pub fn accounts() -> Vec<OnlineAccount> {
     found
 }
 
+/// Splits "host:port", for servers given with their port.
+pub fn host_and_port(text: &str, default_port: u16) -> (String, u16) {
+    match text.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(p) => (host.to_string(), p),
+            Err(_) => (text.to_string(), default_port),
+        },
+        _ => (text.to_string(), default_port),
+    }
+}
+
 /// A fresh access token for the GNOME Settings account that signs in as
 /// `user` on `host`. Safe to call from a background thread.
 pub fn token(host: &str, user: &str) -> Result<String, String> {
     let account = accounts()
         .into_iter()
-        .find(|a| a.imap_host.eq_ignore_ascii_case(host) && a.imap_user.eq_ignore_ascii_case(user))
+        .find(|a| host_and_port(&a.imap_host, 993).0.eq_ignore_ascii_case(host) && a.imap_user.eq_ignore_ascii_case(user))
         .ok_or_else(|| format!("{user} is not signed in under Online Accounts in GNOME Settings"))?;
     // Renews the sign-in if it has run out.
     call(&account.path, ACCOUNT, "EnsureCredentials")?;
