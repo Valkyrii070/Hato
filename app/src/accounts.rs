@@ -333,6 +333,51 @@ pub fn open_add(ui: &Rc<Ui>) {
     dialog.present(Some(&ui.window));
 }
 
+/// A small window for writing an account's signature.
+fn edit_signature(ui: &Rc<Ui>, account: &str, over: &adw::PreferencesDialog) {
+    let current = ui.store.account(account).ok().flatten().map(|a| a.signature).unwrap_or_default();
+    let text = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(12)
+        .bottom_margin(12)
+        .left_margin(14)
+        .right_margin(14)
+        .build();
+    text.update_property(&[gtk::accessible::Property::Label("Signature")]);
+    text.buffer().set_text(&current);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(140)
+        .child(&text)
+        .css_classes(["card"])
+        .build();
+    let dialog = adw::AlertDialog::builder()
+        .heading("Signature")
+        .body(format!("Added to the end of new messages and replies from {account}. Leave it empty for none."))
+        .extra_child(&scroll)
+        .default_response("save")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("save", "Save");
+    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+    dialog.set_focus(Some(&text));
+    let ui = ui.clone();
+    let account = account.to_string();
+    dialog.connect_response(None, move |_, response| {
+        if response != "save" {
+            return;
+        }
+        let b = text.buffer();
+        let new = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+        match ui.store.set_signature(&account, &new) {
+            Ok(()) => ui.toast("Signature saved"),
+            Err(e) => ui.toast(&e.to_string()),
+        }
+    });
+    dialog.present(Some(over));
+}
+
 /// Preferences, including the list of accounts.
 pub fn open_preferences(ui: &Rc<Ui>) {
     let dialog = adw::PreferencesDialog::new();
@@ -408,6 +453,19 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                 a.host.clone()
             }))
             .build();
+        let sign = gtk::Button::builder()
+            .label("Signature")
+            .tooltip_text(format!("Edit the signature for {}", a.name))
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        {
+            let ui = ui.clone();
+            let name = a.name.clone();
+            let over = dialog.clone();
+            sign.connect_clicked(move |_| edit_signature(&ui, &name, &over));
+        }
+        row.add_suffix(&sign);
         let remove = gtk::Button::builder()
             .icon_name("user-trash-symbolic")
             .tooltip_text(format!("Remove {}", a.name))
@@ -437,6 +495,7 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                 match ui.store.remove_account(&a.name) {
                     Ok(()) => {
                         ui.passwords.borrow_mut().remove(&a.name);
+                        ui.unwatch(&a.name);
                         if !a.oauth {
                             let a = a.clone();
                             worker::run_plain(move |rt| rt.block_on(secrets::forget(&a)), |_| {});

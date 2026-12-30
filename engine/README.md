@@ -61,12 +61,29 @@ Stage 4, writing mail and accounts:
 - An account and its mail can be removed from this computer without touching
   the server.
 
+Stage 5, beyond the inbox:
+
+- Every folder on the server is listed with what it is for (Sent, Archive,
+  Trash, Junk, Drafts), by the role the server reports or the usual names.
+  Any folder can be synced, read, flagged and searched like the inbox.
+- The Sent folder is kept in step along with the inbox, so your own replies
+  appear in conversations.
+- Mail can be moved between any two folders, offline too. A refused move is
+  undone.
+- Outbox: a message written with no connection is kept, attachments
+  included, and sent at the next chance. A message the server refuses stays
+  in the outbox with the reason.
+- Instant delivery: `wait_for_change` waits on the server (IMAP IDLE) and
+  returns the moment the inbox changes.
+- A signature per account, and address suggestions drawn from mail received
+  and sent, with people you have written to first.
+
 The engine never writes a password or token to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 23 tests). They run on this computer only and use a
+  the tests (`cargo test`, 28 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -142,10 +159,11 @@ GNOME keyring comes with the app.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
+  `tests/folders.rs`,
   `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
-A first run against a real mail server, instant new-mail delivery (IDLE), an
-outbox for sending offline, drafts on the server, and the Sent folder in
-conversations.
+A first run against a real mail server. After that: drafts kept on the
+server, creating and renaming folders, and fetching only recent mail from
+very large folders.

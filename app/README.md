@@ -13,8 +13,12 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
   card-and-pill look from the design. Colours follow the system accent and
   light or dark style.
 - All Inboxes, Unread, Flagged, Drafts, and one entry per account, with counts.
+  Under each account are its other folders: Sent, Archive, Trash and any of
+  your own. A folder is brought up to date when you open it.
+- Move to Folder in the toolbar moves the open conversation to any folder.
 - Conversations: a message and its replies are one row with a count. In the
-  reading pane each message of the conversation has a pill to switch to it.
+  reading pane each message of the conversation has a pill to switch to it,
+  your own replies included (from the Sent folder).
   Archive and Move to Trash act on the whole conversation. This can be
   switched off in Preferences.
 - Formatted (HTML) mail is shown as the sender laid it out. Scripts never
@@ -23,9 +27,12 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
   inside Hato: you are shown its real address first, then it opens in your
   browser.
 - Attachments are listed under the sender and can be saved.
+- A large message that sync left for later is downloaded when you open it.
 - Search as you type, across all accounts.
 - Narrow windows: the mailboxes slide over, then the list and the message
   take turns with a back button.
+
+![A conversation with your own reply](screenshots/conversation.png)
 
 ![A formatted message](screenshots/html-mail.png)
 
@@ -34,6 +41,13 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
 - New Message, Reply, Reply to All and Forward. Replies are addressed, titled
   and quoted for you; a forward takes the original's attachments along.
 - Attach files with the paperclip (up to 25 MB in total).
+- Addresses are suggested as you type in To and Cc, from people you have
+  written to or heard from. Tab or Enter takes the first suggestion.
+- A signature per account, set under Preferences, is added to new messages,
+  replies and forwards.
+- With no connection, Send puts the message in the Outbox, and it goes out
+  at the next check. The Outbox appears in the sidebar while something is
+  waiting; opening a waiting message takes it back out to change it.
 - Closing a message you have changed asks whether to save it as a draft.
   Drafts are kept on this computer and reopen from the Drafts mailbox.
 
@@ -58,8 +72,10 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
 
 - Check for Mail (the round arrow) sends queued changes and fetches new mail
   in the background.
-- Hato also checks by itself every 10 minutes (changeable, or off), using
-  only accounts it can sign in to without asking.
+- New mail arrives the moment the server has it: once an account has signed
+  in, Hato keeps a connection waiting on its inbox.
+- As a fallback Hato also checks every 10 minutes (changeable, or off),
+  using only accounts it can sign in to without asking.
 - A desktop notification is sent for new mail when Hato is not the window in
   front.
 
@@ -68,12 +84,11 @@ and are queued for the server, so they work offline.
 
 ## What is not built yet
 
-- Instant delivery of new mail (IDLE): for now new mail arrives at the next
-  check.
-- Drafts on the server, an outbox for sending offline, and the Sent folder.
-- Formatting when writing (messages are sent as plain text), signatures,
-  contacts and address completion.
-- Moving mail to other folders, and browsing folders other than the inbox.
+- Drafts on the server: drafts stay on this computer.
+- Formatting when writing: messages are sent as plain text.
+- Creating, renaming and deleting folders.
+- Changing the signature when you switch the From account in a message
+  already open.
 - Printing, and keyboard shortcuts beyond Ctrl+comma for Preferences.
 
 ## What has and has not been tested
@@ -89,6 +104,11 @@ clicks and typing:
   pictures hidden then shown, link asked about), saving an attachment,
   attaching a file, Reply to All, Forward with its attachment, saving and
   reopening and sending a draft, Preferences, and removing an account.
+- Also against those servers: the folder list, the Sent folder, a
+  conversation with your own reply in it, Move to Folder, opening a large
+  message, address suggestions, a signature, sending with the outgoing
+  server unreachable and the message going out once it was back, and a new
+  message appearing by itself seconds after the server received it.
 - With a real GNOME Keyring service running headless: the password was saved,
   used again after closing and reopening Hato without asking, and removed
   with the account.
@@ -105,7 +125,8 @@ Not tested:
 - With the real GNOME Online Accounts and a real Google account. The stand-in
   follows GNOME's published interface, but Google's side has not been seen.
 - The timed check for mail: it was not left running long enough to see
-  one fire.
+  one fire. The same goes for instant delivery over hours: reconnecting
+  after the server drops the waiting connection is written but unwatched.
 - Notifications appearing: there is no notification area on the virtual
   display. The code path runs without error.
 

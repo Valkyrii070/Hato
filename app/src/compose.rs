@@ -3,7 +3,7 @@
 use crate::{human_size, worker, Ui, View};
 use adw::prelude::*;
 use gtk::{gio, glib};
-use hato_engine::{send_message, Attachment, Draft, MessageSummary, Outgoing};
+use hato_engine::{send_message, Attachment, Draft, MessageSummary, OutboxItem, Outgoing};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -17,6 +17,108 @@ pub enum Start {
     ReplyAll(MessageSummary),
     Forward(MessageSummary),
     Draft(Draft),
+    /// A message taken back out of the Outbox to be changed.
+    Outbox(OutboxItem),
+}
+
+/// The account's signature as it is added to a message, or nothing.
+fn signature_block(ui: &Ui, account: &str) -> String {
+    match ui.store.account(account) {
+        Ok(Some(a)) if !a.signature.trim().is_empty() => format!("\n\n{}", a.signature.trim_end()),
+        _ => String::new(),
+    }
+}
+
+/// Suggests addresses under an address field while typing. Clicking a
+/// suggestion, or pressing Tab or Enter, takes the first one.
+fn suggest_addresses(ui: &Rc<Ui>, row: &adw::EntryRow) {
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).can_focus(false).build();
+    let popover = gtk::Popover::builder()
+        .autohide(false)
+        .has_arrow(false)
+        .can_focus(false)
+        .position(gtk::PositionType::Bottom)
+        .halign(gtk::Align::Start)
+        .child(&list)
+        .build();
+    popover.set_parent(row);
+    let found: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    // Set while a suggestion is being filled in, so that does not ask again.
+    let filling = Rc::new(Cell::new(false));
+
+    let take: Rc<dyn Fn(usize)> = {
+        let (row, popover, found, filling) = (row.clone(), popover.clone(), found.clone(), filling.clone());
+        Rc::new(move |i: usize| {
+            let Some(address) = found.borrow().get(i).cloned() else { return };
+            let text = row.text().to_string();
+            let keep = text.rfind([',', ';']).map(|p| text[..=p].trim_end().to_string());
+            let new = match keep {
+                Some(before) => format!("{before} {address}, "),
+                None => format!("{address}, "),
+            };
+            filling.set(true);
+            row.set_text(&new);
+            row.set_position(-1);
+            filling.set(false);
+            popover.popdown();
+        })
+    };
+    {
+        let (ui, list, popover, found, take, filling) =
+            (ui.clone(), list.clone(), popover.clone(), found.clone(), take.clone(), filling.clone());
+        row.connect_changed(move |row| {
+            if filling.get() {
+                return;
+            }
+            let text = row.text().to_string();
+            let typed = text.rsplit([',', ';']).next().unwrap_or("").trim().to_string();
+            let contacts = if typed.is_empty() { Vec::new() } else { ui.store.contacts(&typed, 5).unwrap_or_default() };
+            list.remove_all();
+            *found.borrow_mut() = contacts.iter().map(|c| c.address.clone()).collect();
+            if contacts.is_empty() {
+                popover.popdown();
+                return;
+            }
+            for (i, c) in contacts.iter().enumerate() {
+                let label = if c.name.is_empty() { c.address.clone() } else { format!("{}  ·  {}", c.name, c.address) };
+                let button = gtk::Button::builder()
+                    .child(&gtk::Label::builder().label(label).xalign(0.0).build())
+                    .can_focus(false)
+                    .css_classes(["flat"])
+                    .build();
+                let take = take.clone();
+                button.connect_clicked(move |_| take(i));
+                list.append(&button);
+            }
+            popover.popup();
+        });
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (popover, take) = (popover.clone(), take.clone());
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if !popover.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            match key {
+                gtk::gdk::Key::Tab | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                    take(0);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Escape => {
+                    popover.popdown();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        row.add_controller(keys);
+    }
+    {
+        let popover = popover.clone();
+        row.connect_destroy(move |_| popover.unparent());
+    }
 }
 
 fn sent_line(m: &MessageSummary) -> String {
@@ -113,18 +215,27 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     };
     let attached: Rc<RefCell<Vec<Attachment>>> = Rc::new(RefCell::new(Vec::new()));
     let draft_id = Rc::new(Cell::new(0i64));
+    // True when closing must always ask, because the text exists nowhere else.
+    let mut unsaved = false;
     let mut in_reply_to = None;
     let mut cursor_at_top = false;
     let title = match &start {
         Start::New => {
-            if let View::Account(name) = &*ui.view.borrow() {
+            if let View::Account(name) | View::Folder(name, _) = &*ui.view.borrow() {
                 pick_account(name);
             }
+            let name = accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default();
+            text.buffer().set_text(&signature_block(ui, &name));
+            cursor_at_top = true;
             "New Message"
         }
         Start::Reply(m) | Start::ReplyAll(m) => {
             let body = ui.body_of(m);
-            let quote = quoted(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""));
+            let quote = format!(
+                "{}{}",
+                signature_block(ui, &m.account),
+                quoted(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
+            );
             let out = if matches!(start, Start::ReplyAll(_)) {
                 let sent_to = body.as_ref().map(|b| hato_engine::recipients(&b.raw)).unwrap_or_default();
                 Outgoing::reply_all(m, &sent_to, &my_address(&m.account), "")
@@ -144,8 +255,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let body = ui.body_of(m);
             subject.set_text(&Outgoing::forward(m, "").subject);
             pick_account(&m.account);
-            text.buffer()
-                .set_text(&forwarded(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or("")));
+            text.buffer().set_text(&format!(
+                "{}{}",
+                signature_block(ui, &m.account),
+                forwarded(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
+            ));
             cursor_at_top = true;
             // The original's files go along with it.
             if let Some(b) = &body {
@@ -166,6 +280,17 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             text.buffer().set_text(&d.body);
             in_reply_to = d.in_reply_to.clone();
             "Draft"
+        }
+        Start::Outbox(item) => {
+            pick_account(&item.account);
+            to.set_text(&item.message.to.join(", "));
+            cc.set_text(&item.message.cc.join(", "));
+            subject.set_text(&item.message.subject);
+            text.buffer().set_text(&item.message.body);
+            in_reply_to = item.message.in_reply_to.clone();
+            *attached.borrow_mut() = item.message.attachments.clone();
+            unsaved = true;
+            "Message"
         }
     };
     if cursor_at_top {
@@ -266,6 +391,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     window.add_css_class("hato");
 
+    suggest_addresses(ui, &to);
+    suggest_addresses(ui, &cc);
+
     // What the window holds now, as a draft.
     let snapshot: Rc<dyn Fn() -> Draft> = {
         let (from, to, cc, subject, text) = (from.clone(), to.clone(), cc.clone(), subject.clone(), text.clone());
@@ -304,7 +432,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 return glib::Propagation::Proceed;
             }
             let now = snapshot();
-            if now == initial {
+            if now == initial && !unsaved {
                 return glib::Propagation::Proceed;
             }
             let dialog = adw::AlertDialog::builder()
@@ -442,11 +570,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 send_button.set_label("Sending…");
                 let ui3 = ui2.clone();
                 let acct = account.clone();
+                let waiting = out.clone();
                 worker::run_plain(
                     move |rt| {
                         rt.block_on(send_message(&account, &password, &out))
                             .map(|r| r.saved_copy.is_ok())
-                            .map_err(|e| crate::plain(&e))
+                            .map_err(|e| (matches!(e, hato_engine::Error::Connect(_)), crate::plain(&e)))
                     },
                     move |result| match result {
                         Ok(Ok(saved)) => {
@@ -462,7 +591,27 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             window.close();
                             ui3.refresh();
                         }
-                        Ok(Err(why)) | Err(why) => {
+                        Ok(Err((true, _))) => {
+                            // No connection: keep it in the Outbox and send it later.
+                            let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+                            match ui3.store.queue_outgoing(&acct.name, &waiting, unix) {
+                                Ok(_) => {
+                                    if draft_id.get() != 0 {
+                                        let _ = ui3.store.delete_draft(draft_id.get());
+                                    }
+                                    ui3.toast("No connection. The message is in the Outbox and will be sent when you are back online");
+                                    finished.set(true);
+                                    window.close();
+                                    ui3.rebuild_nav();
+                                }
+                                Err(e) => {
+                                    send_button.set_sensitive(true);
+                                    send_button.set_label("Send");
+                                    toasts.add_toast(adw::Toast::new(&e.to_string()));
+                                }
+                            }
+                        }
+                        Ok(Err((false, why))) | Err(why) => {
                             // The password may have been wrong: ask again next time.
                             ui3.passwords.borrow_mut().remove(&acct.name);
                             send_button.set_sensitive(true);

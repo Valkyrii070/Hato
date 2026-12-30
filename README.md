@@ -14,7 +14,9 @@ its own Rust mail engine.
   formatted mail safely, saves and sends attachments, writes, replies,
   forwards and keeps drafts, adds iCloud and other accounts, uses Google
   accounts from GNOME Settings, keeps passwords in the keyring, checks for
-  mail by itself and notifies. Tested against the built-in test servers, not
+  mail by itself, gets new mail the moment it arrives, browses every folder,
+  moves mail, sends from an outbox when offline, suggests addresses, adds
+  signatures and notifies. Tested against the built-in test servers, not
   yet on a real GNOME desktop or with a real account. Try it with
   `cargo run -- --demo`. See `app/README.md`.
 

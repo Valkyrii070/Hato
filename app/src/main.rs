@@ -12,11 +12,15 @@ mod compose;
 mod goa;
 mod secrets;
 mod settings;
+mod watch;
 mod worker;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
-use hato_engine::{sync_inbox, Account, Action, Draft, MessageBody, MessageSummary, Store};
+use hato_engine::{
+    flush_outbox, sync_folder, sync_inbox, Account, Action, Draft, MessageBody, MessageSummary, OutboxItem, Role,
+    Store,
+};
 use settings::Settings;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +37,11 @@ pub(crate) enum View {
     Unread,
     Flagged,
     Drafts,
+    /// Mail written offline, waiting to be sent.
+    Outbox,
     Account(String),
+    /// A folder other than the inbox: account name, then folder name.
+    Folder(String, String),
 }
 
 /// What one row of the list stands for beyond its newest message.
@@ -63,6 +71,14 @@ pub(crate) struct Ui {
     messages: RefCell<Vec<MessageSummary>>,
     groups: RefCell<Vec<Group>>,
     drafts: RefCell<Vec<Draft>>,
+    outbox: RefCell<Vec<OutboxItem>>,
+    /// The folder the open conversation was opened from.
+    thread_base: RefCell<String>,
+    /// Accounts whose inbox is being watched for instant delivery.
+    watching: RefCell<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    changed: async_channel::Sender<String>,
+    move_button: gtk::MenuButton,
+    move_list: gtk::ListBox,
     /// The message in the reading pane, and the conversation it belongs to.
     current: RefCell<Option<MessageSummary>>,
     thread: RefCell<Vec<MessageSummary>>,
@@ -181,8 +197,7 @@ impl Ui {
     }
 
     pub(crate) fn body_of(&self, m: &MessageSummary) -> Option<MessageBody> {
-        let account = self.store.account(&m.account).ok().flatten()?;
-        self.store.body(&account, m.uid).ok().flatten()
+        self.store.body_of(m).ok().flatten()
     }
 
     // ----- signing in -----
@@ -400,10 +415,12 @@ impl Ui {
                         signed_in
                             .into_iter()
                             .map(|(account, secret)| {
+                                // Mail written offline goes out first.
+                                let out = rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
                                 let r = rt
                                     .block_on(sync_inbox(store, &account, &secret))
                                     .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
-                                (account, r)
+                                (account, secret, out, r)
                             })
                             .collect::<Vec<_>>()
                     },
@@ -413,13 +430,17 @@ impl Ui {
                         let mut new = 0;
                         let mut undone = 0;
                         let mut problems: Vec<String> = Vec::new();
+                        let (mut out_sent, mut out_refused) = (0, 0);
                         match results {
                             Ok(results) => {
-                                for (account, r) in results {
+                                for (account, secret, out, r) in results {
+                                    out_sent += out.sent;
+                                    out_refused += out.refused;
                                     match r {
                                         Ok(r) => {
                                             new += r.added;
                                             undone += r.actions_failed;
+                                            ui2.watch(&account, secret);
                                         }
                                         Err((sign_in, why)) => {
                                             if sign_in && !account.oauth {
@@ -434,11 +455,18 @@ impl Ui {
                             }
                             Err(why) => problems.push(why),
                         }
-                        ui2.refresh();
+                        ui2.rebuild_nav();
                         if new > 0 {
                             ui2.notify(new);
                         }
-                        if !interactive && new == 0 {
+                        if out_refused > 0 {
+                            ui2.toast("A message in the Outbox was refused by the server. Open the Outbox to see why");
+                        } else if out_sent == 1 {
+                            ui2.toast("The message waiting in the Outbox was sent");
+                        } else if out_sent > 1 {
+                            ui2.toast(&format!("{out_sent} messages waiting in the Outbox were sent"));
+                        }
+                        if (!interactive && new == 0) || out_sent > 0 || out_refused > 0 {
                             return;
                         }
                         if let Some(p) = problems.first() {
@@ -458,6 +486,60 @@ impl Ui {
                 );
             }),
         );
+    }
+
+    /// Starts instant delivery for an account that has just signed in.
+    fn watch(&self, account: &Account, secret: String) {
+        if self.db.is_none() {
+            return;
+        }
+        let mut watching = self.watching.borrow_mut();
+        let running = watching
+            .get(&account.name)
+            .map(|stop| !stop.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        if !running {
+            watching.insert(account.name.clone(), watch::start(account.clone(), secret, self.changed.clone()));
+        }
+    }
+
+    /// Stops instant delivery for an account that is being removed.
+    pub(crate) fn unwatch(&self, name: &str) {
+        if let Some(stop) = self.watching.borrow_mut().remove(name) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Brings the folder being looked at in step with the server.
+    fn sync_open_folder(self: &Rc<Self>) {
+        let View::Folder(name, folder) = self.view.borrow().clone() else { return };
+        let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&name)) else { return };
+        let ui = self.clone();
+        self.credential(&account.clone(), true, None, move |secret| {
+            let Some(secret) = secret else { return };
+            ui.list_title.set_subtitle("Checking…");
+            let ui2 = ui.clone();
+            let wanted = View::Folder(name, folder.clone());
+            worker::run(
+                db,
+                move |store, rt| {
+                    // Changes made elsewhere go out first, so mail just moved
+                    // here is here.
+                    if store.pending_count(&account).unwrap_or(0) > 0 {
+                        let _ = rt.block_on(sync_inbox(store, &account, &secret));
+                    }
+                    rt.block_on(sync_folder(store, &account, &secret, &folder)).map_err(|e| plain(&e))
+                },
+                move |result| {
+                    if *ui2.view.borrow() == wanted {
+                        ui2.refresh();
+                    }
+                    if let Ok(Err(why)) | Err(why) = result {
+                        ui2.toast(&why);
+                    }
+                },
+            );
+        });
     }
 
     /// Tells the desktop about new mail when Hato is not the window in front.
@@ -493,19 +575,27 @@ impl Ui {
     /// The rows to show: one per conversation when that is switched on.
     fn load(&self) -> (Vec<MessageSummary>, Vec<Group>) {
         let search = self.search.borrow().clone();
-        let all = if search.trim().is_empty() {
-            self.store.all_inboxes(500)
+        let view = self.view.borrow().clone();
+        let searching = !search.trim().is_empty();
+        let all = if searching {
+            self.store.search(&search, 300)
+        } else if let View::Folder(name, folder) = &view {
+            match self.store.account(name) {
+                Ok(Some(a)) => self.store.folder_messages(&a, folder, 500),
+                _ => Ok(Vec::new()),
+            }
         } else {
-            self.store.search(&search, 200)
+            self.store.all_inboxes(500)
         }
         .unwrap_or_default();
-        let view = self.view.borrow().clone();
         let wanted = all.into_iter().filter(|m| match &view {
-            View::AllInboxes => true,
-            View::Unread => !m.seen,
-            View::Flagged => m.flagged,
-            View::Account(name) => &m.account == name,
-            View::Drafts => false,
+            // A search from the inboxes looks in every folder.
+            View::AllInboxes => searching || m.folder == "INBOX",
+            View::Unread => !m.seen && m.folder == "INBOX",
+            View::Flagged => m.flagged && m.folder == "INBOX",
+            View::Account(name) => &m.account == name && (searching || m.folder == "INBOX"),
+            View::Folder(name, folder) => &m.account == name && &m.folder == folder,
+            View::Drafts | View::Outbox => false,
         });
         let together = self.settings.borrow().conversations;
         let mut rows: Vec<MessageSummary> = Vec::new();
@@ -513,7 +603,7 @@ impl Ui {
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         // Newest first, so the first message met in a conversation stands for it.
         for m in wanted {
-            let key = (m.account.clone(), m.thread_key.clone());
+            let key = (m.account.clone(), format!("{}\u{0}{}", m.folder, m.thread_key));
             match seen.get(&key) {
                 Some(&i) if together => {
                     groups[i].count += 1;
@@ -538,8 +628,9 @@ impl Ui {
             .build();
         dot.set_opacity(if g.unread { 1.0 } else { 0.0 });
 
+        let from_me = self.is_sent_folder(&m.account, &m.folder);
         let sender = gtk::Label::builder()
-            .label(who(m))
+            .label(if from_me && !m.to.is_empty() { format!("To: {}", m.to) } else { who(m).to_string() })
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
@@ -588,6 +679,32 @@ impl Ui {
         row
     }
 
+    fn is_sent_folder(&self, account: &str, folder: &str) -> bool {
+        folder != "INBOX"
+            && self
+                .store
+                .account(account)
+                .ok()
+                .flatten()
+                .and_then(|a| self.store.folder_with_role(&a, Role::Sent).ok().flatten())
+                .as_deref()
+                == Some(folder)
+    }
+
+    fn outbox_row(&self, item: &OutboxItem, now: &glib::DateTime) -> gtk::Box {
+        let d = Draft {
+            to: item.message.to.join(", "),
+            subject: item.message.subject.clone(),
+            body: match &item.error {
+                Some(why) => format!("Not sent: {why}"),
+                None => "Waiting for a connection".to_string(),
+            },
+            updated: item.created,
+            ..Draft::default()
+        };
+        self.draft_row(&d, now)
+    }
+
     fn draft_row(&self, d: &Draft, now: &glib::DateTime) -> gtk::Box {
         let to = if d.to.trim().is_empty() { "No recipient yet".to_string() } else { format!("To: {}", d.to) };
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -629,6 +746,23 @@ impl Ui {
                 self.list.append(&self.draft_row(d, &now));
             }
             *self.drafts.borrow_mut() = drafts;
+            self.outbox.borrow_mut().clear();
+            self.messages.borrow_mut().clear();
+            self.groups.borrow_mut().clear();
+            *self.current.borrow_mut() = None;
+            self.thread.borrow_mut().clear();
+            self.show_current();
+            self.busy.set(false);
+            self.update_titles();
+            return;
+        }
+        if *self.view.borrow() == View::Outbox {
+            let items = self.store.outbox().unwrap_or_default();
+            for item in &items {
+                self.list.append(&self.outbox_row(item, &now));
+            }
+            *self.outbox.borrow_mut() = items;
+            self.drafts.borrow_mut().clear();
             self.messages.borrow_mut().clear();
             self.groups.borrow_mut().clear();
             *self.current.borrow_mut() = None;
@@ -645,7 +779,7 @@ impl Ui {
         let keep = self.current.borrow().as_ref().and_then(|c| {
             messages
                 .iter()
-                .position(|m| m.account == c.account && (m.uid == c.uid || m.thread_key == c.thread_key))
+                .position(|m| m.account == c.account && ((m.uid == c.uid && m.folder == c.folder) || m.thread_key == c.thread_key))
         });
         *self.messages.borrow_mut() = messages;
         *self.groups.borrow_mut() = groups;
@@ -665,12 +799,23 @@ impl Ui {
         let unread_total = self.store.unread_total().unwrap_or(0);
         let all = self.store.all_inboxes(5000).unwrap_or_default();
         let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0);
+        let waiting = self.store.outbox().map(|d| d.len()).unwrap_or(0);
         for (view, label) in self.nav_counts.borrow().iter() {
             let n = match view {
                 View::AllInboxes | View::Unread => unread_total as usize,
                 View::Flagged => all.iter().filter(|m| m.flagged).count(),
                 View::Drafts => drafts,
+                View::Outbox => waiting,
                 View::Account(name) => all.iter().filter(|m| &m.account == name && !m.seen).count(),
+                View::Folder(name, folder) => self
+                    .store
+                    .account(name)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| self.store.folders(&a).ok())
+                    .and_then(|f| f.into_iter().find(|f| &f.name == folder))
+                    .map(|f| f.unread as usize)
+                    .unwrap_or(0),
             };
             label.set_label(&if n > 0 { n.to_string() } else { String::new() });
         }
@@ -680,11 +825,27 @@ impl Ui {
             View::Unread => "Unread".to_string(),
             View::Flagged => "Flagged".to_string(),
             View::Drafts => "Drafts".to_string(),
+            View::Outbox => "Outbox".to_string(),
             View::Account(name) => name.clone(),
+            View::Folder(name, folder) => self
+                .store
+                .account(name)
+                .ok()
+                .flatten()
+                .and_then(|a| self.store.folders(&a).ok())
+                .and_then(|f| f.into_iter().find(|f| &f.name == folder))
+                .map(|f| folder_label(&f).to_string())
+                .unwrap_or_else(|| folder.clone()),
         };
         let shown = self.messages.borrow().len();
         let unread_shown = self.groups.borrow().iter().filter(|g| g.unread).count();
-        let sub = if view == View::Drafts {
+        let sub = if view == View::Outbox {
+            match waiting {
+                0 => "Nothing waiting".to_string(),
+                1 => "1 message waiting to be sent".to_string(),
+                n => format!("{n} messages waiting to be sent"),
+            }
+        } else if view == View::Drafts {
             match drafts {
                 0 => "No drafts".to_string(),
                 1 => "1 draft".to_string(),
@@ -710,7 +871,7 @@ impl Ui {
         let mut views: Vec<Option<View>> = Vec::new();
         let mut counts: Vec<(View, gtk::Label)> = Vec::new();
         let mut add = |icon: &str, name: &str, view: View| {
-            let (row, count) = nav_row(icon, name);
+            let (row, count) = nav_row(icon, name, 0);
             self.nav.append(&row);
             views.push(Some(view.clone()));
             counts.push((view, count));
@@ -719,6 +880,10 @@ impl Ui {
         add("mail-unread-symbolic", "Unread", View::Unread);
         add("starred-symbolic", "Flagged", View::Flagged);
         add("document-edit-symbolic", "Drafts", View::Drafts);
+        // The Outbox shows only while something is waiting in it.
+        if self.store.outbox().map(|o| !o.is_empty()).unwrap_or(false) || *self.view.borrow() == View::Outbox {
+            add("mail-send-symbolic", "Outbox", View::Outbox);
+        }
         let accounts = self.store.accounts().unwrap_or_default();
         if !accounts.is_empty() {
             let head = gtk::Label::builder().label("Accounts").xalign(0.0).css_classes(["hato-section"]).build();
@@ -727,10 +892,27 @@ impl Ui {
             views.push(None);
         }
         for a in &accounts {
-            let (row, count) = nav_row("avatar-default-symbolic", &a.name);
+            let (row, count) = nav_row("avatar-default-symbolic", &a.name, 0);
             self.nav.append(&row);
             views.push(Some(View::Account(a.name.clone())));
             counts.push((View::Account(a.name.clone()), count));
+            // The account's other folders, once a sync has listed them.
+            for f in self.store.folders(a).unwrap_or_default() {
+                let icon = match f.role {
+                    Role::Inbox => continue,
+                    Role::Sent => "mail-send-symbolic",
+                    Role::Archive => "folder-symbolic",
+                    Role::Trash => "user-trash-symbolic",
+                    Role::Junk => "dialog-warning-symbolic",
+                    Role::Drafts => "document-edit-symbolic",
+                    Role::Other => "folder-symbolic",
+                };
+                let (row, count) = nav_row(icon, folder_label(&f), 18);
+                self.nav.append(&row);
+                let view = View::Folder(a.name.clone(), f.name.clone());
+                views.push(Some(view.clone()));
+                counts.push((view, count));
+            }
         }
         let at = views
             .iter()
@@ -768,11 +950,15 @@ impl Ui {
             let now = self.now();
             let mut first: Option<gtk::ToggleButton> = None;
             for t in &thread {
-                let name = who(t).split_whitespace().next().unwrap_or("").to_string();
+                let name = if self.is_sent_folder(&t.account, &t.folder) {
+                    "You".to_string()
+                } else {
+                    who(t).split_whitespace().next().unwrap_or("").to_string()
+                };
                 let pill = gtk::ToggleButton::builder()
                     .label(format!("{name} · {}", clock(t.date, &now)))
                     .tooltip_text(format!("Show the message from {} sent {}", who(t), long_date(t.date)))
-                    .active(t.uid == m.uid)
+                    .active(t.uid == m.uid && t.folder == m.folder)
                     .css_classes(["hato-pill"])
                     .build();
                 match &first {
@@ -782,7 +968,8 @@ impl Ui {
                 let ui = self.clone();
                 let t = t.clone();
                 pill.connect_toggled(move |p| {
-                    if p.is_active() && ui.current.borrow().as_ref().map(|c| c.uid) != Some(t.uid) {
+                    let showing = ui.current.borrow().as_ref().map(|c| (c.uid, c.folder.clone()));
+                    if p.is_active() && showing != Some((t.uid, t.folder.clone())) {
                         *ui.current.borrow_mut() = Some(t.clone());
                         ui.show_message();
                     }
@@ -822,7 +1009,50 @@ impl Ui {
             button.connect_clicked(move |_| ui.save_attachment(&m, info.index, &info.name));
             self.files.insert(&button, -1);
         }
+        let missing = body.is_none();
         self.show_body(body);
+        if missing {
+            self.fetch_current(m);
+        }
+    }
+
+    /// Downloads a message that sync left for later (large ones are), then
+    /// shows it if it is still the one being looked at.
+    fn fetch_current(self: &Rc<Self>, m: MessageSummary) {
+        let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&m.account)) else {
+            self.body.set_label("This message has not been downloaded.");
+            return;
+        };
+        let ui = self.clone();
+        self.credential(&account.clone(), false, None, move |secret| {
+            let Some(secret) = secret else {
+                ui.body.set_label("This message has not been downloaded yet. Press Check for Mail to sign in, then open it again.");
+                return;
+            };
+            let ui2 = ui.clone();
+            let (folder, uid) = (m.folder.clone(), m.uid);
+            worker::run(
+                db,
+                move |store, rt| {
+                    rt.block_on(hato_engine::fetch_body_in(store, &account, &secret, &folder, uid)).map(|_| ()).map_err(|e| plain(&e))
+                },
+                move |result| {
+                    let same = ui2
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .map(|c| c.uid == m.uid && c.folder == m.folder && c.account == m.account)
+                        .unwrap_or(false);
+                    if !same {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(())) => ui2.show_message(),
+                        Ok(Err(why)) | Err(why) => ui2.body.set_label(&format!("This message could not be downloaded. {why}.")),
+                    }
+                },
+            );
+        });
     }
 
     fn show_body(&self, body: Option<MessageBody>) {
@@ -840,7 +1070,7 @@ impl Ui {
             }
             None => {
                 self.pictures_bar.set_visible(false);
-                self.body.set_label("This message has not been downloaded yet. Check for mail to fetch it.");
+                self.body.set_label("Downloading this message…");
                 self.body_stack.set_visible_child_name("text");
             }
         }
@@ -882,7 +1112,7 @@ impl Ui {
     /// Does an action on a message: locally now, on the server at the next sync.
     fn act_on(&self, m: &MessageSummary, action: Action) {
         let Ok(Some(account)) = self.store.account(&m.account) else { return };
-        if let Err(e) = self.store.queue(&account, action) {
+        if let Err(e) = self.store.queue_in(&account, &m.folder, action) {
             eprintln!("hato: {e}");
         }
     }
@@ -895,7 +1125,7 @@ impl Ui {
                 .account(&m.account)
                 .ok()
                 .flatten()
-                .and_then(|a| ui.store.conversation(&a, &m.thread_key).ok())
+                .and_then(|a| ui.store.conversation_in(&a, &m.folder, &m.thread_key).ok())
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -906,6 +1136,7 @@ impl Ui {
         thread.sort_by_key(|t| t.date);
         let unread: Vec<MessageSummary> = thread.iter().filter(|t| !t.seen).cloned().collect();
         // Open at the newest message of the conversation.
+        *ui.thread_base.borrow_mut() = m.folder.clone();
         let shown = thread.last().cloned().unwrap_or(m);
         *ui.current.borrow_mut() = Some(shown);
         *ui.thread.borrow_mut() = thread;
@@ -934,7 +1165,21 @@ impl Ui {
             return;
         }
         let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
-        for t in self.thread.borrow().iter() {
+        let base = self.thread_base.borrow().clone();
+        // Your own replies stay in Sent; only the folder in view is cleared.
+        let here: Vec<MessageSummary> = self.thread.borrow().iter().filter(|t| t.folder == base).cloned().collect();
+        let Some(first) = here.first() else { return };
+        let already = self.store.account(&first.account).ok().flatten().and_then(|a| {
+            self.store
+                .folder_with_role(&a, if archive { Role::Archive } else { Role::Trash })
+                .ok()
+                .flatten()
+        });
+        if already.as_deref() == Some(base.as_str()) {
+            self.toast(if archive { "This is already in the Archive" } else { "This is already in the Trash" });
+            return;
+        }
+        for t in &here {
             self.act_on(t, if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } });
         }
         *self.current.borrow_mut() = None;
@@ -949,6 +1194,54 @@ impl Ui {
         }
     }
 
+    /// Moves the open conversation to another folder of its account.
+    fn move_current(self: &Rc<Self>, to: &str) {
+        let base = self.thread_base.borrow().clone();
+        let here: Vec<MessageSummary> = self.thread.borrow().iter().filter(|t| t.folder == base).cloned().collect();
+        let Some(first) = here.first() else { return };
+        let Ok(Some(account)) = self.store.account(&first.account) else { return };
+        let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        for t in &here {
+            if let Err(e) = self.store.queue_move(&account, &t.folder, t.uid, to) {
+                eprintln!("hato: {e}");
+            }
+        }
+        *self.current.borrow_mut() = None;
+        self.thread.borrow_mut().clear();
+        self.refresh();
+        let count = self.messages.borrow().len() as i32;
+        if count > 0 {
+            self.list.select_row(self.list.row_at_index(index.min(count - 1)).as_ref());
+        } else {
+            self.split.set_show_content(false);
+        }
+    }
+
+    /// Fills the Move menu with the folders of the open message's account.
+    fn fill_move_menu(self: &Rc<Self>) {
+        self.move_list.remove_all();
+        let Some(m) = self.current.borrow().clone() else { return };
+        let Ok(Some(account)) = self.store.account(&m.account) else { return };
+        let base = self.thread_base.borrow().clone();
+        for f in self.store.folders(&account).unwrap_or_default() {
+            if f.name == base || f.role == Role::Drafts {
+                continue;
+            }
+            let label = if f.role == Role::Inbox { "Inbox" } else { folder_label(&f) };
+            let button = gtk::Button::builder()
+                .child(&gtk::Label::builder().label(label).xalign(0.0).build())
+                .css_classes(["flat"])
+                .build();
+            let ui = self.clone();
+            let to = f.name.clone();
+            button.connect_clicked(move |_| {
+                ui.move_button.popdown();
+                ui.move_current(&to);
+            });
+            self.move_list.append(&button);
+        }
+    }
+
     fn toggle_flag(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
         let flagged = !m.flagged;
@@ -956,7 +1249,7 @@ impl Ui {
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.flagged = flagged;
         }
-        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid) {
+        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid && t.folder == m.folder) {
             t.flagged = flagged;
         }
         self.set_flag_icon(flagged);
@@ -977,8 +1270,21 @@ impl Ui {
     }
 }
 
-fn nav_row(icon: &str, name: &str) -> (gtk::Box, gtk::Label) {
+/// What a folder is called in the sidebar: its role where it has one, since
+/// servers name the same folder in different ways.
+fn folder_label(f: &hato_engine::Folder) -> &str {
+    match f.role {
+        Role::Sent => "Sent",
+        Role::Archive => "Archive",
+        Role::Trash => "Trash",
+        Role::Junk => "Junk",
+        _ => &f.name,
+    }
+}
+
+fn nav_row(icon: &str, name: &str, indent: i32) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.set_margin_start(indent);
     row.append(&gtk::Image::from_icon_name(icon));
     row.append(
         &gtk::Label::builder()
@@ -1119,11 +1425,26 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let forward = icon_button("mail-forward-symbolic", "Forward");
     let archive = icon_button("folder-symbolic", "Archive");
     let delete = icon_button("user-trash-symbolic", "Move to Trash");
+    let move_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+    let move_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .min_content_width(200)
+        .child(&move_list)
+        .build();
+    let move_button = gtk::MenuButton::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Move to Folder")
+        .popover(&gtk::Popover::builder().child(&move_scroll).build())
+        .build();
     let flag_button = icon_button("non-starred-symbolic", "Flag");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    for b in [&reply, &reply_all, &forward, &archive, &delete, &flag_button] {
+    for b in [&reply, &reply_all, &forward, &archive, &delete] {
         actions.append(b);
     }
+    actions.append(&move_button);
+    actions.append(&flag_button);
     let read_header = adw::HeaderBar::builder().show_title(false).build();
     read_header.pack_start(&actions);
 
@@ -1298,6 +1619,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(narrow);
 
+    let (changed_tx, changed_rx) = async_channel::unbounded::<String>();
     let ui = Rc::new(Ui {
         store,
         db,
@@ -1313,6 +1635,12 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         messages: RefCell::new(Vec::new()),
         groups: RefCell::new(Vec::new()),
         drafts: RefCell::new(Vec::new()),
+        outbox: RefCell::new(Vec::new()),
+        thread_base: RefCell::new(String::from("INBOX")),
+        watching: RefCell::new(HashMap::new()),
+        changed: changed_tx,
+        move_button: move_button.clone(),
+        move_list,
         current: RefCell::new(None),
         thread: RefCell::new(Vec::new()),
         busy: Cell::new(false),
@@ -1352,9 +1680,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             let Some(row) = row else { return };
             let Some(Some(view)) = ui.nav_views.borrow().get(row.index() as usize).cloned() else { return };
             if *ui.view.borrow() != view {
+                let folder = matches!(view, View::Folder(..));
                 *ui.view.borrow_mut() = view;
                 *ui.current.borrow_mut() = None;
                 ui.refresh();
+                if folder {
+                    ui.sync_open_folder();
+                }
             }
             if outer.is_collapsed() {
                 outer.set_show_sidebar(false);
@@ -1364,7 +1696,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         list.connect_row_selected(move |_, row| {
-            if ui.busy.get() || *ui.view.borrow() == View::Drafts {
+            if ui.busy.get() || matches!(*ui.view.borrow(), View::Drafts | View::Outbox) {
                 return;
             }
             if let Some(row) = row {
@@ -1375,6 +1707,17 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         list.connect_row_activated(move |list, row| {
+            if *ui.view.borrow() == View::Outbox {
+                // A waiting message opens for changes, out of the Outbox.
+                let item = ui.outbox.borrow().get(row.index() as usize).cloned();
+                list.unselect_all();
+                if let Some(item) = item {
+                    let _ = ui.store.remove_outgoing(item.id);
+                    compose::open(&ui, compose::Start::Outbox(item));
+                    ui.rebuild_nav();
+                }
+                return;
+            }
             if *ui.view.borrow() == View::Drafts {
                 // A draft opens in the compose window.
                 let draft = ui.drafts.borrow().get(row.index() as usize).cloned();
@@ -1391,7 +1734,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                 .borrow()
                 .get(row.index() as usize)
                 .zip(ui.current.borrow().as_ref())
-                .map(|(m, c)| m.account == c.account && (m.uid == c.uid || m.thread_key == c.thread_key))
+                .map(|(m, c)| m.account == c.account && ((m.uid == c.uid && m.folder == c.folder) || m.thread_key == c.thread_key))
                 .unwrap_or(false);
             if same {
                 ui.split.set_show_content(true);
@@ -1435,6 +1778,26 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         flag_button.connect_clicked(move |_| ui.toggle_flag());
+    }
+    {
+        let ui = ui.clone();
+        move_button.connect_active_notify(move |b| {
+            if b.is_active() {
+                ui.fill_move_menu();
+            }
+        });
+    }
+    {
+        // Instant delivery: a watcher saw a change on the server.
+        let ui = ui.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(name) = changed_rx.recv().await {
+                match name.strip_prefix("\u{0}stopped:") {
+                    Some(stopped) => ui.unwatch(stopped),
+                    None => ui.sync_with(false),
+                }
+            }
+        });
     }
     {
         let ui = ui.clone();

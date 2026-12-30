@@ -28,7 +28,19 @@ async fn main() {
         push(&mut s, common::Msg { uid: 0, flags: vec![], raw: html.as_bytes().to_vec() });
         let file = "From: Jonas Weber <jonas@example.test>\r\nTo: you@example.test, kim@example.test\r\nCc: sam@example.test\r\nSubject: Lunch menu\r\nDate: Mon, 21 Dec 2026 12:00:00 +0000\r\nMessage-ID: <menu1@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe menu is attached.\r\n--b1\r\nContent-Type: text/plain; name=\"menu.txt\"\r\nContent-Disposition: attachment; filename=\"menu.txt\"\r\n\r\nSoup\r\nBread\r\n--b1--\r\n";
         push(&mut s, common::Msg { uid: 0, flags: vec![], raw: file.as_bytes().to_vec() });
+        // Too large to be downloaded during sync: fetched when opened.
+        let big = format!("From: Mateo Rivera <mateo@example.test>\r\nTo: you@example.test\r\nSubject: The full build log\r\nDate: Mon, 21 Dec 2026 15:00:00 +0000\r\nMessage-ID: <log1@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere is the whole log.\r\n{}", "step ok\r\n".repeat(70_000));
+        push(&mut s, common::Msg { uid: 0, flags: vec![], raw: big.into_bytes() });
         s.next_uid = uid;
+        // Your own earlier mail, so Sent, conversations and address
+        // suggestions have something to show.
+        let mut mine = common::reply(uid, "\\Seen", "You <you@example.test>", "Re: Cabin weekend, final plan", "Fri, 18 Dec 2026 20:00:00 +0000", "Count me in. I will bring the firewood too.", &[3]);
+        mine.raw = String::from_utf8(mine.raw).unwrap().replace("To: You <you@example.test>", "To: ingrid@example.test, sam@example.test").into_bytes();
+        s.folder_mut("Sent Messages").messages.push(mine);
+        let mut lunch = common::message(uid + 1, "\\Seen", "You <you@example.test>", "Thursday works", "Tue, 15 Dec 2026 09:00:00 +0000", "Noon at the usual place?");
+        lunch.raw = String::from_utf8(lunch.raw).unwrap().replace("To: You <you@example.test>", "To: jonas@example.test").into_bytes();
+        s.folder_mut("Sent Messages").messages.push(lunch);
+        s.next_uid = uid + 2;
     }
     let (smtp, outbox) = common::start_smtp().await;
     println!("Test servers are running. Password: {}", common::TEST_PASSWORD);
@@ -37,9 +49,18 @@ async fn main() {
     println!("IMAP_PORT={imap}");
     println!("SMTP_PORT={smtp}");
     println!("Press Ctrl+C to stop.");
+    println!("To have a new message arrive while you watch, create the file /tmp/hato-test-deliver");
     let mut seen = 0;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if std::fs::remove_file("/tmp/hato-test-deliver").is_ok() {
+            let mut s = state.lock().unwrap();
+            let uid = s.next_uid;
+            s.next_uid += 1;
+            let m = common::message(uid, "", "Kim Larsen <kim@example.test>", "Arrived just now", "Tue, 22 Dec 2026 09:00:00 +0000", "This came in while Hato was open.");
+            s.inbox().push(m);
+            println!("DELIVERED a new message");
+        }
         let sent = outbox.lock().unwrap().clone();
         for m in &sent[seen..] {
             println!("SENT to {:?}:\n{}", m.recipients, m.data);
