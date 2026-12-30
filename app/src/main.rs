@@ -79,6 +79,8 @@ pub(crate) struct Ui {
     /// Set once the user has agreed to delete from the Trash for good.
     confirmed_forever: Cell<bool>,
     older_button: gtk::Button,
+    server_search_button: gtk::Button,
+    remote_results: RefCell<(String, Vec<MessageSummary>)>,
     /// Accounts whose inbox is being watched for instant delivery.
     watching: RefCell<HashMap<String, watch::Watcher>>,
     changed: async_channel::Sender<String>,
@@ -479,6 +481,7 @@ impl Ui {
     /// Evicts a refused password from the session cache so the user is asked
     /// again next time instead of retrying bad credentials.
     pub(crate) fn mark_sign_in_rejected(&self, account: &Account) {
+        hato_engine::close_pooled_sessions(account);
         if !account.oauth {
             self.passwords.borrow_mut().remove(&account.name);
             self.rejected.borrow_mut().insert(account.name.clone());
@@ -564,12 +567,24 @@ impl Ui {
                     move |store, rt| {
                         signed_in
                             .into_iter()
-                            .map(|(account, secret)| {
+                            .map(|(account, mut secret)| {
                                 // Mail written offline goes out first.
-                                let out = rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
-                                let r = rt
-                                    .block_on(sync_inbox(store, &account, &secret))
-                                    .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
+                                let mut out = rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
+                                let mut res = rt.block_on(sync_inbox(store, &account, &secret));
+                                // If an OAuth access token expired mid-session, fetch a fresh
+                                // token from GNOME Online Accounts and retry once.
+                                if account.oauth && matches!(res, Err(hato_engine::Error::SignIn(_))) {
+                                    hato_engine::close_pooled_sessions(&account);
+                                    if let Ok(fresh) = goa::token(&account.host, &account.username) {
+                                        secret = fresh;
+                                        let retry_out =
+                                            rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
+                                        out.sent += retry_out.sent;
+                                        out.refused += retry_out.refused;
+                                        res = rt.block_on(sync_inbox(store, &account, &secret));
+                                    }
+                                }
+                                let r = res.map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
                                 (account, secret, out, r)
                             })
                             .collect::<Vec<_>>()
@@ -749,7 +764,7 @@ impl Ui {
         let view = self.view.borrow().clone();
         let searching = !search.trim().is_empty();
         let limit = self.list_limit.get().max(1000);
-        let all = if searching {
+        let mut all = if searching {
             self.store.search(&search, 300)
         } else {
             match &view {
@@ -767,6 +782,22 @@ impl Ui {
             }
         }
         .unwrap_or_default();
+        if searching {
+            let trimmed = search.trim();
+            let remote = self.remote_results.borrow();
+            if remote.0 == trimmed && !remote.1.is_empty() {
+                let mut have: std::collections::HashSet<(String, String, u32)> = all
+                    .iter()
+                    .map(|m| (m.account.clone(), m.folder.clone(), m.uid))
+                    .collect();
+                for m in &remote.1 {
+                    if have.insert((m.account.clone(), m.folder.clone(), m.uid)) {
+                        all.push(m.clone());
+                    }
+                }
+                all.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.uid.cmp(&a.uid)));
+            }
+        }
         let wanted = all.into_iter().filter(|m| match &view {
             // A search from the inboxes looks in every folder.
             View::AllInboxes => searching || m.folder == "INBOX",
@@ -1114,6 +1145,119 @@ impl Ui {
         );
     }
 
+    /// Searches the server via IMAP `UID SEARCH` for mail beyond the local window.
+    fn search_on_server(self: &Rc<Self>) {
+        let Some(db) = self.db.clone() else { return };
+        let query = self.search.borrow().trim().to_string();
+        if query.is_empty() || self.busy.get() {
+            return;
+        }
+        let view = self.view.borrow().clone();
+        let targets: Vec<(Account, String)> = match &view {
+            View::Folder(name, folder) => self
+                .store
+                .account(name)
+                .ok()
+                .flatten()
+                .map(|a| vec![(a, folder.clone())])
+                .unwrap_or_default(),
+            View::Account(name) => self
+                .store
+                .account(name)
+                .ok()
+                .flatten()
+                .map(|a| vec![(a, "INBOX".to_string())])
+                .unwrap_or_default(),
+            View::AllInboxes | View::Unread | View::Flagged => self
+                .store
+                .accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a, "INBOX".to_string()))
+                .collect(),
+            View::Drafts | View::Outbox => Vec::new(),
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let accounts: Vec<Account> = targets.iter().map(|(a, _)| a.clone()).collect();
+        let folders: HashMap<String, String> = targets.into_iter().map(|(a, f)| (a.name, f)).collect();
+        self.busy.set(true);
+        self.server_search_button.set_sensitive(false);
+        self.server_search_button.set_label("Searching Server…");
+        let ui = self.clone();
+        self.credentials(
+            accounts,
+            true,
+            Vec::new(),
+            Box::new(move |signed_in| {
+                if signed_in.is_empty() {
+                    ui.busy.set(false);
+                    ui.server_search_button.set_sensitive(true);
+                    ui.server_search_button.set_label("Search Server");
+                    return;
+                }
+                let ui2 = ui.clone();
+                let query2 = query.clone();
+                worker::run(
+                    db,
+                    move |store, rt| {
+                        let mut found = Vec::new();
+                        let mut problem: Option<String> = None;
+                        let mut verified: Vec<(Account, String)> = Vec::new();
+                        let mut rejected: Vec<Account> = Vec::new();
+                        for (account, secret) in signed_in {
+                            let folder = folders
+                                .get(&account.name)
+                                .cloned()
+                                .unwrap_or_else(|| "INBOX".to_string());
+                            match rt.block_on(hato_engine::search_server(
+                                store, &account, &secret, &folder, &query2, 100,
+                            )) {
+                                Ok(mut items) => {
+                                    verified.push((account, secret));
+                                    found.append(&mut items);
+                                }
+                                Err(e) => {
+                                    if matches!(e, hato_engine::Error::SignIn(_)) {
+                                        rejected.push(account);
+                                    }
+                                    problem = Some(plain(&e));
+                                }
+                            }
+                        }
+                        (found, problem, verified, rejected)
+                    },
+                    move |result| {
+                        ui2.busy.set(false);
+                        ui2.server_search_button.set_sensitive(true);
+                        ui2.server_search_button.set_label("Search Server");
+                        match result {
+                            Ok((found, problem, verified, rejected)) => {
+                                for (a, s) in verified {
+                                    ui2.save_verified_secret(&a, &s);
+                                }
+                                for a in rejected {
+                                    ui2.mark_sign_in_rejected(&a);
+                                }
+                                let count = found.len();
+                                *ui2.remote_results.borrow_mut() = (query, found);
+                                ui2.refresh();
+                                match (count, problem) {
+                                    (_, Some(why)) if count == 0 => ui2.toast(&why),
+                                    (0, None) => ui2.toast("No matches found on the server"),
+                                    (1, _) => ui2.toast("Found 1 match on the server"),
+                                    (n, _) => ui2.toast(&format!("Found {n} matches on the server")),
+                                }
+                            }
+                            Err(why) => ui2.toast(&why),
+                        }
+                    },
+                );
+            }),
+        );
+    }
+
     /// Drafts in the accounts' Drafts folders that were started elsewhere.
     fn drafts_elsewhere(&self) -> Vec<MessageSummary> {
         let mut all: Vec<MessageSummary> = self
@@ -1337,8 +1481,14 @@ impl Ui {
     }
 
     fn update_titles(&self) {
+        let searching = !self.search.borrow().trim().is_empty();
         self.older_button
-            .set_visible(self.search.borrow().trim().is_empty() && !self.partial_folders().is_empty());
+            .set_visible(!searching && !self.partial_folders().is_empty());
+        self.server_search_button.set_visible(
+            searching
+                && self.db.is_some()
+                && !matches!(&*self.view.borrow(), View::Drafts | View::Outbox),
+        );
         let unread_total = self.store.unread_total().unwrap_or(0) as usize;
         let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
         let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
@@ -2064,10 +2214,21 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .visible(false)
         .css_classes(["pill"])
         .build();
+    let server_search_button = gtk::Button::builder()
+        .label("Search Server")
+        .tooltip_text("Search older mail on the server beyond what is saved locally")
+        .margin_start(10)
+        .margin_end(10)
+        .margin_top(6)
+        .margin_bottom(8)
+        .visible(false)
+        .css_classes(["pill"])
+        .build();
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_box.append(&search);
     list_box.append(&list_scroll);
     list_box.append(&older_button);
+    list_box.append(&server_search_button);
     let list_view = adw::ToolbarView::builder().content(&list_box).build();
     list_view.add_top_bar(&list_header);
 
@@ -2303,6 +2464,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         thread_base: RefCell::new(String::from("INBOX")),
         confirmed_forever: Cell::new(false),
         older_button: older_button.clone(),
+        server_search_button: server_search_button.clone(),
+        remote_results: RefCell::new((String::new(), Vec::new())),
         watching: RefCell::new(HashMap::new()),
         changed: changed_tx,
         move_button: move_button.clone(),
@@ -2444,6 +2607,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     {
         let ui = ui.clone();
+        server_search_button.connect_clicked(move |_| ui.search_on_server());
+    }
+    {
+        let ui = ui.clone();
         new_message.connect_clicked(move |_| compose::open(&ui, compose::Start::New));
     }
     let starter = |button: &gtk::Button, make: fn(MessageSummary) -> compose::Start| {
@@ -2486,6 +2653,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                     Some(stopped) => ui.unwatch(stopped),
                     None => ui.sync_with(false),
                 }
+            }
+        });
+    }
+    {
+        // Sleep/wake or Wi-Fi roaming: drop half-open pooled sockets right away,
+        // and sync + flush the Outbox automatically when connectivity returns.
+        let ui = ui.clone();
+        let monitor = gio::NetworkMonitor::default();
+        monitor.connect_network_changed(move |_, available| {
+            hato_engine::close_all_pooled_sessions();
+            if available && ui.db.is_some() {
+                ui.sync_with(false);
             }
         });
     }

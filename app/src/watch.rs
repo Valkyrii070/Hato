@@ -9,7 +9,8 @@ use tokio::sync::watch;
 
 /// Servers drop idle connections after about half an hour.
 const ONE_WAIT: Duration = Duration::from_secs(9 * 60);
-const RETRY_AFTER: Duration = Duration::from_secs(60);
+const INITIAL_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 
 /// Handle to a running IDLE watcher. Calling `stop()` or dropping the handle
 /// cancels the watcher immediately.
@@ -56,6 +57,7 @@ pub fn start(account: Account, password: String, changed: async_channel::Sender<
     let rt = worker::runtime().ok()?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
     rt.spawn(async move {
+        let mut retry = INITIAL_RETRY;
         while !*stop_rx.borrow() {
             let secret = if account.oauth {
                 let host = account.host.clone();
@@ -64,9 +66,10 @@ pub fn start(account: Account, password: String, changed: async_channel::Sender<
                 match fetched {
                     Ok(Ok(t)) => t,
                     _ => {
-                        if sleep_unless_stopped(&mut stop_rx, RETRY_AFTER).await {
+                        if sleep_unless_stopped(&mut stop_rx, retry).await {
                             return;
                         }
+                        retry = (retry * 2).min(MAX_RETRY);
                         continue;
                     }
                 }
@@ -75,16 +78,20 @@ pub fn start(account: Account, password: String, changed: async_channel::Sender<
             };
             match wait_for_change_until(&account, &secret, ONE_WAIT, stop_rx.clone()).await {
                 Ok(true) => {
+                    retry = INITIAL_RETRY;
                     if *stop_rx.borrow() || changed.send(account.name.clone()).await.is_err() {
                         return;
                     }
                 }
-                Ok(false) => {}
-                // No connection for now: try again in a while.
+                Ok(false) => {
+                    retry = INITIAL_RETRY;
+                }
+                // No connection for now: back off exponentially up to a minute.
                 Err(Error::Connect(_)) | Err(Error::Io(_)) | Err(Error::Imap(_)) => {
-                    if sleep_unless_stopped(&mut stop_rx, RETRY_AFTER).await {
+                    if sleep_unless_stopped(&mut stop_rx, retry).await {
                         return;
                     }
+                    retry = (retry * 2).min(MAX_RETRY);
                 }
                 // A refused password, or a server that cannot announce mail:
                 // stop, and leave it to the timed check. Watching starts

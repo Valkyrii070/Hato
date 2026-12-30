@@ -522,4 +522,37 @@ fn security_starttls_round_trips_through_store() {
     assert_eq!(loaded.security, Security::StartTls);
 }
 
+#[tokio::test]
+async fn session_pool_reuses_connection_and_isolates_credentials() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+
+    // 5 consecutive operations (check_sign_in -> sync_inbox -> fetch_body ->
+    // set_seen -> search_server) should reuse the single warm pooled session.
+    hato_engine::check_sign_in(&a, TEST_PASSWORD).await.unwrap();
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    hato_engine::fetch_body(&store, &a, TEST_PASSWORD, 1).await.unwrap();
+    hato_engine::set_seen(&store, &a, TEST_PASSWORD, 2, true).await.unwrap();
+    let found = hato_engine::search_server(&store, &a, TEST_PASSWORD, "INBOX", "lunch", 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        server.lock().unwrap().logins,
+        1,
+        "consecutive operations should reuse the warm pooled IMAP session"
+    );
+
+    // A wrong password must still be rejected even while a valid session is pooled.
+    assert!(hato_engine::check_sign_in(&a, "wrong-password").await.is_err());
+
+    // Evicting pooled sessions forces a fresh login on the next operation.
+    hato_engine::close_pooled_sessions(&a);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(server.lock().unwrap().logins, 2);
+
+    hato_engine::close_all_pooled_sessions();
+}
+
 

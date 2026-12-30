@@ -7,9 +7,12 @@ use futures::TryStreamExt;
 use mail_parser::{HeaderValue, MessageParser};
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::hash::{Hash, Hasher};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -49,6 +52,44 @@ pub const FIRST_SYNC_WINDOW: u32 = 1000;
 
 type Session<S> = async_imap::Session<S>;
 
+#[derive(Debug)]
+enum ImapStream {
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl AsyncRead for ImapStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ImapStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            ImapStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ImapStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ImapStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            ImapStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ImapStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            ImapStream::Plain(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ImapStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            ImapStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 /// How long one whole operation may take before the server is treated as
 /// having stopped responding. Ten minutes unless changed.
 static TIME_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600_000);
@@ -56,68 +97,191 @@ static TIME_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Changes how long one operation (a sync, a download) may take before it
 /// is given up with a connection error. Waiting for new mail is not limited
 /// by this.
-pub fn set_time_limit(limit: std::time::Duration) {
+pub fn set_time_limit(limit: Duration) {
     TIME_LIMIT_MS.store(limit.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(crate) fn time_limit() -> std::time::Duration {
-    std::time::Duration::from_millis(TIME_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed))
+pub(crate) fn time_limit() -> Duration {
+    Duration::from_millis(TIME_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Connecting and signing in get a minute at most.
-pub(crate) fn sign_in_limit() -> std::time::Duration {
-    time_limit().min(std::time::Duration::from_secs(60))
+pub(crate) fn sign_in_limit() -> Duration {
+    time_limit().min(Duration::from_secs(60))
 }
 
-fn idle_step_limit() -> std::time::Duration {
-    time_limit().min(std::time::Duration::from_secs(30))
+fn idle_step_limit() -> Duration {
+    time_limit().min(Duration::from_secs(30))
 }
 
 fn stalled() -> Error {
     Error::Connect("the mail server stopped responding".into())
 }
 
-/// Runs `$body` with a signed-in session, giving up if the server stalls.
-macro_rules! limited {
-    ($s:ident, $connect:expr, $body:expr) => {{
-        let mut $s = match tokio::time::timeout(sign_in_limit(), $connect).await {
-            Ok(session) => session?,
-            Err(_) => return Err(stalled()),
-        };
-        match tokio::time::timeout(time_limit(), async { $body }).await {
-            Ok(r) => {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), $s.logout()).await;
-                r
-            }
-            // The connection is dead: drop it without the goodbye.
-            Err(_) => Err(stalled()),
-        }
-    }};
+// ----- persistent per-account session pool -----
+
+/// Idle pooled sessions expire after two minutes (well under iCloud / Gmail timeouts).
+const POOL_IDLE_TTL: Duration = Duration::from_secs(120);
+/// Keep at most two warm sessions per account so concurrent requests reuse
+/// connections without tripping iCloud's concurrent-login limits.
+const MAX_IDLE_PER_KEY: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    runtime: tokio::runtime::Id,
+    host: String,
+    port: u16,
+    username: String,
+    security: u8,
+    oauth: bool,
+    secret_tag: (u64, u64),
 }
 
-/// Signs in, runs `$body` with the session bound to `$s`, then signs out.
-/// Written as a macro because the encrypted and local-test connections are
-/// different types.
-macro_rules! with_session {
-    ($account:expr, $password:expr, |$s:ident| $body:expr) => {
-        match $account.security {
-            Security::Tls => limited!(
-                $s,
-                async { sign_in(tls_stream($account).await?, $account, $password).await },
-                $body
-            ),
-            Security::StartTls => limited!(
-                $s,
-                async { sign_in_starttls($account, $password).await },
-                $body
-            ),
-            Security::PlainLocalOnly => limited!(
-                $s,
-                async { sign_in(plain_stream($account).await?, $account, $password).await },
-                $body
-            ),
+struct PooledSession {
+    session: Session<ImapStream>,
+    last_used: Instant,
+}
+
+fn secret_fingerprint(host: &str, username: &str, secret: &str) -> (u64, u64) {
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut h1);
+    host.hash(&mut h1);
+    username.hash(&mut h1);
+    secret.hash(&mut h1);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0xbf58_476d_1ce4_e5b9u64.hash(&mut h2);
+    secret.hash(&mut h2);
+    username.hash(&mut h2);
+    host.hash(&mut h2);
+    (h1.finish(), h2.finish())
+}
+
+fn pool_key(account: &Account, password: &str) -> PoolKey {
+    let host = account.host.to_ascii_lowercase();
+    let security = match account.security {
+        Security::Tls => 0,
+        Security::StartTls => 1,
+        Security::PlainLocalOnly => 2,
+    };
+    PoolKey {
+        runtime: tokio::runtime::Handle::current().id(),
+        secret_tag: secret_fingerprint(&host, &account.username, password),
+        host,
+        port: account.port,
+        username: account.username.clone(),
+        security,
+        oauth: account.oauth,
+    }
+}
+
+fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSession>>> {
+    static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledSession>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_pooled(key: &PoolKey) -> Option<Session<ImapStream>> {
+    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let list = pool.get_mut(key)?;
+    while let Some(entry) = list.pop() {
+        if now.duration_since(entry.last_used) <= POOL_IDLE_TTL {
+            return Some(entry.session);
+        }
+    }
+    pool.remove(key);
+    None
+}
+
+fn return_session(key: PoolKey, session: Session<ImapStream>) {
+    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    // Prune expired sessions across all keys so finished test runtimes don't linger.
+    pool.retain(|_, list| {
+        list.retain(|e| now.duration_since(e.last_used) <= POOL_IDLE_TTL);
+        !list.is_empty()
+    });
+    let list = pool.entry(key).or_default();
+    if list.len() >= MAX_IDLE_PER_KEY {
+        list.remove(0);
+    }
+    list.push(PooledSession { session, last_used: now });
+}
+
+/// Drops any idle pooled IMAP sessions for `account` (for example after
+/// removing the account or when its credentials are rejected).
+pub fn close_pooled_sessions(account: &Account) {
+    let host = account.host.to_ascii_lowercase();
+    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.retain(|k, _| !(k.host == host && k.port == account.port && k.username == account.username));
+}
+
+/// Drops every idle pooled IMAP session (for example after a network change or
+/// system sleep/wake so stale half-open sockets are never reused).
+pub fn close_all_pooled_sessions() {
+    let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.clear();
+}
+
+async fn connect_fresh_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>)> {
+    let key = pool_key(account, password);
+    let connect = async {
+        match account.security {
+            Security::Tls => {
+                let s = tls_stream(account).await?;
+                sign_in(ImapStream::Tls(Box::new(s)), account, password).await
+            }
+            Security::StartTls => {
+                let s = starttls_stream(account).await?;
+                // Greeting already read before STARTTLS.
+                sign_in_client(async_imap::Client::new(ImapStream::Tls(Box::new(s))), account, password).await
+            }
+            Security::PlainLocalOnly => {
+                let s = plain_stream(account).await?;
+                sign_in(ImapStream::Plain(s), account, password).await
+            }
         }
     };
+    let session = match tokio::time::timeout(sign_in_limit(), connect).await {
+        Ok(res) => res?,
+        Err(_) => return Err(stalled()),
+    };
+    Ok((key, session))
+}
+
+async fn checkout_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>)> {
+    let key = pool_key(account, password);
+    let probe_limit = Duration::from_secs(5).min(time_limit());
+    while let Some(mut session) = take_pooled(&key) {
+        if matches!(tokio::time::timeout(probe_limit, session.noop()).await, Ok(Ok(()))) {
+            return Ok((key, session));
+        }
+        // Stale or dropped connection: discard and try the next one (or reconnect).
+        drop(session);
+    }
+    connect_fresh_session(account, password).await
+}
+
+/// Checks out a warm pooled session (or signs in fresh), runs `$body` within
+/// `time_limit()`, and returns healthy sessions to the pool for reuse.
+macro_rules! with_session {
+    ($account:expr, $password:expr, |$s:ident| $body:expr) => {{
+        let (key, mut $s) = checkout_session($account, $password).await?;
+        match tokio::time::timeout(time_limit(), async { $body }).await {
+            Ok(Ok(v)) => {
+                return_session(key, $s);
+                Ok(v)
+            }
+            Ok(Err(e)) => {
+                drop($s);
+                Err(e)
+            }
+            // The connection is dead: drop it without waiting for logout.
+            Err(_) => {
+                drop($s);
+                Err(stalled())
+            }
+        }
+    }};
 }
 
 /// Brings the local copy of the inbox in step with the server.
@@ -995,12 +1159,12 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
-/// Signs in and straight out again, to check an account's settings.
+/// Signs in fresh to verify an account's credentials, and caches the warm
+/// session in the pool so the immediate first sync reuses it.
 pub async fn check_sign_in(account: &Account, password: &str) -> Result<()> {
-    with_session!(account, password, |s| {
-        let _ = &mut s;
-        Ok(())
-    })
+    let (key, session) = connect_fresh_session(account, password).await?;
+    return_session(key, session);
+    Ok(())
 }
 
 fn flags_of(f: &async_imap::types::Fetch) -> (bool, bool) {

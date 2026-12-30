@@ -20,8 +20,9 @@ pub mod store;
 pub use error::{Error, Result};
 pub use drafts::draft_from_message;
 pub use imap::{
-    archive, check_sign_in, create_folder, delete, delete_folder, load_older, rename_folder, search_server, set_time_limit, fetch_body, fetch_body_in, set_flagged, set_seen, sync_folder, sync_inbox,
-    wait_for_change, wait_for_change_until, SyncReport,
+    archive, check_sign_in, close_all_pooled_sessions, close_pooled_sessions, create_folder, delete, delete_folder,
+    load_older, rename_folder, search_server, set_time_limit, fetch_body, fetch_body_in, set_flagged, set_seen,
+    sync_folder, sync_inbox, wait_for_change, wait_for_change_until, SyncReport,
 };
 pub use parts::{attachment_data, attachments, html_with_inline_images, recipients, reply_address, split_addresses, AttachmentInfo, Recipients};
 pub use send::{flush_outbox, send_message, Attachment, OutboxReport, Outgoing, SendReport};

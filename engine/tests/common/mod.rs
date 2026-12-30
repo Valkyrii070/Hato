@@ -46,6 +46,8 @@ pub struct Server {
     pub uid_fetches: u32,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
+    /// How many successful IMAP LOGIN / AUTHENTICATE handshakes occurred.
+    pub logins: u32,
     pub next_uid: u32,
 }
 
@@ -283,6 +285,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let _ = rd.read_line(&mut reply).await;
             // "user=you\x01auth=Bearer test-token\x01\x01" in base64.
             if reply.trim() == TEST_TOKEN_REPLY {
+                state.lock().unwrap().logins += 1;
                 out.extend(format!("{tag} OK signed in\r\n").bytes());
             } else {
                 // A real server sends an error and waits for an empty line.
@@ -293,6 +296,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             }
         } else if upper.starts_with("LOGIN") {
             if rest.contains(TEST_PASSWORD) {
+                state.lock().unwrap().logins += 1;
                 out.extend(format!("{tag} OK signed in\r\n").bytes());
             } else {
                 out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n").bytes());
@@ -589,6 +593,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_modseq: true,
         uid_fetches: 0,
         changedsince_fetches: 0,
+        logins: 0,
         next_uid: 4,
         folders: vec![
             Folder {
