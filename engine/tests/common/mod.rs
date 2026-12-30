@@ -44,6 +44,10 @@ pub struct Server {
     pub has_modseq: bool,
     /// Whether the server advertises and supports RFC 7162 QRESYNC.
     pub has_qresync: bool,
+    /// Whether the server advertises and supports RFC 5819 LIST-STATUS.
+    pub has_list_status: bool,
+    /// Whether the server advertises and supports RFC 4978 COMPRESS=DEFLATE.
+    pub has_compress: bool,
     /// UIDs reported in `* VANISHED (EARLIER)` when a client issues `CHANGEDSINCE ... VANISHED`.
     pub vanished_uids: Vec<u32>,
     /// How many times a client has asked for message data.
@@ -52,6 +56,12 @@ pub struct Server {
     pub changedsince_fetches: u32,
     /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
     pub qresync_fetches: u32,
+    /// How many per-folder STATUS commands were received.
+    pub status_calls: u32,
+    /// How many LIST ... RETURN (... STATUS ...) commands were received.
+    pub list_status_calls: u32,
+    /// How many COMPRESS DEFLATE handshakes completed.
+    pub compress_calls: u32,
     /// How many UID FETCH commands requested the full `BODY.PEEK[]`.
     pub full_body_fetches: u32,
     /// How many UID FETCH commands requested `BODYSTRUCTURE`.
@@ -231,10 +241,17 @@ fn matches_imap_search(msg: &Msg, query: &str) -> bool {
 }
 
 async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>) {
-    let (rd, mut wr) = sock.into_split();
-    let mut rd = BufReader::new(rd);
+    use async_compression::tokio::bufread::DeflateDecoder;
+    use async_compression::tokio::write::DeflateEncoder;
+    use std::pin::Pin;
+    use tokio::io::{AsyncBufRead, AsyncWrite};
+
+    let (rd, wr) = sock.into_split();
+    let mut rd: Pin<Box<dyn AsyncBufRead + Send>> = Box::pin(BufReader::new(rd));
+    let mut wr: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(wr);
     let mut selected = String::from("INBOX");
     let _ = wr.write_all(b"* OK mock server ready\r\n").await;
+    let _ = wr.flush().await;
     loop {
         let mut line = String::new();
         match rd.read_line(&mut line).await {
@@ -267,6 +284,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 _ => Vec::new(),
             };
             let _ = wr.write_all(b"+ go ahead\r\n").await;
+            let _ = wr.flush().await;
             let mut raw = vec![0u8; n];
             if rd.read_exact(&mut raw).await.is_err() {
                 return;
@@ -287,12 +305,14 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let s = state.lock().unwrap();
             out.extend(
                 format!(
-                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}{}{}\r\n{tag} OK done\r\n",
+                    "* CAPABILITY IMAP4rev1 SPECIAL-USE{}{}{}{}{}{}{}\r\n{tag} OK done\r\n",
                     if s.has_idle { " IDLE" } else { "" },
                     if s.has_move { " MOVE" } else { "" },
                     if s.has_uidplus { " UIDPLUS" } else { "" },
                     if s.has_modseq { " CONDSTORE" } else { "" },
-                    if s.has_qresync { " QRESYNC" } else { "" }
+                    if s.has_qresync { " QRESYNC" } else { "" },
+                    if s.has_list_status { " LIST-STATUS" } else { "" },
+                    if s.has_compress { " COMPRESS=DEFLATE" } else { "" }
                 )
                 .bytes(),
             );
@@ -303,8 +323,24 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             } else {
                 out.extend(format!("{tag} OK enabled\r\n").bytes());
             }
+        } else if upper.starts_with("COMPRESS DEFLATE") {
+            let allow = state.lock().unwrap().has_compress;
+            if allow {
+                state.lock().unwrap().compress_calls += 1;
+                if wr.write_all(format!("{tag} OK compressing\r\n").as_bytes()).await.is_err()
+                    || wr.flush().await.is_err()
+                {
+                    return;
+                }
+                rd = Box::pin(BufReader::new(DeflateDecoder::new(rd)));
+                wr = Box::pin(DeflateEncoder::new(wr));
+                continue;
+            } else {
+                out.extend(format!("{tag} NO compression unsupported\r\n").bytes());
+            }
         } else if upper.starts_with("AUTHENTICATE XOAUTH2") {
             let _ = wr.write_all(b"+ \r\n").await;
+            let _ = wr.flush().await;
             let mut reply = String::new();
             let _ = rd.read_line(&mut reply).await;
             // "user=you\x01auth=Bearer test-token\x01\x01" in base64.
@@ -314,6 +350,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             } else {
                 // A real server sends an error and waits for an empty line.
                 let _ = wr.write_all(b"+ eyJzdGF0dXMiOiI0MDEifQ==\r\n").await;
+                let _ = wr.flush().await;
                 let mut empty = String::new();
                 let _ = rd.read_line(&mut empty).await;
                 out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] bad token\r\n").bytes());
@@ -326,7 +363,11 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n").bytes());
             }
         } else if upper.starts_with("LIST") {
-            let s = state.lock().unwrap();
+            let mut s = state.lock().unwrap();
+            let want_status = s.has_list_status && upper.contains("RETURN") && upper.contains("STATUS");
+            if want_status {
+                s.list_status_calls += 1;
+            }
             for f in &s.folders {
                 out.extend(
                     format!(
@@ -337,11 +378,23 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                     )
                     .bytes(),
                 );
+                if want_status {
+                    let unseen = f.messages.iter().filter(|m| !m.has("\\Seen")).count();
+                    out.extend(
+                        format!(
+                            "* STATUS \"{}\" (MESSAGES {} UNSEEN {unseen})\r\n",
+                            f.name,
+                            f.messages.len()
+                        )
+                        .bytes(),
+                    );
+                }
             }
             out.extend(format!("{tag} OK list done\r\n").bytes());
         } else if upper.starts_with("STATUS") {
             let name = unquote(rest[6..].split('(').next().unwrap_or(""));
-            let s = state.lock().unwrap();
+            let mut s = state.lock().unwrap();
+            s.status_calls += 1;
             match s.folders.iter().find(|f| f.name == name) {
                 Some(f) => {
                     let unseen = f.messages.iter().filter(|m| !m.has("\\Seen")).count();
@@ -622,6 +675,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             };
             let before = snapshot(&state, &selected);
             let _ = wr.write_all(b"+ idling\r\n").await;
+            let _ = wr.flush().await;
             let mut announced = false;
             loop {
                 let mut done = String::new();
@@ -637,6 +691,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                         if !announced && now != before {
                             announced = true;
                             let _ = wr.write_all(format!("* {} EXISTS\r\n", now.0).as_bytes()).await;
+                            let _ = wr.flush().await;
                         }
                     }
                 }
@@ -645,11 +700,12 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
         } else if upper.starts_with("LOGOUT") {
             out.extend(format!("* BYE bye\r\n{tag} OK done\r\n").bytes());
             let _ = wr.write_all(&out).await;
+            let _ = wr.flush().await;
             return;
         } else {
             out.extend(format!("{tag} OK done\r\n").bytes());
         }
-        if wr.write_all(&out).await.is_err() {
+        if wr.write_all(&out).await.is_err() || wr.flush().await.is_err() {
             return;
         }
     }
@@ -665,10 +721,15 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         stall: false,
         has_modseq: true,
         has_qresync: false,
+        has_list_status: false,
+        has_compress: false,
         vanished_uids: Vec::new(),
         uid_fetches: 0,
         changedsince_fetches: 0,
         qresync_fetches: 0,
+        status_calls: 0,
+        list_status_calls: 0,
+        compress_calls: 0,
         full_body_fetches: 0,
         bodystructure_fetches: 0,
         section_fetches: 0,

@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 base64 = "0.23"
-async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio", "compress"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
@@ -28,3 +28,4 @@ path = "src/bin/hato.rs"
 
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
+async-compression = { version = "0.4", features = ["tokio", "deflate"] }

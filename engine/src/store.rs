@@ -243,6 +243,8 @@ pub enum Action {
     SetFlagged { uid: u32, flagged: bool },
     /// Move to the account's Archive folder.
     Archive { uid: u32 },
+    /// Move to the account's Junk / Spam folder.
+    Junk { uid: u32 },
     /// Move to the account's Trash folder.
     Delete { uid: u32 },
 }
@@ -859,6 +861,7 @@ impl Store {
                 Action::SetSeen { uid, .. }
                 | Action::SetFlagged { uid, .. }
                 | Action::Archive { uid }
+                | Action::Junk { uid }
                 | Action::Delete { uid } => uid,
             };
             let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
@@ -871,6 +874,7 @@ impl Store {
                 Action::SetSeen { seen: v, .. } => ("seen", v, false),
                 Action::SetFlagged { flagged: v, .. } => ("flagged", v, false),
                 Action::Archive { .. } => ("archive", true, true),
+                Action::Junk { .. } => ("junk", true, true),
                 Action::Delete { .. } => ("delete", true, true),
             };
             let ticket = Self::new_ticket();
@@ -1068,6 +1072,7 @@ impl Store {
                     "seen" => Pending::Act(Action::SetSeen { uid, seen: value }),
                     "flagged" => Pending::Act(Action::SetFlagged { uid, flagged: value }),
                     "archive" => Pending::Act(Action::Archive { uid }),
+                    "junk" => Pending::Act(Action::Junk { uid }),
                     "move" => Pending::Move { uid, to: r.get::<_, Option<String>>(5)?.unwrap_or_default() },
                     _ => Pending::Act(Action::Delete { uid }),
                 },
