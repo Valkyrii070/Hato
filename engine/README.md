@@ -116,12 +116,25 @@ Stage 7, closing the gap with established mail programs:
 - Search can be narrowed with `from:`, `to:`, `subject:`, `is:unread`,
   `is:read` and `is:flagged`.
 
+Stage 8:
+
+- Undo. Every queued action returns a ticket; `undo` takes the named
+  actions back until the server has carried them out. Archived, deleted and
+  moved messages come back whole, text and search included.
+- A sync that finds nothing changed reads nothing. Where the server keeps a
+  change counter (CONDSTORE, as iCloud and Gmail do), an unchanged counter
+  skips the whole comparison. Servers without one are compared in full.
+- Message text an earlier sync had no room for is caught up on by the next
+  ones, 200 at a time, newest first.
+- Formatted mail: set `Outgoing::html` and the message is sent with both
+  the formatted and the plain text.
+
 The engine never writes a password or token to disk.
 
 ## What has and has not been tested
 
 - Tested: all of the above, against small IMAP and SMTP servers built into
-  the tests (`cargo test`, 43 tests). They run on this computer only and use a
+  the tests (`cargo test`, 47 tests). They run on this computer only and use a
   made-up password.
 - Not tested yet: anything against a real server such as iCloud. That covers
   the encrypted (TLS) connections for both reading and sending, and how a real
@@ -197,11 +210,11 @@ GNOME keyring comes with the app.
 - `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`,
-  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`, `tests/drafts.rs`, `tests/parity.rs`,
+  `tests/folders.rs`, `tests/hardening.rs`, `tests/stall.rs`, `tests/drafts.rs`, `tests/parity.rs`, `tests/undo.rs`,
   `tests/compose.rs`: end-to-end tests.
 
 ## Next
 
-A first run against a real mail server. After that: fetching only what
-changed since the last sync where the server can say (CONDSTORE), writing
-formatted mail, undo for the last action, and IMAP on port 143 with STARTTLS.
+A first run against a real mail server. After that: IMAP on port 143 with
+STARTTLS, asking the server only for what changed (the counter is used so
+far only to skip unchanged folders), and keeping attached files with drafts.

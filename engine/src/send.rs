@@ -17,6 +17,9 @@ pub struct Outgoing {
     pub cc: Vec<String>,
     pub subject: String,
     pub body: String,
+    /// The same message with formatting, as HTML. When set, the message is
+    /// sent with both: `body` for plain readers, this for the rest.
+    pub html: Option<String>,
     /// People who get the message without the others seeing that they did.
     pub bcc: Vec<String>,
     /// The Message-ID being replied to, without angle brackets.
@@ -57,6 +60,7 @@ impl Outgoing {
             bcc: Vec::new(),
             subject: prefixed(&original.subject, &["re:"], "Re:"),
             body: body.to_string(),
+            html: None,
             in_reply_to: original.message_id.clone(),
             references: original.message_id.iter().cloned().collect(),
             attachments: Vec::new(),
@@ -176,10 +180,19 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         };
         b = b.in_reply_to(bracket(id)).references(chain);
     }
+    let formatted = out.html.as_ref().filter(|h| !h.trim().is_empty());
     let message = if out.attachments.is_empty() {
-        b.header(ContentType::TEXT_PLAIN).body(out.body.clone())
+        match formatted {
+            // Formatted mail always carries the plain text too, for
+            // programs and people that prefer it.
+            Some(html) => b.multipart(MultiPart::alternative_plain_html(out.body.clone(), html.clone())),
+            None => b.header(ContentType::TEXT_PLAIN).body(out.body.clone()),
+        }
     } else {
-        let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone()));
+        let mut parts = match formatted {
+            Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(out.body.clone(), html.clone())),
+            None => MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone())),
+        };
         for a in &out.attachments {
             let kind = ContentType::parse(&a.mime)
                 .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid type"));

@@ -1397,10 +1397,15 @@ impl Ui {
     // ----- acting on mail -----
 
     /// Does an action on a message: locally now, on the server at the next sync.
-    fn act_on(&self, m: &MessageSummary, action: Action) {
-        let Ok(Some(account)) = self.store.account(&m.account) else { return };
-        if let Err(e) = self.store.queue_in(&account, &m.folder, action) {
-            eprintln!("hato: {e}");
+    /// Returns the ticket Undo needs, when the action was queued.
+    fn act_on(&self, m: &MessageSummary, action: Action) -> Option<i64> {
+        let account = self.store.account(&m.account).ok().flatten()?;
+        match self.store.queue_in(&account, &m.folder, action) {
+            Ok(ticket) => Some(ticket),
+            Err(e) => {
+                eprintln!("hato: {e}");
+                None
+            }
         }
     }
 
@@ -1487,9 +1492,22 @@ impl Ui {
             ask.present(Some(&self.window));
             return;
         }
-        for t in &here {
-            self.act_on(t, if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } });
-        }
+        let tickets: Vec<i64> = here
+            .iter()
+            .filter_map(|t| {
+                self.act_on(t, if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } })
+            })
+            .collect();
+        self.offer_undo(
+            if archive {
+                "Archived"
+            } else if already.as_deref() == Some(base.as_str()) {
+                "Deleted for good at the next check"
+            } else {
+                "Moved to Trash"
+            },
+            tickets,
+        );
         *self.current.borrow_mut() = None;
         self.thread.borrow_mut().clear();
         self.refresh();
@@ -1502,6 +1520,23 @@ impl Ui {
         }
     }
 
+    /// Says what was just done, with a button to take it back. Undo works
+    /// until the next check for mail has carried the change out.
+    fn offer_undo(self: &Rc<Self>, what: &str, tickets: Vec<i64>) {
+        let count = tickets.len() as u32;
+        let toast = adw::Toast::builder().title(what).button_label("Undo").timeout(8).build();
+        let ui = self.clone();
+        toast.connect_button_clicked(move |_| {
+            match ui.store.undo(&tickets) {
+                Ok(n) if n == count => {}
+                Ok(_) => ui.toast("It had already been carried out on the mail server"),
+                Err(e) => ui.toast(&e.to_string()),
+            }
+            ui.refresh();
+        });
+        self.toasts.add_toast(toast);
+    }
+
     /// Moves the open conversation to another folder of its account.
     fn move_current(self: &Rc<Self>, to: &str) {
         let base = self.thread_base.borrow().clone();
@@ -1509,11 +1544,14 @@ impl Ui {
         let Some(first) = here.first() else { return };
         let Ok(Some(account)) = self.store.account(&first.account) else { return };
         let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        let mut tickets = Vec::new();
         for t in &here {
-            if let Err(e) = self.store.queue_move(&account, &t.folder, t.uid, to) {
-                eprintln!("hato: {e}");
+            match self.store.queue_move(&account, &t.folder, t.uid, to) {
+                Ok(ticket) => tickets.push(ticket),
+                Err(e) => eprintln!("hato: {e}"),
             }
         }
+        self.offer_undo("Moved", tickets);
         *self.current.borrow_mut() = None;
         self.thread.borrow_mut().clear();
         self.refresh();

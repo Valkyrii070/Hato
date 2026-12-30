@@ -19,11 +19,14 @@ async fn actions_can_be_taken_back_until_the_server_has_them() {
     let text = store.body(&a, 3).unwrap().unwrap().text;
 
     // Archive, delete, move: each comes back whole, body and search included.
-    store.queue(&a, Action::Archive { uid: 3 }).unwrap();
-    store.queue(&a, Action::Delete { uid: 2 }).unwrap();
-    store.queue_move(&a, "INBOX", 1, "Archive").unwrap();
+    let tickets = vec![
+        store.queue(&a, Action::Archive { uid: 3 }).unwrap(),
+        store.queue(&a, Action::Delete { uid: 2 }).unwrap(),
+        store.queue_move(&a, "INBOX", 1, "Archive").unwrap(),
+    ];
     assert!(store.all_inboxes(10).unwrap().is_empty());
-    assert_eq!(store.undo_last(3).unwrap(), 3);
+    assert_eq!(store.undo(&tickets).unwrap(), 3);
+    assert_eq!(store.undo(&tickets).unwrap(), 0, "only once");
     assert_eq!(store.all_inboxes(10).unwrap().len(), 3);
     assert_eq!(store.message(&a, 3).unwrap().unwrap(), before);
     assert_eq!(store.body(&a, 3).unwrap().unwrap().text, text);
@@ -31,13 +34,18 @@ async fn actions_can_be_taken_back_until_the_server_has_them() {
     assert_eq!(store.pending_count(&a).unwrap(), 0);
 
     // Read and flag changes are reversed.
-    store.queue(&a, Action::SetSeen { uid: 3, seen: true }).unwrap();
-    store.queue(&a, Action::SetFlagged { uid: 3, flagged: false }).unwrap();
-    assert_eq!(store.undo_last(1).unwrap(), 1);
+    // Read and flag changes are reversed, and only the ones named: opening
+    // the next message after an archive must not be what Undo takes back.
+    let archived = store.queue(&a, Action::Archive { uid: 2 }).unwrap();
+    let read = store.queue(&a, Action::SetSeen { uid: 3, seen: true }).unwrap();
+    let unflagged = store.queue(&a, Action::SetFlagged { uid: 3, flagged: false }).unwrap();
+    assert_eq!(store.undo(&[archived]).unwrap(), 1);
+    assert!(store.message(&a, 2).unwrap().is_some());
     let m = store.message(&a, 3).unwrap().unwrap();
-    assert!(m.seen && m.flagged, "only the last one was taken back");
-    assert_eq!(store.undo_last(5).unwrap(), 1);
-    assert!(!store.message(&a, 3).unwrap().unwrap().seen);
+    assert!(m.seen && !m.flagged, "the later changes stand");
+    assert_eq!(store.undo(&[read, unflagged]).unwrap(), 2);
+    let m = store.message(&a, 3).unwrap().unwrap();
+    assert!(!m.seen && m.flagged);
 
     // Nothing reached the server.
     sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
@@ -45,9 +53,12 @@ async fn actions_can_be_taken_back_until_the_server_has_them() {
     assert!(server.lock().unwrap().folder("Archive").messages.is_empty());
 
     // Once a sync has carried an action out, it is too late to undo here.
-    store.queue(&a, Action::Archive { uid: 1 }).unwrap();
+    let late = store.queue(&a, Action::Archive { uid: 1 }).unwrap();
     sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
-    assert_eq!(store.undo_last(1).unwrap(), 0);
+    // Later actions must not be mistaken for it either.
+    store.queue(&a, Action::SetSeen { uid: 3, seen: true }).unwrap();
+    assert_eq!(store.undo(&[late]).unwrap(), 0);
+    assert!(store.message(&a, 3).unwrap().unwrap().seen);
     assert_eq!(server.lock().unwrap().folder("Archive").messages.len(), 1);
 }
 

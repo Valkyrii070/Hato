@@ -103,3 +103,33 @@ async fn search_can_be_narrowed() {
     // Something that only looks like a filter is searched as words.
     assert!(uids("cabin: plan").contains(&3));
 }
+
+#[tokio::test]
+async fn formatted_mail_carries_plain_text_too() {
+    let (store, a, _server, sent) = setup().await;
+    let out = Outgoing {
+        to: vec!["sam@example.test".into()],
+        subject: "Styled".into(),
+        body: "Very important".into(),
+        html: Some("<p>Very <b>important</b></p>".into()),
+        attachments: vec![hato_engine::Attachment { name: "a.txt".into(), mime: "text/plain".into(), data: b"file".to_vec() }],
+        ..Outgoing::default()
+    };
+    send_message(&a, TEST_PASSWORD, &out).await.unwrap();
+    let data = sent.lock().unwrap()[0].data.clone();
+    assert!(data.contains("multipart/alternative") && data.contains("multipart/mixed"));
+    assert!(data.contains("text/plain") && data.contains("text/html"));
+    assert!(data.contains("<b>important</b>"));
+    // Read back: both forms and the file are there.
+    let server = _server.lock().unwrap();
+    let raw = &server.folder("Sent Messages").messages[0].raw;
+    assert_eq!(hato_engine::attachments(raw).len(), 1);
+    drop(server);
+    // And it survives the outbox.
+    store.queue_outgoing("test", &out, 1).unwrap();
+    assert_eq!(store.outbox().unwrap()[0].message.html, out.html);
+    // Without formatting it stays a plain message.
+    let plain = Outgoing { html: Some("  ".into()), attachments: vec![], ..out };
+    send_message(&a, TEST_PASSWORD, &plain).await.unwrap();
+    assert!(!sent.lock().unwrap()[1].data.contains("text/html"));
+}

@@ -659,12 +659,27 @@ impl Store {
 
     /// Does an action now in the local copy and queues it for the server.
     /// Needs no connection; the next sync carries it out.
-    pub fn queue(&self, account: &Account, action: Action) -> Result<()> {
+    ///
+    /// Returns a ticket that `undo` accepts for as long as the server has
+    /// not carried the action out.
+    pub fn queue(&self, account: &Account, action: Action) -> Result<i64> {
         self.queue_in(account, "INBOX", action)
     }
 
+    /// A ticket no other queued action has, now or later.
+    fn new_ticket() -> i64 {
+        static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        // Never the same twice, even within one microsecond.
+        LAST.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     /// Like `queue`, for a message in any folder.
-    pub fn queue_in(&self, account: &Account, folder: &str, action: Action) -> Result<()> {
+    pub fn queue_in(&self, account: &Account, folder: &str, action: Action) -> Result<i64> {
         let mailbox_id = self.mailbox_id(account.id, folder)?;
         let uid = match action {
             Action::SetSeen { uid, .. }
@@ -695,19 +710,20 @@ impl Store {
                 ("delete", true)
             }
         };
+        let ticket = Self::new_ticket();
         self.conn.execute(
-            "INSERT INTO pending(account_id, kind, uid, value, mailbox) VALUES (?1,?2,?3,?4,?5)",
-            params![account.id, kind, uid, value, folder],
+            "INSERT INTO pending(account_id, kind, uid, value, mailbox, token) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![account.id, kind, uid, value, folder, ticket],
         )?;
         self.claim_stash()?;
-        Ok(())
+        Ok(ticket)
     }
 
     /// Moves a message to another folder: gone from `folder` locally at
     /// once, moved on the server at the next sync.
-    pub fn queue_move(&self, account: &Account, folder: &str, uid: u32, to: &str) -> Result<()> {
+    pub fn queue_move(&self, account: &Account, folder: &str, uid: u32, to: &str) -> Result<i64> {
         if folder == to {
-            return Ok(());
+            return Ok(0);
         }
         let mailbox_id = self.mailbox_id(account.id, folder)?;
         if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
@@ -715,12 +731,13 @@ impl Store {
         }
         self.stash(mailbox_id, uid)?;
         self.remove_message(mailbox_id, uid)?;
+        let ticket = Self::new_ticket();
         self.conn.execute(
-            "INSERT INTO pending(account_id, kind, uid, value, mailbox, target) VALUES (?1,'move',?2,1,?3,?4)",
-            params![account.id, uid, folder, to],
+            "INSERT INTO pending(account_id, kind, uid, value, mailbox, target, token) VALUES (?1,'move',?2,1,?3,?4,?5)",
+            params![account.id, uid, folder, to, ticket],
         )?;
         self.claim_stash()?;
-        Ok(())
+        Ok(ticket)
     }
 
     // ----- undo -----
@@ -746,19 +763,25 @@ impl Store {
         Ok(())
     }
 
-    /// Takes back the `count` most recently queued actions that the server
-    /// has not carried out yet: archived, deleted and moved messages return
-    /// to where they were, and read and flag changes are reversed. Returns
-    /// how many were taken back, which is fewer if a sync got there first.
-    pub fn undo_last(&self, count: u32) -> Result<u32> {
+    /// Takes back queued actions, named by the tickets they were given,
+    /// that the server has not carried out yet: archived, deleted and moved
+    /// messages return to where they were, and read and flag changes are
+    /// reversed. Returns how many were taken back, which is fewer if a sync
+    /// got there first.
+    pub fn undo(&self, tickets: &[i64]) -> Result<u32> {
         let mut st = self.conn.prepare(
             "SELECT p.id, p.kind, p.uid, p.value, b.id FROM pending p
              JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
-             ORDER BY p.id DESC LIMIT ?1",
+             WHERE p.token=?1",
         )?;
-        let rows: Vec<(i64, String, u32, bool, i64)> = st
-            .query_map(params![count], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut rows: Vec<(i64, String, u32, bool, i64)> = Vec::new();
+        // Newest first, so a message changed twice ends as it began.
+        for ticket in tickets.iter().rev() {
+            rows.extend(
+                st.query_map(params![ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            );
+        }
         let mut undone = 0;
         for (id, kind, uid, value, mailbox_id) in rows {
             match kind.as_str() {
@@ -1165,9 +1188,9 @@ impl Store {
     /// Puts a message in the outbox, to be sent when there is a connection.
     pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n")],
+            "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n"), out.html],
         )?;
         let id = self.conn.last_insert_rowid();
         for (i, a) in out.attachments.iter().enumerate() {
@@ -1185,7 +1208,7 @@ impl Store {
             s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
         };
         let mut st = self.conn.prepare(
-            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, ''), COALESCE(bcc, '')
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, ''), COALESCE(bcc, ''), html
              FROM outbox ORDER BY id",
         )?;
         let mut items = st
@@ -1201,6 +1224,7 @@ impl Store {
                         in_reply_to: r.get(6)?,
                         references: lines(r.get(9)?),
                         bcc: lines(r.get(10)?),
+                        html: r.get(11)?,
                         attachments: Vec::new(),
                     },
                     created: r.get(7)?,
@@ -1573,6 +1597,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("draft", "refs", "TEXT"),
         ("draft", "bcc", "TEXT"),
         ("outbox", "bcc", "TEXT"),
+        ("outbox", "html", "TEXT"),
         ("draft", "remote_id", "TEXT"),
         ("draft", "origin_id", "TEXT"),
         ("draft", "dirty", "INTEGER NOT NULL DEFAULT 1"),
@@ -1582,6 +1607,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("message", "recipients", "TEXT"),
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
         ("pending", "target", "TEXT"),
+        ("pending", "token", "INTEGER"),
     ] {
         let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols: Vec<String> = st

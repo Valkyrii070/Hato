@@ -10,6 +10,50 @@ use std::rc::Rc;
 /// Attachments above this total are refused: most mail servers refuse them too.
 const MAX_ATTACHED_BYTES: usize = 25 * 1024 * 1024;
 
+/// The text with its bold, italic and underline as HTML, or `None` when
+/// nothing is formatted and the message can go as plain text.
+fn buffer_to_html(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3]) -> Option<String> {
+    const OPEN: [&str; 3] = ["<b>", "<i>", "<u>"];
+    const CLOSE: [&str; 3] = ["</b>", "</i>", "</u>"];
+    let mut out = String::from("<div style=\"font-family:sans-serif\">");
+    let mut on = [false; 3];
+    let mut any = false;
+    let switch = |out: &mut String, from: [bool; 3], to: [bool; 3]| {
+        // Close everything, innermost first, then open what is wanted:
+        // this keeps the tags properly nested whatever overlaps.
+        for k in (0..3).rev() {
+            if from[k] {
+                out.push_str(CLOSE[k]);
+            }
+        }
+        for k in 0..3 {
+            if to[k] {
+                out.push_str(OPEN[k]);
+            }
+        }
+    };
+    let mut at = buffer.start_iter();
+    while !at.is_end() {
+        let now = [at.has_tag(&tags[0]), at.has_tag(&tags[1]), at.has_tag(&tags[2])];
+        if now != on {
+            switch(&mut out, on, now);
+            on = now;
+            any |= now.iter().any(|x| *x);
+        }
+        match at.char() {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\n' => out.push_str("<br>\n"),
+            c => out.push(c),
+        }
+        at.forward_char();
+    }
+    switch(&mut out, on, [false; 3]);
+    out.push_str("</div>");
+    any.then_some(out)
+}
+
 /// How a compose window starts out.
 pub enum Start {
     New,
@@ -196,6 +240,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .css_classes(["hato-compose-text"])
         .build();
     text.update_property(&[gtk::accessible::Property::Label("Message")]);
+    let format_tags: [gtk::TextTag; 3] = [
+        text.buffer().create_tag(Some("bold"), &[("weight", &700i32)]).expect("a new tag"),
+        text.buffer().create_tag(Some("italic"), &[("style", &gtk::pango::Style::Italic)]).expect("a new tag"),
+        text.buffer().create_tag(Some("underline"), &[("underline", &gtk::pango::Underline::Single)]).expect("a new tag"),
+    ];
     let text_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -395,6 +444,56 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .title_widget(&adw::WindowTitle::new(title, ""))
         .build();
     header.pack_start(&cancel);
+    // Bold, italic, underline for the selected text. Also Ctrl+B, I and U.
+    let formats = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).css_classes(["linked"]).build();
+    let apply_format: Rc<dyn Fn(usize)> = {
+        let (text, tags, toasts) = (text.clone(), format_tags.clone(), toasts.clone());
+        Rc::new(move |k: usize| {
+            let buffer = text.buffer();
+            match buffer.selection_bounds() {
+                Some((start, end)) => {
+                    if start.has_tag(&tags[k]) {
+                        buffer.remove_tag(&tags[k], &start, &end);
+                    } else {
+                        buffer.apply_tag(&tags[k], &start, &end);
+                    }
+                }
+                None => toasts.add_toast(adw::Toast::new("Select the text to format first")),
+            }
+        })
+    };
+    for (k, (icon, tip)) in [
+        ("format-text-bold-symbolic", "Bold"),
+        ("format-text-italic-symbolic", "Italic"),
+        ("format-text-underline-symbolic", "Underline"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let button = gtk::Button::builder().icon_name(icon).tooltip_text(tip).build();
+        let apply_format = apply_format.clone();
+        button.connect_clicked(move |_| apply_format(k));
+        formats.append(&button);
+    }
+    header.pack_start(&formats);
+    {
+        let keys = gtk::EventControllerKey::new();
+        let apply_format = apply_format.clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let k = match key {
+                gtk::gdk::Key::b => 0,
+                gtk::gdk::Key::i => 1,
+                gtk::gdk::Key::u => 2,
+                _ => return glib::Propagation::Proceed,
+            };
+            apply_format(k);
+            glib::Propagation::Stop
+        });
+        text.add_controller(keys);
+    }
     header.pack_end(&send);
     header.pack_end(&attach);
     let view = adw::ToolbarView::builder().content(&toasts).build();
@@ -564,6 +663,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 to: split(to.text()),
                 cc: split(cc.text()),
                 bcc: split(bcc.text()),
+                html: buffer_to_html(&text.buffer(), &format_tags),
                 subject: subject.text().to_string(),
                 body: {
                     let b = text.buffer();

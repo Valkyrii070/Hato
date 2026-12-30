@@ -63,6 +63,10 @@ The Hato window, built with GTK4 and libadwaita on top of the engine in
 - Drafts started on another device appear in the Drafts mailbox and open in
   the compose window with their attached files.
 - Bcc. Replies go to the Reply-To address when the sender set one.
+- Bold, italic and underline for selected text, with the buttons or Ctrl+B,
+  I and U. A formatted message is sent with a plain-text version alongside.
+- Archive, Move to Trash and Move to Folder show an Undo button for a few
+  seconds. Undo works until the next check has carried the change out.
 
 ![Reply window](screenshots/reply.png)
 
@@ -97,13 +101,14 @@ and are queued for the server, so they work offline.
 
 ## What is not built yet
 
-- Formatting when writing: messages are sent as plain text.
+- More formatting when writing: lists, links, colours, pictures. Formatting
+  is not kept when a message is saved as a draft or waits in the Outbox.
 - Files attached to a draft are not kept when the draft is saved here.
-- Undo for archive, delete and send.
+- Undo for sending.
 - Selecting several conversations at once.
 - Changing the signature when you switch the From account in a message
   already open.
-- Printing, and keyboard shortcuts beyond Ctrl+comma for Preferences.
+- Printing, and keyboard shortcuts beyond Ctrl+comma, Ctrl+B, I and U.
 
 ## What has and has not been tested
 
@@ -126,6 +131,8 @@ clicks and typing:
 - A draft placed on the test server as if written on a phone: it was listed,
   opened with its attachment, and sent. Mark All as Read and New Folder were
   run from the menu.
+- Archive then Undo brought the message back, and a bold message arrived
+  at the test server with both its formatted and plain versions.
 - With 1200 extra messages on the test server: the newest thousand came in,
   Load Older Mail brought in the rest, and deleting from the Trash asked
   first.
