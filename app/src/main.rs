@@ -2406,7 +2406,6 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         s.set_enable_html5_local_storage(false);
         s.set_enable_page_cache(false);
         s.set_enable_dns_prefetching(false);
-        s.set_enable_hyperlink_auditing(false);
         s.set_enable_webgl(false);
         s.set_enable_webaudio(false);
         s.set_enable_media(false);

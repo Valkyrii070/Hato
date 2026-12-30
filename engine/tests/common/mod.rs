@@ -48,6 +48,11 @@ pub struct Server {
     pub vanished_uids: Vec<u32>,
     /// How many times a client has asked for message data.
     pub uid_fetches: u32,
+    /// How many times a client has signed out properly.
+    pub logouts: u32,
+    /// When set, searches that name a character set are refused, as strict
+    /// servers do for text beyond plain ASCII.
+    pub refuse_charset_search: bool,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
     /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
@@ -364,6 +369,8 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 .map(|m| m.uid.to_string())
                 .collect();
             out.extend(format!("* SEARCH {}\r\n{tag} OK search done\r\n", uids.join(" ")).bytes());
+        } else if upper.starts_with("UID SEARCH CHARSET") && state.lock().unwrap().refuse_charset_search {
+            out.extend(format!("{tag} BAD [BADCHARSET] cannot search that text\r\n").bytes());
         } else if upper.starts_with("UID SEARCH") {
             let query = rest[10..].trim();
             let s = state.lock().unwrap();
@@ -643,6 +650,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             }
             out.extend(format!("{tag} OK idle done\r\n").bytes());
         } else if upper.starts_with("LOGOUT") {
+            state.lock().unwrap().logouts += 1;
             out.extend(format!("* BYE bye\r\n{tag} OK done\r\n").bytes());
             let _ = wr.write_all(&out).await;
             return;
@@ -667,6 +675,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_qresync: false,
         vanished_uids: Vec::new(),
         uid_fetches: 0,
+        logouts: 0,
+        refuse_charset_search: false,
         changedsince_fetches: 0,
         qresync_fetches: 0,
         full_body_fetches: 0,
