@@ -50,7 +50,7 @@ if ! cargo build --release >>"$LOG" 2>&1; then
   exit 1
 fi
 say "RESULT: build ok"
-HATO="$WORK/target/release/hato"
+HATO="$WORK/target/release/hato-cli"
 
 echo
 echo "The engine works on this computer. Next: try it with iCloud."

@@ -1,0 +1,116 @@
+/* Hato: a tinted window, white cards, pills. Colours follow the system
+   accent and light or dark style. */
+
+window.hato {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.10);
+}
+
+window.hato headerbar {
+  background: none;
+  box-shadow: none;
+  border: none;
+}
+
+window.hato overlay-split-view > widget,
+window.hato navigation-split-view > widget,
+window.hato toolbarview,
+window.hato scrolledwindow,
+window.hato viewport {
+  background: none;
+  box-shadow: none;
+  border: none;
+}
+
+/* Sidebar */
+.hato-sidebar {
+  background-color: alpha(@view_bg_color, 0.55);
+}
+.hato-brand {
+  font-weight: 800;
+  font-size: 1.15em;
+}
+button.hato-new {
+  border-radius: 16px;
+  padding: 10px 16px;
+  font-weight: 700;
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.22);
+}
+.hato-nav {
+  background: none;
+}
+.hato-nav row {
+  border-radius: 12px;
+  margin: 1px 8px;
+  padding: 6px 10px;
+}
+.hato-nav row:selected {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.26);
+  color: @window_fg_color;
+  font-weight: 700;
+}
+.hato-section {
+  font-size: 0.85em;
+  font-weight: 700;
+  opacity: 0.7;
+  margin: 12px 18px 4px 18px;
+}
+.hato-count {
+  font-size: 0.9em;
+  opacity: 0.75;
+}
+
+/* Message list */
+.hato-search {
+  border-radius: 20px;
+  min-height: 38px;
+  background-color: @view_bg_color;
+}
+.hato-list {
+  background: none;
+}
+.hato-list row {
+  border-radius: 18px;
+  margin: 2px 8px;
+  padding: 12px 14px 12px 10px;
+}
+.hato-list row:selected {
+  background-color: @view_bg_color;
+  color: @window_fg_color;
+  box-shadow: 0 1px 3px alpha(black, 0.08);
+}
+.hato-sender {
+  font-weight: 700;
+}
+.hato-sender.read {
+  font-weight: 500;
+}
+.hato-dim {
+  opacity: 0.7;
+}
+.hato-time {
+  font-size: 0.9em;
+  opacity: 0.7;
+}
+.hato-dot {
+  background-color: @accent_bg_color;
+  border-radius: 99px;
+  min-width: 9px;
+  min-height: 9px;
+}
+.hato-star {
+  color: #e66100;
+}
+
+/* Reading pane */
+.hato-reader {
+  background-color: @view_bg_color;
+  border-radius: 24px;
+  padding: 28px 32px;
+}
+.hato-subject {
+  font-size: 1.7em;
+  font-weight: 800;
+}
+.hato-body {
+  font-size: 1.05em;
+}

@@ -83,34 +83,34 @@ offers the iCloud step.
 2. Add the account, with your full iCloud Mail address as the user name.
    Sending needs the full address, so use it from the start.
 
-       ./target/release/hato add icloud imap.mail.me.com you@icloud.com
+       ./target/release/hato-cli add icloud imap.mail.me.com you@icloud.com
 
 3. Sync. Type the app-specific password when asked; nothing is shown as you type.
 
-       ./target/release/hato sync icloud
-       ./target/release/hato list icloud
-       ./target/release/hato show icloud <number from the list>
-       ./target/release/hato show icloud <number> --offline
+       ./target/release/hato-cli sync icloud
+       ./target/release/hato-cli list icloud
+       ./target/release/hato-cli show icloud <number from the list>
+       ./target/release/hato-cli show icloud <number> --offline
 
 The local store is `~/.local/share/hato/hato.db`. Delete that file to start over.
 
 To browse:
 
-    ./target/release/hato inbox                 # all accounts in one list
-    ./target/release/hato threads               # grouped into conversations
-    ./target/release/hato search cabin weekend
+    ./target/release/hato-cli inbox                 # all accounts in one list
+    ./target/release/hato-cli threads               # grouped into conversations
+    ./target/release/hato-cli search cabin weekend
 
 To act on mail and send:
 
-    ./target/release/hato read icloud <number>
-    ./target/release/hato flag icloud <number>
-    ./target/release/hato archive icloud <number>
-    ./target/release/hato delete icloud <number>
-    ./target/release/hato archive icloud <number> --later   # offline; sent at next sync
+    ./target/release/hato-cli read icloud <number>
+    ./target/release/hato-cli flag icloud <number>
+    ./target/release/hato-cli archive icloud <number>
+    ./target/release/hato-cli delete icloud <number>
+    ./target/release/hato-cli archive icloud <number> --later   # offline; sent at next sync
 
-    ./target/release/hato smtp icloud smtp.mail.me.com you@icloud.com --display "Your Name"
-    echo "Thanks, see you then." | ./target/release/hato reply icloud <number>
-    echo "Hello" | ./target/release/hato send icloud someone@example.com --subject "Hi"
+    ./target/release/hato-cli smtp icloud smtp.mail.me.com you@icloud.com --display "Your Name"
+    echo "Thanks, see you then." | ./target/release/hato-cli reply icloud <number>
+    echo "Hello" | ./target/release/hato-cli send icloud someone@example.com --subject "Hi"
 
 Each of these asks for the app-specific password again; storing it in the
 GNOME keyring comes with the app.
@@ -120,7 +120,7 @@ GNOME keyring comes with the app.
 - `src/store.rs`: the local SQLite store.
 - `src/imap.rs`: sign-in, sync, body download, flags, archive and delete.
 - `src/send.rs`: sending over SMTP and saving the copy in Sent.
-- `src/bin/hato.rs`: the command-line test tool.
+- `src/bin/hato.rs`: the command-line test tool, built as `hato-cli`.
 - `tests/common/`: the built-in IMAP and SMTP test servers.
 - `tests/sync.rs`, `tests/actions.rs`, `tests/library.rs`, `tests/offline.rs`:
   end-to-end tests.

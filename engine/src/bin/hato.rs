@@ -316,7 +316,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         _ => {
             eprintln!(
-                "hato add <name> <host> <user> [--port N] [--local-test]\n\
+                "hato-cli add <name> <host> <user> [--port N] [--local-test]\n\
                  hato smtp <name> <host> <from-address> [--port N] [--tls] [--display \"Name\"]\n\
                  hato sync [name]\nhato list <name> [--limit N]\n\
                  hato inbox [--limit N]\nhato threads [name] [--limit N]\nhato search <words>\n\
@@ -336,7 +336,7 @@ async fn run(args: Vec<String>) -> Result<()> {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = run(args).await {
-        eprintln!("hato: {e}");
+        eprintln!("hato-cli: {e}");
         std::process::exit(1);
     }
 }

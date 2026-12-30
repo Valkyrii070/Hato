@@ -63,6 +63,8 @@ pub struct MessageSummary {
     pub account: String,
     /// Messages that share this key belong to one conversation.
     pub thread_key: String,
+    /// The first words of the message text, once it has been downloaded.
+    pub preview: String,
 }
 
 /// A group of messages that reply to one another, as one row in the list.
@@ -152,7 +154,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 ";
 
 const SUMMARY: &str = "SELECT m.uid, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged,
-  m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key
+  m.size, m.raw IS NOT NULL, m.message_id, a.name, m.thread_key, substr(COALESCE(m.body_text, ''), 1, 240)
   FROM message m JOIN mailbox b ON b.id = m.mailbox_id JOIN account a ON a.id = b.account_id";
 
 impl Store {
@@ -348,6 +350,16 @@ impl Store {
             params![account.id, kind, uid, value],
         )?;
         Ok(())
+    }
+
+    /// Total unread across every account's inbox.
+    pub fn unread_total(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message m JOIN mailbox b ON b.id = m.mailbox_id
+             WHERE b.name='INBOX' AND m.seen=0",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// How many queued actions are waiting for the next sync.
@@ -683,6 +695,11 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
         message_id: r.get(9)?,
         account: r.get(10)?,
         thread_key: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        preview: r
+            .get::<_, String>(12)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
     })
 }
 
@@ -723,4 +740,49 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
 
 pub(crate) fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Sample mail for trying the app without an account or a connection.
+#[cfg(feature = "demo")]
+impl Store {
+    /// Fills an empty store with two made-up accounts and a few messages,
+    /// dated so the newest arrived a few minutes before `now` (Unix time).
+    pub fn fill_with_demo_mail(&self, now: i64) -> Result<()> {
+        if !self.accounts()?.is_empty() {
+            return Ok(());
+        }
+        let day = 86_400;
+        let base = now - 10 * 3600 - 20 * 60;
+        let icloud = self.add_account("iCloud", "imap.example.test", 993, "you@example.test", Security::Tls)?;
+        let gmail = self.add_account("Gmail", "imap.example.test", 993, "you@example.test", Security::Tls)?;
+        let a = self.mailbox_id(icloud.id, "INBOX")?;
+        let b = self.mailbox_id(gmail.id, "INBOX")?;
+        #[allow(clippy::type_complexity)]
+        let mail: [(i64, u32, &str, &str, &str, i64, bool, bool, Option<&str>, &str); 8] = [
+            (a, 1, "Cabin weekend, final plan", "Ingrid Solheim", "ingrid@example.test", base + 9 * 3600 + 42 * 60, false, true, None,
+             "Hi all,\n\nThe cabin is booked from Friday to Sunday. Check-in is at 4, and the host leaves the key in the lockbox by the side door.\n\nMateo is bringing the food for Saturday. Priya, could you bring the board games? If you can bring firewood, that would be great.\n\nSee you Friday,\nIngrid"),
+            (a, 2, "Re: Cabin weekend, final plan", "Priya Nair", "priya@example.test", base + 10 * 3600 + 5 * 60, false, false, Some("m1@example.test"),
+             "I can bring the board games, and I have room for one more in the car if anyone needs a ride."),
+            (a, 3, "Re: Build fails on the new runner", "Mateo Rivera", "mateo@example.test", base + 8 * 3600 + 15 * 60, false, false, None,
+             "Found it. The cache key was stale, so the runner kept restoring last week's dependencies. I have pushed a fix; could you re-run the pipeline when you get a moment?"),
+            (b, 1, "Your hold is ready for pickup", "City Library", "library@example.test", base + 7 * 3600, true, false, None,
+             "The book you asked for is waiting at the front desk. We will keep it for you until next Friday."),
+            (a, 4, "Lunch next week?", "Jonas Weber", "jonas@example.test", base - 4 * day + 16 * 3600, true, false, None,
+             "I am in town Wednesday through Friday. Does Thursday at noon work for you?"),
+            (b, 2, "Minutes from Tuesday", "Harbour Cycling Club", "club@example.test", base - 3 * day + 19 * 3600, true, false, None,
+             "Thanks to everyone who came. The spring ride calendar is attached, and we still need two volunteers for the March repair day."),
+            (b, 3, "Receipt for your order", "Corner Bookshop", "orders@example.test", base - 5 * day + 11 * 3600, true, false, None,
+             "Thank you for your order. It will be ready to collect from Thursday."),
+            (a, 5, "Photos from the hike", "Priya Nair", "priya@example.test", base - 6 * day + 20 * 3600, true, true, None,
+             "Finally sorted through them. The one from the ridge came out better than I expected."),
+        ];
+        for (mailbox, uid, subject, name, addr, date, seen, flagged, reply_to, body) in mail {
+            let id = format!("m{uid}@{}", if mailbox == a { "example.test" } else { "example.org" });
+            let thread = reply_to.map(|s| s.to_string()).unwrap_or_else(|| id.clone());
+            self.insert_message(mailbox, uid, subject, name, addr, date, seen, flagged, body.len() as u32, Some(&id), &thread)?;
+            self.save_body(mailbox, uid, body, None, body.as_bytes())?;
+            self.mark_synced(mailbox, base + 10 * 3600)?;
+        }
+        Ok(())
+    }
 }

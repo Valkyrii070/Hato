@@ -17,8 +17,12 @@ thiserror = "2"
 rpassword = "8"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
 
+[features]
+# Sample mail for trying the app without an account.
+demo = []
+
 [[bin]]
-name = "hato"
+name = "hato-cli"
 path = "src/bin/hato.rs"
 
 [dev-dependencies]

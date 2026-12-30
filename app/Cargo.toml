@@ -1,0 +1,11 @@
+[package]
+name = "hato"
+version = "0.1.0"
+edition = "2021"
+description = "Hato: mail for GNOME"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+hato-engine = { path = "../engine", features = ["demo"] }
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }

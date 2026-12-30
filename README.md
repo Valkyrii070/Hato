@@ -10,7 +10,11 @@ its own Rust mail engine.
   searches offline, groups mail into conversations, and can mark read, flag,
   archive, delete and send. All of it is tested against built-in test servers,
   not yet against a real mail server. See `engine/README.md`.
-- The GTK app is not started yet.
+- `app/`: the GTK4 and libadwaita window. It browses, searches and triages
+  mail from the engine's store. Writing mail and syncing from inside the app
+  are not built yet. Try it with `cargo run -- --demo`. See `app/README.md`.
+
+![Hato main window](app/screenshots/main-light.png)
 
 ## Licence
 
