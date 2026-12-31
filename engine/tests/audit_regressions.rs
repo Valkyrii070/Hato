@@ -1044,4 +1044,49 @@ async fn calendar_rsvp_sends_itip_reply_as_multipart_alternative() {
     assert_eq!(roundtrip.attendee_status.as_deref(), Some("ACCEPTED"));
 }
 
+#[tokio::test]
+async fn vip_senders_and_today_smart_mailbox_queries() {
+    let (imap, _server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    let all = store.all_inboxes(20).unwrap();
+    assert!(!all.is_empty());
+    let sender = all[0].from_addr.clone();
+    let sender_upper = sender.to_ascii_uppercase();
+
+    // Initially no VIPs.
+    assert!(store.vips().unwrap().is_empty());
+    assert!(!store.is_vip(&sender).unwrap());
+    assert_eq!(store.vip_unread_total().unwrap(), 0);
+    assert!(store.vip_inboxes(20).unwrap().is_empty());
+
+    // Pin the sender (case-insensitive check) and verify VIP mailbox & unread counts.
+    store.add_vip(&sender_upper, &all[0].from_name).unwrap();
+    assert!(store.is_vip(&sender).unwrap());
+    assert_eq!(store.vips().unwrap().len(), 1);
+    let vip_msgs = store.vip_inboxes(20).unwrap();
+    assert!(!vip_msgs.is_empty());
+    assert!(vip_msgs.iter().all(|m| m.from_addr.eq_ignore_ascii_case(&sender)));
+    assert_eq!(store.vip_unread_total().unwrap(), vip_msgs.iter().filter(|m| !m.seen).count() as u32);
+
+    // Today query filters by unix timestamp cutoff.
+    let newest = all.iter().map(|m| m.date).max().unwrap();
+    let today_msgs = store.today_inboxes(newest, 20).unwrap();
+    assert!(!today_msgs.is_empty());
+    assert!(today_msgs.iter().all(|m| m.date >= newest));
+    assert_eq!(
+        store.today_unread_total(newest).unwrap(),
+        today_msgs.iter().filter(|m| !m.seen).count() as u32
+    );
+    assert!(store.today_inboxes(newest + 1, 20).unwrap().is_empty());
+
+    // Removing VIP clears membership cleanly.
+    store.remove_vip(&sender).unwrap();
+    assert!(!store.is_vip(&sender).unwrap());
+    assert!(store.vip_inboxes(20).unwrap().is_empty());
+}
+
+
 

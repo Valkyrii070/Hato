@@ -2,7 +2,7 @@
 //! folder CRUD actions, and multi-select bulk operations.
 
 use crate::{
-    account_dot, clock, msg_key, plain, who, worker, Group, ListFilter, MsgKey, Ui, View,
+    account_dot, clock, msg_key, plain, today_start_unix, who, worker, Group, ListFilter, MsgKey, Ui, View,
 };
 use adw::prelude::*;
 use gtk::{glib, pango};
@@ -78,6 +78,12 @@ impl Ui {
         let view = self.view.borrow().clone();
         let searching = !search.trim().is_empty();
         let limit = self.list_limit.get().max(1000);
+        let today_since = today_start_unix();
+        let vip_addrs = if view == View::Vips && searching {
+            self.store.vip_addresses().unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let mut all = if searching {
             self.store.search(&search, 300)
         } else {
@@ -90,6 +96,8 @@ impl Ui {
                     Ok(Some(a)) => self.store.inbox(&a, limit),
                     _ => Ok(Vec::new()),
                 },
+                View::Vips => self.store.vip_inboxes(limit),
+                View::Today => self.store.today_inboxes(today_since, limit),
                 View::Unread => self.store.unread_inboxes(limit),
                 View::Flagged => self.store.flagged_inboxes(limit),
                 _ => self.store.all_inboxes(limit),
@@ -115,6 +123,8 @@ impl Ui {
         let wanted = all.into_iter().filter(|m| match &view {
             // A search from the inboxes looks in every folder.
             View::AllInboxes => searching || m.folder == "INBOX",
+            View::Vips => m.folder == "INBOX" && (!searching || vip_addrs.contains(&m.from_addr.to_ascii_lowercase())),
+            View::Today => m.folder == "INBOX" && m.date >= today_since,
             View::Unread => !m.seen && m.folder == "INBOX",
             View::Flagged => m.flagged && m.folder == "INBOX",
             View::Account(name) => &m.account == name && (searching || m.folder == "INBOX"),
@@ -176,6 +186,7 @@ impl Ui {
         now: &glib::DateTime,
         sent_folders: &HashMap<String, String>,
         show_acct_dot: bool,
+        is_vip: bool,
     ) -> gtk::Box {
         let dot = gtk::Box::builder()
             .valign(gtk::Align::Center)
@@ -206,6 +217,15 @@ impl Ui {
             .build();
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         top.append(&sender);
+        if is_vip && !from_me {
+            let vip = gtk::Label::builder()
+                .label("VIP")
+                .valign(gtk::Align::Center)
+                .tooltip_text("VIP sender")
+                .css_classes(["hato-vip-badge"])
+                .build();
+            top.append(&vip);
+        }
         if g.count > 1 {
             let count = gtk::Label::builder()
                 .label(g.count.to_string())
@@ -400,10 +420,14 @@ impl Ui {
             self.selected.borrow_mut().retain(|k| present.contains(k));
         }
         let sent_folders = self.sent_folders_map();
-        let show_acct_dot = matches!(&*self.view.borrow(), View::AllInboxes | View::Unread | View::Flagged)
-            && self.store.accounts().map(|a| a.len() > 1).unwrap_or(false);
+        let vip_addrs = self.store.vip_addresses().unwrap_or_default();
+        let show_acct_dot = matches!(
+            &*self.view.borrow(),
+            View::AllInboxes | View::Vips | View::Today | View::Unread | View::Flagged
+        ) && self.store.accounts().map(|a| a.len() > 1).unwrap_or(false);
         for (m, g) in messages.iter().zip(&groups) {
-            self.list.append(&self.row(m, *g, &now, &sent_folders, show_acct_dot));
+            let is_vip = !m.from_addr.is_empty() && vip_addrs.contains(&m.from_addr.to_ascii_lowercase());
+            self.list.append(&self.row(m, *g, &now, &sent_folders, show_acct_dot, is_vip));
         }
         let keep = self.current.borrow().as_ref().and_then(|c| {
             messages
@@ -678,6 +702,8 @@ impl Ui {
             is_mail_view && !matches!(&*self.view.borrow(), View::Unread | View::Flagged),
         );
         let unread_total = self.store.unread_total().unwrap_or(0) as usize;
+        let vip_unread = self.store.vip_unread_total().unwrap_or(0) as usize;
+        let today_unread = self.store.today_unread_total(today_start_unix()).unwrap_or(0) as usize;
         let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
         let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
         let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0) + self.drafts_elsewhere().len();
@@ -692,6 +718,8 @@ impl Ui {
         for (view, label) in self.nav_counts.borrow().iter() {
             let n = match view {
                 View::AllInboxes | View::Unread => unread_total,
+                View::Vips => vip_unread,
+                View::Today => today_unread,
                 View::Flagged => flagged_total,
                 View::Drafts => drafts,
                 View::Outbox => waiting,
@@ -707,6 +735,8 @@ impl Ui {
         let view = self.view.borrow().clone();
         let title = match &view {
             View::AllInboxes => "All Inboxes".to_string(),
+            View::Vips => "VIPs".to_string(),
+            View::Today => "Today".to_string(),
             View::Unread => "Unread".to_string(),
             View::Flagged => "Flagged".to_string(),
             View::Drafts => "Drafts".to_string(),
@@ -758,26 +788,37 @@ impl Ui {
         self.nav.remove_all();
         let mut views: Vec<Option<View>> = Vec::new();
         let mut counts: Vec<(View, gtk::Label)> = Vec::new();
-        let mut add = |icon: &str, name: &str, view: View| {
+        fn add_section(nav: &gtk::ListBox, views: &mut Vec<Option<View>>, title: &str) {
+            let head = gtk::Label::builder().label(title).xalign(0.0).css_classes(["hato-section"]).build();
+            let row = gtk::ListBoxRow::builder().child(&head).selectable(false).activatable(false).build();
+            nav.append(&row);
+            views.push(None);
+        }
+        fn add_item(
+            nav: &gtk::ListBox,
+            views: &mut Vec<Option<View>>,
+            counts: &mut Vec<(View, gtk::Label)>,
+            icon: &str,
+            name: &str,
+            view: View,
+        ) {
             let (row, count) = nav_row(icon, name, 0);
-            self.nav.append(&row);
+            nav.append(&row);
             views.push(Some(view.clone()));
             counts.push((view, count));
-        };
-        add("mail-read-symbolic", "All Inboxes", View::AllInboxes);
-        add("mail-unread-symbolic", "Unread", View::Unread);
-        add("starred-symbolic", "Flagged", View::Flagged);
-        add("document-edit-symbolic", "Drafts", View::Drafts);
+        }
+        add_section(&self.nav, &mut views, "Favourites");
+        add_item(&self.nav, &mut views, &mut counts, "mail-read-symbolic", "All Inboxes", View::AllInboxes);
+        add_item(&self.nav, &mut views, &mut counts, "emblem-favorite-symbolic", "VIPs", View::Vips);
+        add_item(&self.nav, &mut views, &mut counts, "starred-symbolic", "Flagged", View::Flagged);
+        add_item(&self.nav, &mut views, &mut counts, "document-edit-symbolic", "Drafts", View::Drafts);
         // The Outbox shows only while something is waiting in it.
         if self.store.outbox_count().unwrap_or(0) > 0 || *self.view.borrow() == View::Outbox {
-            add("mail-send-symbolic", "Outbox", View::Outbox);
+            add_item(&self.nav, &mut views, &mut counts, "mail-send-symbolic", "Outbox", View::Outbox);
         }
         let accounts = self.store.accounts().unwrap_or_default();
         if !accounts.is_empty() {
-            let head = gtk::Label::builder().label("Accounts").xalign(0.0).css_classes(["hato-section"]).build();
-            let row = gtk::ListBoxRow::builder().child(&head).selectable(false).activatable(false).build();
-            self.nav.append(&row);
-            views.push(None);
+            add_section(&self.nav, &mut views, "Accounts");
         }
         for a in &accounts {
             let (row, count) = nav_row("avatar-default-symbolic", &a.name, 0);
@@ -803,13 +844,21 @@ impl Ui {
                 counts.push((view, count));
             }
         }
+        add_section(&self.nav, &mut views, "Smart Mailboxes");
+        add_item(&self.nav, &mut views, &mut counts, "x-office-calendar-symbolic", "Today", View::Today);
+        add_item(&self.nav, &mut views, &mut counts, "mail-unread-symbolic", "Unread", View::Unread);
+
+        let default_at = views
+            .iter()
+            .position(|v| v.as_ref() == Some(&View::AllInboxes))
+            .unwrap_or(0);
         let at = views
             .iter()
             .position(|v| v.as_ref() == Some(&*self.view.borrow()))
-            .unwrap_or(0);
-        if at == 0 {
-            *self.view.borrow_mut() = View::AllInboxes;
-        }
+            .unwrap_or_else(|| {
+                *self.view.borrow_mut() = View::AllInboxes;
+                default_at
+            });
         *self.nav_views.borrow_mut() = views;
         *self.nav_counts.borrow_mut() = counts;
         self.nav.select_row(self.nav.row_at_index(at as i32).as_ref());

@@ -515,4 +515,56 @@ impl Store {
             .collect())
     }
 
+    // ----- VIP senders -----
+
+    /// Pins a sender address as a VIP (case-insensitive).
+    pub fn add_vip(&self, address: &str, name: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        if addr.is_empty() {
+            return Ok(());
+        }
+        let name = name.trim();
+        self.conn.execute(
+            "INSERT INTO vip (address, name) VALUES (?1, ?2)
+             ON CONFLICT(address) DO UPDATE SET name = CASE WHEN excluded.name != '' THEN excluded.name ELSE vip.name END",
+            params![addr, name],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a sender address from VIPs.
+    pub fn remove_vip(&self, address: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        self.conn.execute("DELETE FROM vip WHERE address=?1", params![addr])?;
+        Ok(())
+    }
+
+    /// True when the sender address is pinned as a VIP.
+    pub fn is_vip(&self, address: &str) -> Result<bool> {
+        let addr = address.trim().to_ascii_lowercase();
+        if addr.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM vip WHERE address=?1", params![addr], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// All pinned VIP senders, ordered by display name then address.
+    pub fn vips(&self) -> Result<Vec<super::Vip>> {
+        let mut st = self.conn.prepare(
+            "SELECT address, name FROM vip ORDER BY CASE WHEN name != '' THEN lower(name) ELSE address END",
+        )?;
+        let rows = st.query_map([], |r| Ok(super::Vip { address: r.get(0)?, name: r.get(1)? }))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Fast lookup set of lowercased VIP sender email addresses.
+    pub fn vip_addresses(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT address FROM vip")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?)
+    }
 }

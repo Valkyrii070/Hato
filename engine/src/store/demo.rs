@@ -74,6 +74,7 @@ impl Store {
             }
             self.mark_synced(mailbox, base + 10 * 3600)?;
         }
+        self.add_vip("ingrid@example.test", "Ingrid Solheim")?;
         Ok(())
     }
 }
