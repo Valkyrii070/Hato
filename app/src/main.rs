@@ -180,10 +180,12 @@ pub(crate) struct Ui {
     select_bar: gtk::ActionBar,
     select_count: gtk::Label,
     select_actions: gtk::Box,
+    /// Monotonic token counter for pending sends and print operations.
+    next_token: Cell<u64>,
     /// Pending Undo-Send flush hooks so closing Hato saves them to Outbox.
-    pending_sends: RefCell<Vec<Rc<dyn Fn()>>>,
-    /// Offscreen WebView kept alive while a PrintOperation runs.
-    print_web: RefCell<Option<webkit::WebView>>,
+    pending_sends: RefCell<HashMap<u64, Rc<dyn Fn()>>>,
+    /// Offscreen WebViews kept alive while PrintOperations run.
+    print_webs: RefCell<HashMap<u64, webkit::WebView>>,
 
     nav: gtk::ListBox,
     nav_views: RefCell<Vec<Option<View>>>,
@@ -490,13 +492,25 @@ impl Ui {
         self.toasts.add_toast(toast);
     }
 
-    pub(crate) fn register_pending_send(&self, flush: Rc<dyn Fn()>) {
-        self.pending_sends.borrow_mut().push(flush);
+    fn take_token(&self) -> u64 {
+        let token = self.next_token.get().wrapping_add(1);
+        self.next_token.set(token);
+        token
+    }
+
+    pub(crate) fn register_pending_send(&self, flush: Rc<dyn Fn()>) -> u64 {
+        let token = self.take_token();
+        self.pending_sends.borrow_mut().insert(token, flush);
+        token
+    }
+
+    pub(crate) fn unregister_pending_send(&self, token: u64) {
+        self.pending_sends.borrow_mut().remove(&token);
     }
 
     fn flush_pending_sends(&self) {
         let pending = std::mem::take(&mut *self.pending_sends.borrow_mut());
-        for flush in pending {
+        for (_, flush) in pending {
             flush();
         }
     }
@@ -1271,9 +1285,25 @@ impl Ui {
             match keep {
                 Some(i) => self.list.select_row(self.list.row_at_index(i as i32).as_ref()),
                 None => {
-                    *self.current.borrow_mut() = None;
-                    self.thread.borrow_mut().clear();
-                    self.show_current();
+                    // Keep the open message in the reading pane if it still exists in the
+                    // store (for example, after opening an unread message in the Unread view
+                    // or unflagging in Flagged); only clear when the message was actually
+                    // removed, moved, or closed.
+                    let still_exists = self.current.borrow().as_ref().is_some_and(|c| {
+                        self.store
+                            .account(&c.account)
+                            .ok()
+                            .flatten()
+                            .and_then(|a| self.store.message_in(&a, &c.folder, c.uid).ok().flatten())
+                            .is_some()
+                    });
+                    if still_exists {
+                        self.list.unselect_all();
+                    } else {
+                        *self.current.borrow_mut() = None;
+                        self.thread.borrow_mut().clear();
+                        self.show_current();
+                    }
                 }
             }
         }
@@ -2269,6 +2299,14 @@ impl Ui {
         }
         thread.sort_by_key(|t| t.date);
         let unread: Vec<MessageSummary> = thread.iter().filter(|t| !t.seen).cloned().collect();
+        if !unread.is_empty() {
+            for t in &unread {
+                ui.act_on(t, Action::SetSeen { uid: t.uid, seen: true });
+            }
+            for t in &mut thread {
+                t.seen = true;
+            }
+        }
         // Open at the newest message of the conversation.
         *ui.thread_base.borrow_mut() = m.folder.clone();
         let shown = thread.last().cloned().unwrap_or(m);
@@ -2277,15 +2315,6 @@ impl Ui {
         ui.show_current();
         ui.split.set_show_content(true);
         if !unread.is_empty() {
-            for t in &unread {
-                ui.act_on(t, Action::SetSeen { uid: t.uid, seen: true });
-            }
-            for t in ui.thread.borrow_mut().iter_mut() {
-                t.seen = true;
-            }
-            if let Some(c) = ui.current.borrow_mut().as_mut() {
-                c.seen = true;
-            }
             // Rebuild the list once GTK has finished handling the click:
             // removing the clicked row from inside its own signal is unsafe.
             let ui = ui.clone();
@@ -2460,7 +2489,12 @@ impl Ui {
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.flagged = flagged;
         }
-        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid && t.folder == m.folder) {
+        for t in self
+            .thread
+            .borrow_mut()
+            .iter_mut()
+            .filter(|t| t.uid == m.uid && t.folder == m.folder && t.account == m.account)
+        {
             t.flagged = flagged;
         }
         self.set_flag_icon(flagged);
@@ -2477,7 +2511,12 @@ impl Ui {
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.seen = seen;
         }
-        for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid && t.folder == m.folder) {
+        for t in self
+            .thread
+            .borrow_mut()
+            .iter_mut()
+            .filter(|t| t.uid == m.uid && t.folder == m.folder && t.account == m.account)
+        {
             t.seen = seen;
         }
         let in_junk = self
@@ -2539,7 +2578,10 @@ impl Ui {
         if thread.len() <= 1 {
             return;
         }
-        let Some(pos) = thread.iter().position(|t| t.uid == cur.uid && t.folder == cur.folder) else {
+        let Some(pos) = thread
+            .iter()
+            .position(|t| t.uid == cur.uid && t.folder == cur.folder && t.account == cur.account)
+        else {
             return;
         };
         let next = pos as isize + delta;
@@ -2835,8 +2877,11 @@ impl Ui {
     /// using an isolated offscreen WebKitGTK PrintOperation.
     fn print_current(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
-        let body = self.body_of(&m);
-        let html = printable_page(&m, body.as_ref(), self.pictures_allowed.get());
+        let Some(body) = self.body_of(&m) else {
+            self.toast("Wait for the message to finish downloading before printing");
+            return;
+        };
+        let html = printable_page(&m, Some(&body), self.pictures_allowed.get());
 
         let print_session = webkit::NetworkSession::new_ephemeral();
         let print_web = webkit::WebView::builder().network_session(&print_session).build();
@@ -2866,6 +2911,7 @@ impl Ui {
             true
         });
 
+        let token = self.take_token();
         let ui = self.clone();
         let started = Rc::new(Cell::new(false));
         print_web.connect_load_changed(move |view, event| {
@@ -2876,22 +2922,22 @@ impl Ui {
             {
                 let ui = ui.clone();
                 op.connect_finished(move |_| {
-                    *ui.print_web.borrow_mut() = None;
+                    ui.print_webs.borrow_mut().remove(&token);
                 });
             }
             {
                 let ui = ui.clone();
                 op.connect_failed(move |_, err| {
-                    *ui.print_web.borrow_mut() = None;
+                    ui.print_webs.borrow_mut().remove(&token);
                     ui.toast(&format!("Could not print: {}", err.message()));
                 });
             }
             if op.run_dialog(Some(&ui.window)) == webkit::PrintOperationResponse::Cancel {
-                *ui.print_web.borrow_mut() = None;
+                ui.print_webs.borrow_mut().remove(&token);
             }
         });
 
-        *self.print_web.borrow_mut() = Some(print_web.clone());
+        self.print_webs.borrow_mut().insert(token, print_web.clone());
         print_web.load_html(&html, None);
     }
 
@@ -3583,8 +3629,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         select_bar,
         select_count,
         select_actions,
-        pending_sends: RefCell::new(Vec::new()),
-        print_web: RefCell::new(None),
+        next_token: Cell::new(0),
+        pending_sends: RefCell::new(HashMap::new()),
+        print_webs: RefCell::new(HashMap::new()),
         nav: nav.clone(),
         nav_views: RefCell::new(Vec::new()),
         nav_counts: RefCell::new(Vec::new()),
@@ -3794,7 +3841,20 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     starter(&reply, compose::Start::Reply);
     starter(&reply_all, compose::Start::ReplyAll);
     starter(&forward, compose::Start::Forward);
-    starter(&quick_reply_expand, compose::Start::Reply);
+    {
+        let ui = ui.clone();
+        quick_reply_expand.connect_clicked(move |_| {
+            if let Some(m) = ui.current.borrow().clone() {
+                let draft_text = ui.quick_reply.text().to_string();
+                ui.quick_reply.set_text("");
+                if draft_text.trim().is_empty() {
+                    compose::open(&ui, compose::Start::Reply(m));
+                } else {
+                    compose::open(&ui, compose::Start::ReplyWithText(m, draft_text));
+                }
+            }
+        });
+    }
     {
         let ui = ui.clone();
         quick_reply.connect_activate(move |_| ui.submit_quick_reply());
@@ -3944,9 +4004,38 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             compose::open(ui, compose::Start::Forward(m));
         }
     });
-    add_action("archive", |ui| ui.remove_current(true));
-    add_action("junk", |ui| ui.junk_current());
-    add_action("toggle-unread", |ui| ui.toggle_unread());
+    add_action("archive", |ui| {
+        if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+            ui.bulk_act(BulkAction::Archive, false);
+        } else {
+            ui.remove_current(true);
+        }
+    });
+    add_action("junk", |ui| {
+        if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+            ui.bulk_act(BulkAction::Junk, false);
+        } else {
+            ui.junk_current();
+        }
+    });
+    add_action("toggle-unread", |ui| {
+        if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+            let sel = ui.selected.borrow();
+            let any_unread = ui
+                .messages
+                .borrow()
+                .iter()
+                .zip(ui.groups.borrow().iter())
+                .any(|(m, g)| sel.contains(&msg_key(m)) && g.unread);
+            drop(sel);
+            ui.bulk_act(
+                if any_unread { BulkAction::MarkRead } else { BulkAction::MarkUnread },
+                false,
+            );
+        } else {
+            ui.toggle_unread();
+        }
+    });
     add_action("prev-in-thread", |ui| ui.step_thread(-1));
     add_action("next-in-thread", |ui| ui.step_thread(1));
     {
@@ -3969,7 +4058,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     app.set_accels_for_action("win.prev-in-thread", &["<Alt>Up"]);
     app.set_accels_for_action("win.next-in-thread", &["<Alt>Down"]);
 
-    // Escape exits multi-select mode, or clears an active search query.
+    // Escape exits multi-select mode, clears an active quick-reply, or clears an active search query.
     {
         let keys = gtk::EventControllerKey::new();
         let ui = ui.clone();
@@ -3977,6 +4066,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             if key == gdk::Key::Escape {
                 if ui.select_mode.get() {
                     ui.set_select_mode(false);
+                    return glib::Propagation::Stop;
+                }
+                if ui.quick_reply.has_focus() && !ui.quick_reply.text().is_empty() {
+                    ui.quick_reply.set_text("");
                     return glib::Propagation::Stop;
                 }
                 if !ui.search_entry.text().is_empty() {

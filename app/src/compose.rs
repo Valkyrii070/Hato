@@ -63,9 +63,27 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut depth = [0usize; 3];
     let mut span_start = [0usize; 3];
+    let mut auto_trailing_nl = false;
     let bytes = html.as_bytes();
     let mut i = 0;
-    let mut skip_style_or_script: Option<&str> = None;
+    let mut skip_block: Option<&str> = None;
+
+    let find_gt = |start: usize| -> Option<usize> {
+        let mut k = start + 1;
+        let mut quote: Option<u8> = None;
+        while k < bytes.len() {
+            let b = bytes[k];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => return Some(k),
+                None => {}
+            }
+            k += 1;
+        }
+        None
+    };
 
     let push_char = |text: &mut String, char_pos: &mut usize, c: char| {
         text.push(c);
@@ -73,12 +91,26 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
     };
 
     while i < bytes.len() {
+        if let Some(end_tag) = skip_block {
+            let needle = format!("</{end_tag}");
+            if let Some(rel) = html[i..].to_ascii_lowercase().find(&needle) {
+                let close_start = i + rel;
+                i = html[close_start..].find('>').map(|p| close_start + p + 1).unwrap_or(bytes.len());
+                skip_block = None;
+                continue;
+            }
+            break;
+        }
         if bytes[i] == b'<' {
-            let Some(rel_end) = html[i..].find('>') else {
+            if bytes[i..].starts_with(b"<!--") {
+                i = html[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+                continue;
+            }
+            let Some(gt) = find_gt(i) else {
                 break;
             };
-            let raw_tag = &html[i + 1..i + rel_end];
-            i += rel_end + 1;
+            let raw_tag = &html[i + 1..gt];
+            i = gt + 1;
             let trimmed = raw_tag.trim();
             let closing = trimmed.starts_with('/');
             let name = trimmed
@@ -88,15 +120,26 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            if let Some(end_tag) = skip_style_or_script {
-                if closing && name == end_tag {
-                    skip_style_or_script = None;
+            if !closing {
+                match name.as_str() {
+                    "style" => {
+                        skip_block = Some("style");
+                        continue;
+                    }
+                    "script" => {
+                        skip_block = Some("script");
+                        continue;
+                    }
+                    "head" => {
+                        skip_block = Some("head");
+                        continue;
+                    }
+                    "title" => {
+                        skip_block = Some("title");
+                        continue;
+                    }
+                    _ => {}
                 }
-                continue;
-            }
-            if !closing && (name == "style" || name == "script") {
-                skip_style_or_script = Some(if name == "style" { "style" } else { "script" });
-                continue;
             }
 
             let tag_idx = match name.as_str() {
@@ -121,6 +164,7 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
                 }
             } else if name == "br" {
                 push_char(&mut text, &mut char_pos, '\n');
+                auto_trailing_nl = false;
                 // `buffer_to_html` emits `<br>\n`; skip one trailing newline so round-trips match.
                 if i < bytes.len() && bytes[i] == b'\r' {
                     i += 1;
@@ -131,11 +175,8 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
             } else if closing && matches!(name.as_str(), "p" | "div" | "li") && !text.is_empty() && !text.ends_with('\n')
             {
                 push_char(&mut text, &mut char_pos, '\n');
+                auto_trailing_nl = true;
             }
-            continue;
-        }
-        if skip_style_or_script.is_some() {
-            i += 1;
             continue;
         }
         if bytes[i] == b'&' {
@@ -149,10 +190,15 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
                         "quot" => Some('"'),
                         "#39" | "apos" => Some('\''),
                         "nbsp" => Some(' '),
+                        s if s.starts_with("#x") || s.starts_with("#X") => {
+                            u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                        }
+                        s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
                         _ => None,
                     };
                     if let Some(c) = decoded {
                         push_char(&mut text, &mut char_pos, c);
+                        auto_trailing_nl = false;
                         i += semi + 1;
                         continue;
                     }
@@ -163,6 +209,7 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
         i += ch.len_utf8();
         if ch != '\r' {
             push_char(&mut text, &mut char_pos, ch);
+            auto_trailing_nl = false;
         }
     }
     for k in 0..3 {
@@ -170,8 +217,8 @@ fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
             spans.push((span_start[k], char_pos, k));
         }
     }
-    // Trim a single trailing newline produced by a closing root `</div>`.
-    if text.ends_with('\n') && !html.trim_end().ends_with("<br>") && !html.trim_end().ends_with("<br/>") {
+    // Trim a single synthetic trailing newline produced by a closing root `</div>` / `</p>`.
+    if auto_trailing_nl && text.ends_with('\n') {
         let new_len = text.len() - 1;
         text.truncate(new_len);
         let max_chars = char_pos.saturating_sub(1);
@@ -232,6 +279,8 @@ fn signature_replacement(text: &str, old_sig: &str, new_sig: &str) -> Option<(us
 pub enum Start {
     New,
     Reply(MessageSummary),
+    /// A reply opened from the inline quick-reply bar with already-typed text.
+    ReplyWithText(MessageSummary, String),
     ReplyAll(MessageSummary),
     Forward(MessageSummary),
     /// A draft, with any files that came with it from another device.
@@ -576,10 +625,14 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             cursor_at_top = true;
             "New Message"
         }
-        Start::Reply(m) | Start::ReplyAll(m) => {
+        Start::Reply(m) | Start::ReplyWithText(m, _) | Start::ReplyAll(m) => {
             let body = ui.body_of(m);
+            let prefill = match &start {
+                Start::ReplyWithText(_, text) => text.as_str(),
+                _ => "",
+            };
             let quote = format!(
-                "{}{}",
+                "{prefill}{}{}",
                 signature_block(ui, &m.account),
                 quoted(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
             );
@@ -600,7 +653,13 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             in_reply_to = out.in_reply_to;
             pick_account(&m.account);
             text.buffer().set_text(&quote);
-            cursor_at_top = true;
+            if prefill.is_empty() {
+                cursor_at_top = true;
+            } else {
+                let end_prefill = text.buffer().iter_at_offset(prefill.chars().count() as i32);
+                text.buffer().place_cursor(&end_prefill);
+                unsaved = true;
+            }
             "Reply"
         }
         Start::Forward(m) => {
@@ -642,8 +701,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             bcc.set_text(&d.bcc);
             origin = d.origin_id.clone();
             *attached.borrow_mut() = files.clone();
-            // A draft from another device exists nowhere here yet.
-            unsaved = d.id == 0 && !files.is_empty();
+            // Any draft not yet stored locally (from another device, or reopened after Undo Send / error)
+            // must prompt before discarding on close.
+            unsaved = d.id == 0;
             draft_id.set(d.id);
             pick_account(&d.account);
             to.set_text(&d.to);
@@ -1429,7 +1489,7 @@ fn schedule_delayed_send(
     let payload = Rc::new(RefCell::new(Some((acct, password, out, as_draft))));
 
     // If Hato closes while the Undo window is still open, save to Outbox so nothing is lost.
-    {
+    let send_token = {
         let settled = settled.clone();
         let payload = payload.clone();
         let ui_shutdown = ui.clone();
@@ -1439,8 +1499,8 @@ fn schedule_delayed_send(
                     let _ = queue_offline_outbox(&ui_shutdown, &acct.name, &out, &as_draft, draft_id, outbox_id);
                 }
             }
-        }));
-    }
+        }))
+    };
 
     let title = payload
         .borrow()
@@ -1458,6 +1518,7 @@ fn schedule_delayed_send(
         let ui = ui.clone();
         toast.connect_button_clicked(move |_| {
             if !settled.replace(true) {
+                ui.unregister_pending_send(send_token);
                 if let Some((acct, _, out, as_draft)) = payload.borrow_mut().take() {
                     reopen_message(&ui, outbox_id, &acct.name, out, as_draft);
                 }
@@ -1470,6 +1531,7 @@ fn schedule_delayed_send(
         let ui = ui.clone();
         toast.connect_dismissed(move |_| {
             if !settled.replace(true) {
+                ui.unregister_pending_send(send_token);
                 if let Some((acct, password, out, as_draft)) = payload.borrow_mut().take() {
                     dispatch_send_background(ui.clone(), acct, password, out, as_draft, draft_id, outbox_id);
                 }
@@ -1602,6 +1664,17 @@ mod tests {
         assert!(spans.contains(&(6, 17, 0)), "bold span missing: {spans:?}");
         assert!(spans.contains(&(13, 17, 1)), "italic span missing: {spans:?}");
         assert!(spans.contains(&(18, 23, 2)), "underline span missing: {spans:?}");
+    }
+
+    #[test]
+    fn parse_simple_html_handles_utf8_blocks_comments_quoted_attrs_entities_and_trailing_newlines() {
+        let html = "<!doctype html><html><head><title>Hidden Title</title>\
+            <style>/* café 日本語 */ body { color: #000; }</style>\
+            <script>var s = '€';</script></head>\
+            <body><!-- secret comment -->\
+            <div title=\"a > b\">Hi &#x1F44B; &#65;<br></div></body></html>";
+        let (text, _spans) = parse_simple_html(html);
+        assert_eq!(text, "Hi 👋 A\n");
     }
 
     #[test]

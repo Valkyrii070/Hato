@@ -2424,6 +2424,23 @@ fn html_to_plain(html: &str) -> String {
         }
     };
 
+    let find_gt = |start: usize| -> Option<usize> {
+        let mut k = start + 1;
+        let mut quote: Option<u8> = None;
+        while k < bytes.len() {
+            let b = bytes[k];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => return Some(k),
+                None => {}
+            }
+            k += 1;
+        }
+        None
+    };
+
     while i < bytes.len() {
         if let Some(end_tag) = skip_until {
             let needle = format!("</{end_tag}");
@@ -2440,8 +2457,7 @@ fn html_to_plain(html: &str) -> String {
                 i = html[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
                 continue;
             }
-            let close_gt = html[i + 1..].find('>').map(|p| i + 1 + p);
-            let Some(gt) = close_gt else { break };
+            let Some(gt) = find_gt(i) else { break };
             let raw_tag = html[i + 1..gt].trim();
             let (closing, name_part) = match raw_tag.strip_prefix('/') {
                 Some(rest) => (true, rest.trim_start()),
@@ -2609,5 +2625,13 @@ mod tests {
             <a href=\"https://example.test\">See &amp; join</a></body></html>";
         let preview = html_to_plain(html).split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(preview, "Winter rides are open Three new Sunday routes start in January. See & join");
+    }
+
+    #[test]
+    fn html_to_plain_respects_quoted_gt_in_attributes_and_utf8_style() {
+        let html = "<style>/* café */ a { color: red; }</style>\
+            <a title=\"x > y\" href=\"https://example.test\">Click</a><p>Done</p>";
+        let preview = html_to_plain(html).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(preview, "Click Done");
     }
 }
