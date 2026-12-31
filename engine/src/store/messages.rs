@@ -290,6 +290,25 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Inbox messages from pinned VIP senders across every account, newest first.
+    pub fn vip_inboxes(&self, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE b.name='INBOX' AND lower(m.from_addr) IN (SELECT address FROM vip)
+             ORDER BY m.date DESC, m.uid DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Inbox messages dated on or after `since_unix` across every account, newest first.
+    pub fn today_inboxes(&self, since_unix: i64, limit: u32) -> Result<Vec<MessageSummary>> {
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE b.name='INBOX' AND m.date >= ?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![since_unix, limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// One message from the local copy of the inbox.
     pub fn message(&self, account: &Account, uid: u32) -> Result<Option<MessageSummary>> {
         self.message_in(account, "INBOX", uid)

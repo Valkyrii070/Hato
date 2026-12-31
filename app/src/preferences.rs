@@ -216,6 +216,49 @@ pub fn open_preferences(ui: &Rc<Ui>) {
         });
     }
     accounts.add(&add);
+    let vips_group = adw::PreferencesGroup::builder()
+        .title("VIP Senders")
+        .description("Messages from VIPs appear in the VIPs mailbox. Add or remove VIPs from any message's More menu.")
+        .build();
+    let vips = ui.store.vips().unwrap_or_default();
+    if vips.is_empty() {
+        vips_group.add(
+            &adw::ActionRow::builder()
+                .title("No VIP senders yet")
+                .subtitle("Open a message and choose Add to VIPs from the More menu")
+                .build(),
+        );
+    } else {
+        for vip in vips {
+            let title = if vip.name.is_empty() { &vip.address } else { &vip.name };
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(title))
+                .subtitle(glib::markup_escape_text(&vip.address))
+                .build();
+            let remove = gtk::Button::builder()
+                .label("Remove")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let ui = ui.clone();
+            let addr = vip.address.clone();
+            let row2 = row.clone();
+            remove.connect_clicked(move |_| {
+                if let Err(e) = ui.store.remove_vip(&addr) {
+                    ui.toast(&e.to_string());
+                    return;
+                }
+                row2.set_visible(false);
+                ui.refresh();
+                ui.show_current();
+                ui.toast("Removed from VIPs");
+            });
+            row.add_suffix(&remove);
+            vips_group.add(&row);
+        }
+    }
+    page.add(&vips_group);
+
     page.add(&accounts);
 
     dialog.add(&page);

@@ -897,56 +897,107 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             glib::Propagation::Stop
         });
     }
-    {
-        let window = window.clone();
+    let add_files: Rc<dyn Fn(Vec<gio::File>)> = {
         let attached = attached.clone();
         let rebuild_chips = rebuild_chips.clone();
         let toasts = toasts.clone();
-        attach.connect_clicked(move |_| {
-            let dialog = gtk::FileDialog::builder().title("Attach Files").modal(true).build();
-            let attached = attached.clone();
-            let rebuild_chips = rebuild_chips.clone();
-            let toasts = toasts.clone();
-            dialog.open_multiple(Some(&window), gio::Cancellable::NONE, move |result| {
-                let Ok(files) = result else { return };
-                for i in 0..files.n_items() {
-                    let Some(file) = files.item(i).and_downcast::<gio::File>() else { continue };
-                    let name = file
-                        .basename()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "attachment".into());
-                    let total: usize = attached.borrow().iter().map(|a| a.data.len()).sum();
-                    if let Ok(info) = file.query_info("standard::size", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
-                        let size = info.size();
-                        if size >= 0 && (size as u64).saturating_add(total as u64) > MAX_ATTACHED_BYTES as u64 {
-                            toasts.add_toast(adw::Toast::new(&format!(
-                                "{name} was not attached: files can add up to 25 MB"
-                            )));
-                            continue;
-                        }
-                    }
-                    let data = match file.load_contents(gio::Cancellable::NONE) {
-                        Ok((data, _)) => data.to_vec(),
-                        Err(e) => {
-                            toasts.add_toast(adw::Toast::new(&format!("{name} could not be read: {}", e.message())));
-                            continue;
-                        }
-                    };
-                    if total.saturating_add(data.len()) > MAX_ATTACHED_BYTES {
+        Rc::new(move |files: Vec<gio::File>| {
+            let mut added_any = false;
+            for file in files {
+                let name = file
+                    .basename()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "attachment".into());
+                if file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+                    == gio::FileType::Directory
+                {
+                    toasts.add_toast(adw::Toast::new(&format!("{name} is a folder and cannot be attached")));
+                    continue;
+                }
+                let total: usize = attached.borrow().iter().map(|a| a.data.len()).sum();
+                if let Ok(info) =
+                    file.query_info("standard::size", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+                {
+                    let size = info.size();
+                    if size >= 0 && (size as u64).saturating_add(total as u64) > MAX_ATTACHED_BYTES as u64 {
                         toasts.add_toast(adw::Toast::new(&format!(
                             "{name} was not attached: files can add up to 25 MB"
                         )));
                         continue;
                     }
-                    let (kind, _) = gio::content_type_guess(Some(name.as_str()), &data[..]);
-                    let mime = gio::content_type_get_mime_type(&kind)
-                        .map(|m| m.to_string())
-                        .unwrap_or_else(|| "application/octet-stream".into());
-                    attached.borrow_mut().push(Attachment { name, mime, data });
                 }
+                let data = match file.load_contents(gio::Cancellable::NONE) {
+                    Ok((data, _)) => data.to_vec(),
+                    Err(e) => {
+                        toasts.add_toast(adw::Toast::new(&format!("{name} could not be read: {}", e.message())));
+                        continue;
+                    }
+                };
+                if total.saturating_add(data.len()) > MAX_ATTACHED_BYTES {
+                    toasts.add_toast(adw::Toast::new(&format!(
+                        "{name} was not attached: files can add up to 25 MB"
+                    )));
+                    continue;
+                }
+                let (kind, _) = gio::content_type_guess(Some(name.as_str()), &data[..]);
+                let mime = gio::content_type_get_mime_type(&kind)
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                attached.borrow_mut().push(Attachment { name, mime, data });
+                added_any = true;
+            }
+            if added_any {
                 rebuild_chips();
+            }
+        })
+    };
+    {
+        let window = window.clone();
+        let add_files = add_files.clone();
+        attach.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder().title("Attach Files").modal(true).build();
+            let add_files = add_files.clone();
+            dialog.open_multiple(Some(&window), gio::Cancellable::NONE, move |result| {
+                let Ok(list) = result else { return };
+                let files: Vec<gio::File> = (0..list.n_items())
+                    .filter_map(|i| list.item(i).and_downcast::<gio::File>())
+                    .collect();
+                add_files(files);
             });
         });
+    }
+    {
+        // Support dragging files from GNOME Files onto the compose window.
+        let drop_target = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::COPY);
+        {
+            let body = body.clone();
+            drop_target.connect_enter(move |_, _, _| {
+                body.add_css_class("hato-drop-active");
+                gtk::gdk::DragAction::COPY
+            });
+        }
+        {
+            let body = body.clone();
+            drop_target.connect_leave(move |_| {
+                body.remove_css_class("hato-drop-active");
+            });
+        }
+        {
+            let body = body.clone();
+            let add_files = add_files.clone();
+            drop_target.connect_drop(move |_, value, _, _| {
+                body.remove_css_class("hato-drop-active");
+                if let Ok(list) = value.get::<gtk::gdk::FileList>() {
+                    let files = list.files();
+                    if !files.is_empty() {
+                        add_files(files);
+                        return true;
+                    }
+                }
+                false
+            });
+        }
+        body.add_controller(drop_target);
     }
     {
         let ui = ui.clone();

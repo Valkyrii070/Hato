@@ -37,6 +37,8 @@ const APP_ID: &str = "io.github.valkyrii070.Hato";
 #[derive(Clone, PartialEq)]
 pub(crate) enum View {
     AllInboxes,
+    Vips,
+    Today,
     Unread,
     Flagged,
     Drafts,
@@ -228,6 +230,17 @@ pub(crate) fn db_path() -> PathBuf {
 
 pub(crate) fn unix_now() -> i64 {
     glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0)
+}
+
+/// Start of today (`00:00:00`) in the user's local timezone as a Unix timestamp.
+pub(crate) fn today_start_unix() -> i64 {
+    glib::DateTime::now_local()
+        .ok()
+        .and_then(|now| {
+            glib::DateTime::from_local(now.year(), now.month(), now.day_of_month(), 0, 0, 0.0).ok()
+        })
+        .map(|midnight| midnight.to_unix())
+        .unwrap_or_else(|| unix_now().saturating_sub(86_400))
 }
 
 pub(crate) fn clock(ts: i64, now: &glib::DateTime) -> String {
@@ -1316,6 +1329,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             ui.toggle_unread();
         }
     });
+    add_action("toggle-vip", |ui| ui.toggle_vip());
     add_action("prev-in-thread", |ui| ui.step_thread(-1));
     add_action("next-in-thread", |ui| ui.step_thread(1));
     {

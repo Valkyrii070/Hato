@@ -209,6 +209,26 @@ impl Store {
         )?)
     }
 
+    /// Unread inbox messages from pinned VIP senders across every account.
+    pub fn vip_unread_total(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message m JOIN mailbox b ON b.id = m.mailbox_id
+             WHERE b.name='INBOX' AND m.seen=0 AND lower(m.from_addr) IN (SELECT address FROM vip)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Unread inbox messages dated on or after `since_unix` across every account.
+    pub fn today_unread_total(&self, since_unix: i64) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message m JOIN mailbox b ON b.id = m.mailbox_id
+             WHERE b.name='INBOX' AND m.seen=0 AND m.date >= ?1",
+            params![since_unix],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Unread inbox message count per account name.
     pub fn account_unread_counts(&self) -> Result<std::collections::HashMap<String, u32>> {
         let mut st = self.conn.prepare(

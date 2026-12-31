@@ -32,5 +32,5 @@ pub use parts::{attachment_data, attachments, html_with_inline_images, recipient
 pub use send::{flush_outbox, send_message, Attachment, OutboxReport, Outgoing, SendReport};
 pub use store::{
     Account, Action, Contact, Conversation, Draft, Folder, MessageBody, MessageSummary, OutboxItem, RemoteAttachment,
-    Role, Security, Smtp, SmtpSecurity, Store,
+    Role, Security, Smtp, SmtpSecurity, Store, Vip,
 };

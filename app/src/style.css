@@ -425,3 +425,24 @@ button.hato-invite-btn:hover {
   opacity: 0.8;
 }
 
+/* VIP sender badge & Compose drag-and-drop highlight */
+.hato-vip-badge {
+  background-color: alpha(#e5a50a, 0.18);
+  color: #b57b00;
+  border-radius: 99px;
+  padding: 0 6px;
+  font-size: 0.72em;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+list.hato-list row:selected .hato-vip-badge {
+  background-color: alpha(@accent_fg_color, 0.24);
+  color: @accent_fg_color;
+}
+.hato-drop-active {
+  outline: 2px dashed @accent_bg_color;
+  outline-offset: -4px;
+  border-radius: 16px;
+}
+
+

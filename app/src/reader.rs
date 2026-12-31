@@ -157,7 +157,8 @@ impl Ui {
             .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
             .as_deref()
             == Some(self.thread_base.borrow().as_str());
-        self.update_read_menu(m.seen, in_junk);
+        let is_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
+        self.update_read_menu(m.seen, in_junk, is_vip, who(&m));
         self.pictures_allowed.set(self.settings.borrow().remote_images);
 
         let body = self.body_of(&m);
@@ -257,12 +258,20 @@ impl Ui {
         self.msg_star.set_visible(flagged);
     }
 
-    pub(crate) fn update_read_menu(&self, seen: bool, in_junk: bool) {
+    pub(crate) fn update_read_menu(&self, seen: bool, in_junk: bool, is_vip: bool, sender: &str) {
         self.read_menu.remove_all();
         self.read_menu.append(
             Some(if seen { "Mark as Unread" } else { "Mark as Read" }),
             Some("win.toggle-unread"),
         );
+        if !sender.trim().is_empty() {
+            let vip_label = if is_vip {
+                format!("Remove {sender} from VIPs")
+            } else {
+                format!("Add {sender} to VIPs")
+            };
+            self.read_menu.append(Some(&vip_label), Some("win.toggle-vip"));
+        }
         self.read_menu.append(
             Some(if in_junk { "Not Junk — Move to Inbox" } else { "Mark as Junk" }),
             Some("win.junk"),
@@ -544,8 +553,43 @@ impl Ui {
             .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
             .as_deref()
             == Some(self.thread_base.borrow().as_str());
-        self.update_read_menu(seen, in_junk);
+        let is_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
+        self.update_read_menu(seen, in_junk, is_vip, who(&m));
         self.refresh();
+    }
+
+    /// Pins or unpins the current message's sender as a VIP.
+    pub(crate) fn toggle_vip(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        if m.from_addr.trim().is_empty() {
+            return;
+        }
+        let was_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
+        let res = if was_vip {
+            self.store.remove_vip(&m.from_addr)
+        } else {
+            self.store.add_vip(&m.from_addr, &m.from_name)
+        };
+        if let Err(e) = res {
+            self.toast(&e.to_string());
+            return;
+        }
+        let is_vip = !was_vip;
+        let in_junk = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
+            .as_deref()
+            == Some(self.thread_base.borrow().as_str());
+        self.update_read_menu(m.seen, in_junk, is_vip, who(&m));
+        self.refresh();
+        self.toast(&if is_vip {
+            format!("Added {} to VIPs", who(&m))
+        } else {
+            format!("Removed {} from VIPs", who(&m))
+        });
     }
 
     /// Moves the open conversation to Junk, or back to Inbox if already in Junk.

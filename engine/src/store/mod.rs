@@ -137,6 +137,13 @@ pub struct Contact {
     pub address: String,
 }
 
+/// A pinned VIP sender whose mail is highlighted and surfaced in the VIPs mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vip {
+    pub address: String,
+    pub name: String,
+}
+
 /// A message waiting in the outbox to be sent.
 #[derive(Debug, Clone)]
 pub struct OutboxItem {
@@ -362,6 +369,10 @@ CREATE TABLE IF NOT EXISTS undo_stash (
 CREATE TABLE IF NOT EXISTS draft_gone (
   account TEXT NOT NULL,
   message_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vip (
+  address TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS message_by_id ON message(message_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
