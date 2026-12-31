@@ -198,11 +198,34 @@ impl Store {
 
     /// Puts a message in the outbox, to be sent when there is a connection.
     pub fn queue_outgoing(&self, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
+        self.queue_outgoing_at(account_name, out, now, None)
+    }
+
+    /// Puts a message in the outbox, optionally scheduled for a future Unix timestamp (`send_at`).
+    pub fn queue_outgoing_at(
+        &self,
+        account_name: &str,
+        out: &crate::send::Outgoing,
+        now: i64,
+        send_at: Option<i64>,
+    ) -> Result<i64> {
         self.in_transaction(|| {
             self.conn.execute(
-                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![account_name, out.to.join("\n"), out.cc.join("\n"), out.subject, out.body, out.in_reply_to, now, out.references.join("\n"), out.bcc.join("\n"), out.html],
+                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    account_name,
+                    out.to.join("\n"),
+                    out.cc.join("\n"),
+                    out.subject,
+                    out.body,
+                    out.in_reply_to,
+                    now,
+                    out.references.join("\n"),
+                    out.bcc.join("\n"),
+                    out.html,
+                    send_at,
+                ],
             )?;
             let id = self.conn.last_insert_rowid();
             for (i, a) in out.attachments.iter().enumerate() {
@@ -219,8 +242,13 @@ impl Store {
     /// attachments, clearing any previous refusal error.
     pub fn replace_outgoing(&self, id: i64, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
         self.in_transaction(|| {
+            let prev_send_at: Option<i64> = self
+                .conn
+                .query_row("SELECT send_at FROM outbox WHERE id=?1", params![id], |r| r.get(0))
+                .optional()?
+                .flatten();
             self.remove_outgoing(id)?;
-            self.queue_outgoing(account_name, out, now)
+            self.queue_outgoing_at(account_name, out, now, prev_send_at)
         })
     }
 
@@ -229,13 +257,23 @@ impl Store {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
+    /// How many outbox messages are ready to send right now (`send_at IS NULL OR send_at <= now`).
+    pub fn due_outbox_count(&self, now: i64) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE send_at IS NULL OR send_at <= ?1",
+            params![now],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Messages waiting to be sent, oldest first.
     pub fn outbox(&self) -> Result<Vec<OutboxItem>> {
         let lines = |s: String| -> Vec<String> {
             s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
         };
         let mut st = self.conn.prepare(
-            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error, COALESCE(refs, ''), COALESCE(bcc, ''), html
+            "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error,
+                    COALESCE(refs, ''), COALESCE(bcc, ''), html, send_at
              FROM outbox ORDER BY id",
         )?;
         let mut items = st
@@ -255,6 +293,7 @@ impl Store {
                         attachments: Vec::new(),
                     },
                     created: r.get(7)?,
+                    send_at: r.get(12)?,
                     error: r.get(8)?,
                 })
             })?
@@ -286,4 +325,85 @@ impl Store {
         Ok(())
     }
 
+    // ----- Remind Me follow-up reminders -----
+
+    /// Sets or updates a follow-up reminder for a message at `remind_at` (Unix time).
+    pub fn set_reminder(&self, account: &str, folder: &str, uid: u32, remind_at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reminder (account, folder, uid, remind_at, notified) VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT(account, folder, uid) DO UPDATE SET remind_at=excluded.remind_at, notified=0",
+            params![account, folder, uid, remind_at],
+        )?;
+        Ok(())
+    }
+
+    /// Clears any reminder set on a message.
+    pub fn clear_reminder(&self, account: &str, folder: &str, uid: u32) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM reminder WHERE account=?1 AND folder=?2 AND uid=?3",
+            params![account, folder, uid],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the scheduled `remind_at` Unix timestamp for a message, if any.
+    pub fn reminder_for(&self, account: &str, folder: &str, uid: u32) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT remind_at FROM reminder WHERE account=?1 AND folder=?2 AND uid=?3",
+                params![account, folder, uid],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Number of active reminders whose message is still in the store.
+    pub fn reminder_total(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM reminder r
+             JOIN account a ON a.name = r.account
+             JOIN mailbox b ON b.account_id = a.id AND b.name = r.folder
+             JOIN message m ON m.mailbox_id = b.id AND m.uid = r.uid",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Messages with an active reminder, soonest (or most overdue) first.
+    pub fn reminded_messages(&self, limit: u32) -> Result<Vec<(MessageSummary, i64)>> {
+        let mut st = self.conn.prepare(&format!(
+            "{} JOIN reminder r ON r.account = a.name AND r.folder = b.name AND r.uid = m.uid
+             ORDER BY r.remind_at ASC, m.date DESC LIMIT ?1",
+            super::SUMMARY.replace(
+                "COALESCE(m.has_attachments, 0)",
+                "COALESCE(m.has_attachments, 0), r.remind_at"
+            )
+        ))?;
+        let rows = st.query_map(params![limit], |r| Ok((super::row_to_summary(r)?, r.get::<_, i64>(16)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Marks any due unnotified reminders (`remind_at <= now`) as notified and
+    /// returns their messages so the app can fire desktop notifications once.
+    pub fn take_due_reminders(&self, now: i64) -> Result<Vec<MessageSummary>> {
+        self.in_transaction(|| {
+            let mut st = self.conn.prepare(&format!(
+                "{} JOIN reminder r ON r.account = a.name AND r.folder = b.name AND r.uid = m.uid
+                 WHERE r.notified = 0 AND r.remind_at <= ?1
+                 ORDER BY r.remind_at ASC",
+                super::SUMMARY
+            ))?;
+            let due: Vec<MessageSummary> = st
+                .query_map(params![now], super::row_to_summary)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for m in &due {
+                self.conn.execute(
+                    "UPDATE reminder SET notified = 1 WHERE account=?1 AND folder=?2 AND uid=?3",
+                    params![m.account, m.folder, m.uid],
+                )?;
+            }
+            Ok(due)
+        })
+    }
 }

@@ -291,6 +291,16 @@ window.hato scrolledwindow.hato-compose-card {
   background-color: @accent_bg_color;
   color: @accent_fg_color;
 }
+.hato-compose-footer menubutton.pill-btn > button {
+  background-color: @view_bg_color;
+  border-radius: 99px;
+  padding: 5px 14px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px alpha(black, 0.05);
+}
+.hato-compose-footer menubutton.pill-btn > button:hover {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
+}
 
 /* Badges, attachments and notes in the reading pane */
 .hato-thread-count {

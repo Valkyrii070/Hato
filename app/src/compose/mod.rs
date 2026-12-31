@@ -13,9 +13,9 @@ use format::{
     apply_quote_dimming, buffer_to_html, forwarded, load_html_into_buffer, quoted, signature_block,
     signature_replacement,
 };
-use send::{finish_sent, queue_offline_outbox, schedule_delayed_send};
+use send::{finish_sent, queue_offline_outbox, queue_scheduled_outbox, schedule_delayed_send};
 
-use crate::{human_size, worker, Ui, View};
+use crate::{format_schedule_time, human_size, schedule_presets, worker, Ui, View};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use hato_engine::{send_message, Attachment, Draft, MessageSummary, OutboxItem, Outgoing};
@@ -506,6 +506,21 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .tooltip_text("Bold, italic, and underline (Ctrl+B, I, U)")
         .css_classes(["pill-btn"])
         .build();
+    let send_later_list = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let send_later_pop = gtk::Popover::builder().child(&send_later_list).build();
+    let send_later = gtk::MenuButton::builder()
+        .label("Send later")
+        .tooltip_text("Schedule message for later delivery")
+        .popover(&send_later_pop)
+        .css_classes(["pill-btn"])
+        .build();
     let draft_status = gtk::Label::builder()
         .xalign(1.0)
         .hexpand(true)
@@ -590,6 +605,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     footer.append(&attach);
     footer.append(&format_toggle);
     footer.append(&formats);
+    footer.append(&send_later);
     footer.append(&draft_status);
 
     let body = gtk::Box::builder()
@@ -998,6 +1014,80 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             });
         }
         body.add_controller(drop_target);
+    }
+    {
+        let ui = ui.clone();
+        let window = window.clone();
+        let toasts = toasts.clone();
+        let accounts = accounts.clone();
+        let from = from.clone();
+        let build_outgoing = build_outgoing.clone();
+        let snapshot = snapshot.clone();
+        let finished = finished.clone();
+        let draft_id = draft_id.clone();
+        let outbox_id = outbox_id.clone();
+        let send_later_list = send_later_list.clone();
+        send_later_pop.connect_show(move |pop| {
+            while let Some(child) = send_later_list.first_child() {
+                send_later_list.remove(&child);
+            }
+            for (label, ts) in schedule_presets() {
+                let row_label = gtk::Label::builder().label(&label).xalign(0.0).build();
+                let btn = gtk::Button::builder()
+                    .child(&row_label)
+                    .css_classes(["flat"])
+                    .build();
+                let ui = ui.clone();
+                let window = window.clone();
+                let toasts = toasts.clone();
+                let accounts = accounts.clone();
+                let from = from.clone();
+                let build_outgoing = build_outgoing.clone();
+                let snapshot = snapshot.clone();
+                let finished = finished.clone();
+                let draft_id = draft_id.clone();
+                let outbox_id = outbox_id.clone();
+                let pop = pop.clone();
+                btn.connect_clicked(move |_| {
+                    pop.popdown();
+                    let note = |msg: &str| toasts.add_toast(adw::Toast::new(msg));
+                    let out = build_outgoing();
+                    if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
+                        note("Add at least one recipient");
+                        return;
+                    }
+                    let Some(account) = accounts.get(from.selected() as usize).cloned() else { return };
+                    if account.smtp.is_none() {
+                        note("Sending is not set up for this account yet");
+                        return;
+                    }
+                    if ui.db.is_none() {
+                        note("Sample mail cannot be scheduled");
+                        return;
+                    }
+                    let as_draft = snapshot();
+                    match queue_scheduled_outbox(
+                        &ui,
+                        &account.name,
+                        &out,
+                        &as_draft,
+                        draft_id.get(),
+                        outbox_id.get(),
+                        ts,
+                    ) {
+                        Ok(()) => {
+                            finished.set(true);
+                            window.close();
+                            ui.rebuild_nav();
+                            ui.refresh();
+                            ui.toast(&format!("Scheduled for {}", format_schedule_time(ts)));
+                        }
+                        Err(e) => note(&e.to_string()),
+                    }
+                });
+                send_later_list.append(&btn);
+            }
+        });
     }
     {
         let ui = ui.clone();

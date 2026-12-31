@@ -69,6 +69,18 @@ impl Store {
                      --hato-demo-cal--\r\n"
                 );
                 self.save_body(mailbox, uid, body, None, raw.as_bytes())?;
+            } else if mailbox == b && uid == 2 {
+                let raw = format!(
+                    "From: {name} <{addr}>\r\n\
+                     To: you@example.test\r\n\
+                     Subject: {subject}\r\n\
+                     Message-ID: <{id}>\r\n\
+                     List-Unsubscribe: <https://harbourcycling.example.test/unsubscribe>, <mailto:unsubscribe@harbourcycling.example.test?subject=unsubscribe>\r\n\
+                     List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                     Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                     {body}\r\n"
+                );
+                self.save_body(mailbox, uid, body, None, raw.as_bytes())?;
             } else {
                 self.save_body(mailbox, uid, body, None, body.as_bytes())?;
             }

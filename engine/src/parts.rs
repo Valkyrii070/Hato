@@ -260,9 +260,104 @@ pub fn split_addresses(text: &str) -> Vec<String> {
     out
 }
 
+/// Mailing-list unsubscribe links parsed from RFC 2369 `List-Unsubscribe`
+/// (and RFC 8058 `List-Unsubscribe-Post`) headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsubscribeInfo {
+    /// Preferred web unsubscribe URL (`https://` or `http://`).
+    pub web: Option<String>,
+    /// Optional `mailto:` unsubscribe URI.
+    pub mailto: Option<String>,
+    /// True when the sender advertised RFC 8058 `List-Unsubscribe=One-Click`.
+    pub one_click: bool,
+}
+
+/// Parses safe `List-Unsubscribe` URIs (`https:`, `http:`, `mailto:`) from a
+/// message's headers. Returns `None` when no valid unsubscribe URI is present.
+pub fn unsubscribe_info(raw: &[u8]) -> Option<UnsubscribeInfo> {
+    // Isolate the RFC 5322 header section (everything before the first blank line).
+    let head = std::str::from_utf8(raw)
+        .ok()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(raw));
+    let header_block = head
+        .split_once("\r\n\r\n")
+        .or_else(|| head.split_once("\n\n"))
+        .map(|(h, _)| h)
+        .unwrap_or(&head);
+
+    // Unfold RFC 5322 continuation lines (leading space or tab).
+    let mut headers: Vec<String> = Vec::new();
+    for line in header_block.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(prev) = headers.last_mut() {
+                prev.push(' ');
+                prev.push_str(line.trim());
+            }
+        } else {
+            headers.push(line.to_string());
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut one_click = false;
+    for h in &headers {
+        let Some((name, value)) = h.split_once(':') else { continue };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("List-Unsubscribe") {
+            let mut rest = value;
+            while let Some(open) = rest.find('<') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('>') else { break };
+                candidates.push(after[..close].to_string());
+                rest = &after[close + 1..];
+            }
+        } else if name.eq_ignore_ascii_case("List-Unsubscribe-Post")
+            && value.to_ascii_lowercase().contains("list-unsubscribe=one-click")
+        {
+            one_click = true;
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut info = UnsubscribeInfo::default();
+    for raw_uri in candidates {
+        let uri: String = raw_uri
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let lower = uri.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            // Prefer https:// over http://.
+            if info.web.as_ref().is_none_or(|w| !w.to_ascii_lowercase().starts_with("https://")) {
+                info.web = Some(uri);
+            }
+        } else if lower.starts_with("http://") && info.web.is_none() {
+            info.web = Some(uri);
+        } else if lower.starts_with("mailto:") && info.mailto.is_none() {
+            info.mailto = Some(uri);
+        }
+    }
+    info.one_click = one_click && info.web.as_ref().is_some_and(|w| w.to_ascii_lowercase().starts_with("https://"));
+    if info.web.is_some() || info.mailto.is_some() {
+        Some(info)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{html_with_inline_images, safe_name, split_addresses};
+    use super::{html_with_inline_images, safe_name, split_addresses, unsubscribe_info};
 
     #[test]
     fn attachment_names_cannot_leave_the_folder() {
@@ -298,5 +393,23 @@ mod tests {
                 "\"Smith, Jr., Bob\" <jr@example.com>",
             ]
         );
+    }
+
+    #[test]
+    fn unsubscribe_info_extracts_safe_https_and_mailto_and_ignores_unsafe_schemes() {
+        let raw = concat!(
+            "From: News <news@example.test>\r\n",
+            "Subject: Weekly\r\n",
+            "List-Unsubscribe: <javascript:alert(1)>, <mailto:unsub@example.test?subject=stop>, <https://example.test/unsub?id=42>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n",
+            "Hello\r\n",
+        );
+        let info = unsubscribe_info(raw.as_bytes()).expect("unsubscribe info");
+        assert_eq!(info.web.as_deref(), Some("https://example.test/unsub?id=42"));
+        assert_eq!(info.mailto.as_deref(), Some("mailto:unsub@example.test?subject=stop"));
+        assert!(info.one_click);
+
+        let evil = b"From: a@b\r\nList-Unsubscribe: <javascript:alert(1)>, <file:///etc/passwd>\r\n\r\nhi\r\n";
+        assert!(unsubscribe_info(evil).is_none());
     }
 }

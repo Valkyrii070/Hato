@@ -151,6 +151,8 @@ pub struct OutboxItem {
     pub account: String,
     pub message: crate::send::Outgoing,
     pub created: i64,
+    /// Optional scheduled Unix time for Send Later (`None` = send immediately).
+    pub send_at: Option<i64>,
     /// Why the server refused it, if it did.
     pub error: Option<String>,
 }
@@ -374,6 +376,14 @@ CREATE TABLE IF NOT EXISTS vip (
   address TEXT PRIMARY KEY,
   name TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS reminder (
+  account TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  uid INTEGER NOT NULL,
+  remind_at INTEGER NOT NULL,
+  notified INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, folder, uid)
+);
 CREATE INDEX IF NOT EXISTS message_by_id ON message(message_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
@@ -489,6 +499,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("draft", "html", "TEXT"),
         ("outbox", "bcc", "TEXT"),
         ("outbox", "html", "TEXT"),
+        ("outbox", "send_at", "INTEGER"),
         ("draft", "remote_id", "TEXT"),
         ("draft", "origin_id", "TEXT"),
         ("draft", "dirty", "INTEGER NOT NULL DEFAULT 1"),

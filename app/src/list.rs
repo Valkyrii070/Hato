@@ -84,6 +84,16 @@ impl Ui {
         } else {
             HashSet::new()
         };
+        let reminder_keys: HashSet<MsgKey> = if view == View::RemindMe && searching {
+            self.store
+                .reminded_messages(limit)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(m, _)| msg_key(&m))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut all = if searching {
             self.store.search(&search, 300)
         } else {
@@ -100,6 +110,10 @@ impl Ui {
                 View::Today => self.store.today_inboxes(today_since, limit),
                 View::Unread => self.store.unread_inboxes(limit),
                 View::Flagged => self.store.flagged_inboxes(limit),
+                View::RemindMe => self
+                    .store
+                    .reminded_messages(limit)
+                    .map(|rows| rows.into_iter().map(|(m, _)| m).collect()),
                 _ => self.store.all_inboxes(limit),
             }
         }
@@ -127,6 +141,7 @@ impl Ui {
             View::Today => m.folder == "INBOX" && m.date >= today_since,
             View::Unread => !m.seen && m.folder == "INBOX",
             View::Flagged => m.flagged && m.folder == "INBOX",
+            View::RemindMe => !searching || reminder_keys.contains(&msg_key(m)),
             View::Account(name) => &m.account == name && (searching || m.folder == "INBOX"),
             View::Folder(name, folder) => &m.account == name && &m.folder == folder,
             View::Drafts | View::Outbox => false,
@@ -324,9 +339,10 @@ impl Ui {
         let d = Draft {
             to: item.message.to.join(", "),
             subject: item.message.subject.clone(),
-            body: match &item.error {
-                Some(why) => format!("Not sent: {why}"),
-                None => "Waiting for a connection".to_string(),
+            body: match (&item.error, item.send_at) {
+                (Some(why), _) => format!("Not sent: {why}"),
+                (None, Some(ts)) => format!("Scheduled for {}", crate::format_schedule_time(ts)),
+                (None, None) => "Waiting for a connection".to_string(),
             },
             updated: item.created,
             ..Draft::default()
@@ -423,7 +439,7 @@ impl Ui {
         let vip_addrs = self.store.vip_addresses().unwrap_or_default();
         let show_acct_dot = matches!(
             &*self.view.borrow(),
-            View::AllInboxes | View::Vips | View::Today | View::Unread | View::Flagged
+            View::AllInboxes | View::Vips | View::Today | View::Unread | View::Flagged | View::RemindMe
         ) && self.store.accounts().map(|a| a.len() > 1).unwrap_or(false);
         for (m, g) in messages.iter().zip(&groups) {
             let is_vip = !m.from_addr.is_empty() && vip_addrs.contains(&m.from_addr.to_ascii_lowercase());
@@ -705,6 +721,7 @@ impl Ui {
         let vip_unread = self.store.vip_unread_total().unwrap_or(0) as usize;
         let today_unread = self.store.today_unread_total(today_start_unix()).unwrap_or(0) as usize;
         let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
+        let reminder_total = self.store.reminder_total().unwrap_or(0) as usize;
         let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
         let drafts = self.store.drafts().map(|d| d.len()).unwrap_or(0) + self.drafts_elsewhere().len();
         let waiting = self.store.outbox_count().unwrap_or(0) as usize;
@@ -721,6 +738,7 @@ impl Ui {
                 View::Vips => vip_unread,
                 View::Today => today_unread,
                 View::Flagged => flagged_total,
+                View::RemindMe => reminder_total,
                 View::Drafts => drafts,
                 View::Outbox => waiting,
                 View::Account(name) => unread_by_account.get(name).copied().unwrap_or(0) as usize,
@@ -739,6 +757,7 @@ impl Ui {
             View::Today => "Today".to_string(),
             View::Unread => "Unread".to_string(),
             View::Flagged => "Flagged".to_string(),
+            View::RemindMe => "Remind Me".to_string(),
             View::Drafts => "Drafts".to_string(),
             View::Outbox => "Outbox".to_string(),
             View::Account(name) => name.clone(),
@@ -768,6 +787,12 @@ impl Ui {
                 0 => "No drafts".to_string(),
                 1 => "1 draft".to_string(),
                 n => format!("{n} drafts"),
+            }
+        } else if view == View::RemindMe && self.search.borrow().trim().is_empty() {
+            match shown {
+                0 => "No reminders".to_string(),
+                1 => "1 reminder".to_string(),
+                n => format!("{n} reminders"),
             }
         } else if !self.search.borrow().trim().is_empty() {
             format!("{shown} found")
@@ -811,6 +836,7 @@ impl Ui {
         add_item(&self.nav, &mut views, &mut counts, "mail-read-symbolic", "All Inboxes", View::AllInboxes);
         add_item(&self.nav, &mut views, &mut counts, "emblem-favorite-symbolic", "VIPs", View::Vips);
         add_item(&self.nav, &mut views, &mut counts, "starred-symbolic", "Flagged", View::Flagged);
+        add_item(&self.nav, &mut views, &mut counts, "alarm-symbolic", "Remind Me", View::RemindMe);
         add_item(&self.nav, &mut views, &mut counts, "document-edit-symbolic", "Drafts", View::Drafts);
         // The Outbox shows only while something is waiting in it.
         if self.store.outbox_count().unwrap_or(0) > 0 || *self.view.borrow() == View::Outbox {
