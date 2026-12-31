@@ -76,6 +76,30 @@ pub(super) fn queue_offline_outbox(
     Ok(())
 }
 
+pub(super) fn queue_scheduled_outbox(
+    ui: &Rc<Ui>,
+    acct_name: &str,
+    out: &Outgoing,
+    as_draft: &Draft,
+    draft_id: i64,
+    outbox_id: i64,
+    send_at: i64,
+) -> hato_engine::Result<()> {
+    let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+    ui.store.queue_outgoing_at(acct_name, out, unix, Some(send_at))?;
+    if outbox_id != 0 {
+        let _ = ui.store.remove_outgoing(outbox_id);
+    }
+    let mut id = draft_id;
+    if id == 0 && as_draft.origin_id.is_some() {
+        id = ui.store.save_draft(as_draft, 0).unwrap_or(0);
+    }
+    if id != 0 {
+        let _ = ui.store.draft_sent(id);
+    }
+    Ok(())
+}
+
 fn reopen_message(ui: &Rc<Ui>, outbox_id: i64, acct_name: &str, out: Outgoing, as_draft: Draft) {
     if outbox_id != 0 {
         let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
@@ -86,6 +110,7 @@ fn reopen_message(ui: &Rc<Ui>, outbox_id: i64, acct_name: &str, out: Outgoing, a
                 account: acct_name.to_string(),
                 message: out,
                 created: unix,
+                send_at: None,
                 error: None,
             }),
         );

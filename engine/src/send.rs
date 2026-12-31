@@ -346,9 +346,17 @@ pub struct OutboxReport {
 /// left stays for next time and this returns without an error.
 pub async fn flush_outbox(store: &crate::store::Store, account: &Account, password: &str) -> Result<OutboxReport> {
     let mut report = OutboxReport::default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let items: Vec<_> = store.outbox()?.into_iter().filter(|i| i.account == account.name).collect();
     let mut offline = false;
     for item in items {
+        if item.send_at.is_some_and(|t| t > now) {
+            report.waiting += 1;
+            continue;
+        }
         if offline {
             report.waiting += 1;
             continue;

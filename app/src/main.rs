@@ -38,6 +38,7 @@ const APP_ID: &str = "io.github.valkyrii070.Hato";
 pub(crate) enum View {
     AllInboxes,
     Vips,
+    RemindMe,
     Today,
     Unread,
     Flagged,
@@ -189,6 +190,8 @@ pub(crate) struct Ui {
     pub(crate) meta: gtk::Label,
     pub(crate) msg_date: gtk::Label,
     pub(crate) invite_box: gtk::Box,
+    pub(crate) unsubscribe_bar: gtk::Box,
+    pub(crate) reminder_bar: gtk::Box,
     pub(crate) files: gtk::FlowBox,
     pub(crate) pictures_bar: gtk::Box,
     pub(crate) body_stack: gtk::Stack,
@@ -241,6 +244,59 @@ pub(crate) fn today_start_unix() -> i64 {
         })
         .map(|midnight| midnight.to_unix())
         .unwrap_or_else(|| unix_now().saturating_sub(86_400))
+}
+
+/// Quick future timestamps used by both Remind Me and Send Later pickers.
+pub(crate) fn schedule_presets() -> Vec<(String, i64)> {
+    let Ok(now) = glib::DateTime::now_local() else {
+        let base = unix_now();
+        return vec![
+            ("In 1 hour".into(), base + 3600),
+            ("Tomorrow morning".into(), base + 86_400),
+        ];
+    };
+    let mut out = Vec::new();
+    if let Ok(in_hour) = now.add_hours(1) {
+        out.push(("In 1 hour".into(), in_hour.to_unix()));
+    }
+    if now.hour() < 17 {
+        if let Ok(tonight) = glib::DateTime::from_local(now.year(), now.month(), now.day_of_month(), 18, 0, 0.0) {
+            out.push(("Tonight (6:00 PM)".into(), tonight.to_unix()));
+        }
+    }
+    if let Ok(tomorrow) = now.add_days(1) {
+        if let Ok(morning) =
+            glib::DateTime::from_local(tomorrow.year(), tomorrow.month(), tomorrow.day_of_month(), 9, 0, 0.0)
+        {
+            out.push(("Tomorrow morning (9:00 AM)".into(), morning.to_unix()));
+        }
+    }
+    // Next Monday at 9:00 AM (day_of_week: 1 = Monday .. 7 = Sunday).
+    let days_to_mon = 8 - now.day_of_week();
+    if let Ok(mon) = now.add_days(days_to_mon) {
+        if let Ok(next_mon) = glib::DateTime::from_local(mon.year(), mon.month(), mon.day_of_month(), 9, 0, 0.0) {
+            out.push(("Next Monday (9:00 AM)".into(), next_mon.to_unix()));
+        }
+    }
+    out
+}
+
+/// Formats a scheduled Unix timestamp in human-friendly form ("Today at 18:00", "Tomorrow at 09:00", etc.).
+pub(crate) fn format_schedule_time(ts: i64) -> String {
+    let Ok(t) = glib::DateTime::from_unix_local(ts) else { return String::new() };
+    let Ok(now) = glib::DateTime::now_local() else {
+        return t.format("%b %-e at %H:%M").map(|s| s.to_string()).unwrap_or_default();
+    };
+    let time = t.format("%H:%M").map(|s| s.to_string()).unwrap_or_default();
+    if t.year() == now.year() && t.day_of_year() == now.day_of_year() {
+        return format!("Today at {time}");
+    }
+    if let Ok(tomorrow) = now.add_days(1) {
+        if t.year() == tomorrow.year() && t.day_of_year() == tomorrow.day_of_year() {
+            return format!("Tomorrow at {time}");
+        }
+    }
+    t.format("%a, %b %-e at %H:%M").map(|s| s.to_string()).unwrap_or_default()
 }
 
 pub(crate) fn clock(ts: i64, now: &glib::DateTime) -> String {
@@ -750,6 +806,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .orientation(gtk::Orientation::Vertical)
         .visible(false)
         .build();
+    let unsubscribe_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .css_classes(["hato-note"])
+        .visible(false)
+        .build();
+    let reminder_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .css_classes(["hato-note"])
+        .visible(false)
+        .build();
 
     let message_card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -757,6 +825,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .css_classes(["hato-message-card"])
         .vexpand(true)
         .build();
+    message_card.append(&unsubscribe_bar);
+    message_card.append(&reminder_bar);
     message_card.append(&pictures_bar);
     message_card.append(&sender_row);
     message_card.append(&invite_box);
@@ -944,6 +1014,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         meta,
         msg_date,
         invite_box,
+        unsubscribe_bar,
+        reminder_bar,
         files,
         pictures_bar,
         body_stack,
@@ -1330,6 +1402,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         }
     });
     add_action("toggle-vip", |ui| ui.toggle_vip());
+    add_action("remind-me", |ui| ui.open_remind_me());
     add_action("prev-in-thread", |ui| ui.step_thread(-1));
     add_action("next-in-thread", |ui| ui.step_thread(1));
     {
@@ -1389,8 +1462,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         glib::timeout_add_seconds_local(30, move || {
+            ui.check_due_reminders();
+            let now = unix_now();
+            let due_send = ui.db.is_some() && ui.store.due_outbox_count(now).unwrap_or(0) > 0;
             let minutes = ui.settings.borrow().check_minutes as i64;
-            if minutes > 0 && unix_now() - ui.last_check.get() >= minutes * 60 {
+            if due_send || (minutes > 0 && now - ui.last_check.get() >= minutes * 60) {
                 ui.sync_with(false);
             }
             glib::ControlFlow::Continue

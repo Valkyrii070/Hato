@@ -1088,5 +1088,65 @@ async fn vip_senders_and_today_smart_mailbox_queries() {
     assert!(store.vip_inboxes(20).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn send_later_waits_until_scheduled_time_and_remind_me_triggers_once() {
+    let (imap, _server) = start().await;
+    let (smtp, sent) = start_smtp().await;
+    let store = Store::open_in_memory().unwrap();
+    account(&store, imap);
+    let a = store
+        .set_smtp("test", "127.0.0.1", smtp, SmtpSecurity::PlainLocalOnly, "you@icloud.com", "Alex")
+        .unwrap();
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    // 1. Send Later: future-scheduled outbox message stays queued on flush_outbox,
+    //    while a due scheduled message sends immediately.
+    let future = Outgoing {
+        to: vec!["sam@example.test".into()],
+        subject: "Tomorrow morning".into(),
+        body: "Scheduled for later".into(),
+        ..Outgoing::default()
+    };
+    let past = Outgoing {
+        to: vec!["sam@example.test".into()],
+        subject: "Due now".into(),
+        body: "Ready to go".into(),
+        ..Outgoing::default()
+    };
+    let future_at = i64::MAX / 2;
+    let future_id = store.queue_outgoing_at("test", &future, 100, Some(future_at)).unwrap();
+    let _past_id = store.queue_outgoing_at("test", &past, 100, Some(100)).unwrap();
+
+    assert_eq!(store.outbox_count().unwrap(), 2);
+    assert_eq!(store.due_outbox_count(200).unwrap(), 1);
+
+    let report = hato_engine::flush_outbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!((report.sent, report.waiting, report.refused), (1, 1, 0));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    let remaining = store.outbox().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, future_id);
+    assert_eq!(remaining[0].send_at, Some(future_at));
+
+    // 2. Remind Me: set, query, take_due_reminders triggers once, clear removes it.
+    let msgs = store.all_inboxes(10).unwrap();
+    let m = &msgs[0];
+    store.set_reminder(&m.account, &m.folder, m.uid, 500).unwrap();
+    assert_eq!(store.reminder_for(&m.account, &m.folder, m.uid).unwrap(), Some(500));
+    assert_eq!(store.reminder_total().unwrap(), 1);
+    assert_eq!(store.reminded_messages(10).unwrap().len(), 1);
+
+    assert!(store.take_due_reminders(499).unwrap().is_empty());
+    let due = store.take_due_reminders(500).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].uid, m.uid);
+    // Second poll must not double-notify.
+    assert!(store.take_due_reminders(600).unwrap().is_empty());
+
+    store.clear_reminder(&m.account, &m.folder, m.uid).unwrap();
+    assert_eq!(store.reminder_total().unwrap(), 0);
+}
+
+
 
 

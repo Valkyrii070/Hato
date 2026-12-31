@@ -130,6 +130,7 @@ impl Store {
             self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM draft_gone WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM reminder WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
             Ok(())
         })

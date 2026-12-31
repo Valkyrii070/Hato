@@ -554,7 +554,7 @@ impl Ui {
                 .flatten()
                 .map(|a| vec![(a, "INBOX".to_string())])
                 .unwrap_or_default(),
-            View::AllInboxes | View::Vips | View::Today | View::Unread | View::Flagged => self
+            View::AllInboxes | View::Vips | View::RemindMe | View::Today | View::Unread | View::Flagged => self
                 .store
                 .accounts()
                 .unwrap_or_default()

@@ -1,13 +1,13 @@
 //! Reading pane rendering, stacked conversation cards, message actions
 //! (archive, delete, move, flag, read/unread, junk, undo), Quick-Reply, printing, and dialogs.
 
-use crate::html::{has_remote_pictures, is_allowed_internal_navigation, printable_page, safe_page};
+use crate::html::{has_remote_pictures, is_allowed_internal_navigation, parse_mailto, printable_page, safe_page};
 use crate::invite::is_calendar_attachment;
 use crate::list::folder_label;
-use crate::{clock, compose, human_size, long_date, who, Ui, APP_ID};
+use crate::{clock, compose, format_schedule_time, human_size, long_date, schedule_presets, unix_now, who, Ui, APP_ID};
 use adw::prelude::*;
-use gtk::{glib, pango};
-use hato_engine::{Action, MessageBody, MessageSummary, Role};
+use gtk::{gio, glib, pango};
+use hato_engine::{Action, MessageBody, MessageSummary, Role, UnsubscribeInfo};
 use std::cell::Cell;
 use std::rc::Rc;
 use webkit::prelude::*;
@@ -149,19 +149,15 @@ impl Ui {
         self.quick_reply.set_text("");
 
         self.set_flag_icon(m.flagged);
-        let in_junk = self
-            .store
-            .account(&m.account)
-            .ok()
-            .flatten()
-            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
-            .as_deref()
-            == Some(self.thread_base.borrow().as_str());
-        let is_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
-        self.update_read_menu(m.seen, in_junk, is_vip, who(&m));
+        self.refresh_read_menu(&m);
         self.pictures_allowed.set(self.settings.borrow().remote_images);
 
         let body = self.body_of(&m);
+        let unsub = body.as_ref().and_then(|b| hato_engine::unsubscribe_info(&b.raw));
+        self.show_unsubscribe_bar(&m, unsub);
+        let remind_at = self.store.reminder_for(&m.account, &m.folder, m.uid).ok().flatten();
+        self.show_reminder_bar(&m, remind_at);
+
         let invite = body.as_ref().and_then(|b| hato_engine::calendar_invite(&b.raw));
         let has_invite = invite.is_some();
         self.show_calendar_invite(&m, invite);
@@ -226,6 +222,218 @@ impl Ui {
         }
     }
 
+    /// Shows the Apple Mail–style mailing-list Unsubscribe banner when the message
+    /// advertises a safe RFC 2369 / RFC 8058 `List-Unsubscribe` header.
+    pub(crate) fn show_unsubscribe_bar(self: &Rc<Self>, m: &MessageSummary, info: Option<UnsubscribeInfo>) {
+        while let Some(child) = self.unsubscribe_bar.first_child() {
+            self.unsubscribe_bar.remove(&child);
+        }
+        let Some(info) = info else {
+            self.unsubscribe_bar.set_visible(false);
+            return;
+        };
+        self.unsubscribe_bar
+            .append(&gtk::Image::from_icon_name("mail-read-symbolic"));
+        let note = if info.one_click {
+            "This message is from a mailing list (one-click unsubscribe supported)."
+        } else {
+            "This message is from a mailing list."
+        };
+        self.unsubscribe_bar.append(
+            &gtk::Label::builder()
+                .label(note)
+                .xalign(0.0)
+                .hexpand(true)
+                .wrap(true)
+                .build(),
+        );
+        let button = gtk::Button::builder()
+            .label("Unsubscribe")
+            .valign(gtk::Align::Center)
+            .css_classes(["pill"])
+            .build();
+        let ui = self.clone();
+        let sender = who(m).to_string();
+        button.connect_clicked(move |_| {
+            let body = if info.web.is_some() {
+                "Hato will open the sender's unsubscribe page in your browser."
+            } else {
+                "Hato will prepare an unsubscribe email to this mailing list."
+            };
+            let ask = adw::AlertDialog::builder()
+                .heading(format!("Unsubscribe from {sender}?"))
+                .body(body)
+                .default_response("cancel")
+                .close_response("cancel")
+                .build();
+            ask.add_response("cancel", "Cancel");
+            ask.add_response("unsubscribe", "Unsubscribe");
+            ask.set_response_appearance("unsubscribe", adw::ResponseAppearance::Suggested);
+            let ui2 = ui.clone();
+            let info = info.clone();
+            ask.connect_response(None, move |_, response| {
+                if response != "unsubscribe" {
+                    return;
+                }
+                if let Some(url) = &info.web {
+                    gtk::UriLauncher::new(url).launch(Some(&ui2.window), gio::Cancellable::NONE, |_| {});
+                } else if let Some(mailto) = &info.mailto {
+                    if let Some(start) = parse_mailto(mailto) {
+                        compose::open(&ui2, start);
+                    } else {
+                        ui2.toast("This unsubscribe link could not be opened");
+                    }
+                }
+            });
+            ask.present(Some(&ui.window));
+        });
+        self.unsubscribe_bar.append(&button);
+        self.unsubscribe_bar.set_visible(true);
+    }
+
+    /// Shows the active Remind Me follow-up banner when a reminder is set on this message.
+    pub(crate) fn show_reminder_bar(self: &Rc<Self>, m: &MessageSummary, remind_at: Option<i64>) {
+        while let Some(child) = self.reminder_bar.first_child() {
+            self.reminder_bar.remove(&child);
+        }
+        let Some(ts) = remind_at else {
+            self.reminder_bar.set_visible(false);
+            return;
+        };
+        self.reminder_bar
+            .append(&gtk::Image::from_icon_name("alarm-symbolic"));
+        self.reminder_bar.append(
+            &gtk::Label::builder()
+                .label(format!("Reminder set for {}", format_schedule_time(ts)))
+                .xalign(0.0)
+                .hexpand(true)
+                .wrap(true)
+                .build(),
+        );
+        let change = gtk::Button::builder()
+            .label("Change")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        {
+            let ui = self.clone();
+            change.connect_clicked(move |_| ui.open_remind_me());
+        }
+        let clear = gtk::Button::builder()
+            .label("Clear")
+            .valign(gtk::Align::Center)
+            .css_classes(["pill"])
+            .build();
+        {
+            let ui = self.clone();
+            let m = m.clone();
+            clear.connect_clicked(move |_| {
+                if let Err(e) = ui.store.clear_reminder(&m.account, &m.folder, m.uid) {
+                    ui.toast(&e.to_string());
+                    return;
+                }
+                ui.show_reminder_bar(&m, None);
+                ui.refresh_read_menu(&m);
+                ui.refresh();
+                ui.toast("Reminder cleared");
+            });
+        }
+        self.reminder_bar.append(&change);
+        self.reminder_bar.append(&clear);
+        self.reminder_bar.set_visible(true);
+    }
+
+    /// Opens a dialog to schedule or clear a Remind Me follow-up for the current message.
+    pub(crate) fn open_remind_me(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let existing = self.store.reminder_for(&m.account, &m.folder, m.uid).ok().flatten();
+        let choices = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
+            .build();
+        let body = match existing {
+            Some(ts) => format!("Currently set for {}. Choose a new time:", format_schedule_time(ts)),
+            None => "Choose when Hato should remind you about this message:".to_string(),
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading("Remind Me")
+            .body(body)
+            .extra_child(&choices)
+            .default_response("cancel")
+            .close_response("cancel")
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        if existing.is_some() {
+            dialog.add_response("clear", "Clear Reminder");
+            dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+        }
+        for (label, ts) in schedule_presets() {
+            let btn = gtk::Button::builder()
+                .label(&label)
+                .css_classes(["pill"])
+                .build();
+            let ui = self.clone();
+            let m = m.clone();
+            let dialog = dialog.clone();
+            btn.connect_clicked(move |_| {
+                dialog.force_close();
+                if let Err(e) = ui.store.set_reminder(&m.account, &m.folder, m.uid, ts) {
+                    ui.toast(&e.to_string());
+                    return;
+                }
+                ui.show_reminder_bar(&m, Some(ts));
+                ui.refresh_read_menu(&m);
+                ui.refresh();
+                ui.toast(&format!("Reminder set for {}", format_schedule_time(ts)));
+            });
+            choices.append(&btn);
+        }
+        {
+            let ui = self.clone();
+            let m = m.clone();
+            dialog.connect_response(None, move |_, response| {
+                if response == "clear" {
+                    if let Err(e) = ui.store.clear_reminder(&m.account, &m.folder, m.uid) {
+                        ui.toast(&e.to_string());
+                        return;
+                    }
+                    ui.show_reminder_bar(&m, None);
+                    ui.refresh_read_menu(&m);
+                    ui.refresh();
+                    ui.toast("Reminder cleared");
+                }
+            });
+        }
+        dialog.present(Some(&self.window));
+    }
+
+    /// Fires desktop notifications once for any Remind Me follow-ups whose time has arrived.
+    pub(crate) fn check_due_reminders(self: &Rc<Self>) {
+        let Ok(due) = self.store.take_due_reminders(unix_now()) else { return };
+        if due.is_empty() {
+            return;
+        }
+        for m in &due {
+            let title = if m.subject.trim().is_empty() {
+                "Reminder: (No subject)".to_string()
+            } else {
+                format!("Reminder: {}", m.subject)
+            };
+            let note = gio::Notification::new(&title);
+            note.set_body(Some(&format!("From {}", who(m))));
+            note.set_default_action("app.show");
+            let id = format!("reminder-{}-{}-{}", m.account, m.folder, m.uid);
+            self.app.send_notification(Some(&id), &note);
+        }
+        let msg = if due.len() == 1 {
+            format!("Reminder: {}", due[0].subject)
+        } else {
+            format!("{} reminders are due", due.len())
+        };
+        self.toast(&msg);
+        self.refresh();
+    }
 
     pub(crate) fn show_body(&self, body: Option<MessageBody>) {
         match body {
@@ -258,11 +466,41 @@ impl Ui {
         self.msg_star.set_visible(flagged);
     }
 
-    pub(crate) fn update_read_menu(&self, seen: bool, in_junk: bool, is_vip: bool, sender: &str) {
+    pub(crate) fn refresh_read_menu(&self, m: &MessageSummary) {
+        let in_junk = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
+            .as_deref()
+            == Some(self.thread_base.borrow().as_str());
+        let is_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
+        let has_reminder = self
+            .store
+            .reminder_for(&m.account, &m.folder, m.uid)
+            .ok()
+            .flatten()
+            .is_some();
+        self.update_read_menu(m.seen, in_junk, is_vip, has_reminder, who(m));
+    }
+
+    pub(crate) fn update_read_menu(
+        &self,
+        seen: bool,
+        in_junk: bool,
+        is_vip: bool,
+        has_reminder: bool,
+        sender: &str,
+    ) {
         self.read_menu.remove_all();
         self.read_menu.append(
             Some(if seen { "Mark as Unread" } else { "Mark as Read" }),
             Some("win.toggle-unread"),
+        );
+        self.read_menu.append(
+            Some(if has_reminder { "Change Reminder…" } else { "Remind Me…" }),
+            Some("win.remind-me"),
         );
         if !sender.trim().is_empty() {
             let vip_label = if is_vip {
@@ -529,11 +767,12 @@ impl Ui {
 
     /// Toggles read/unread on the currently shown message, with Undo.
     pub(crate) fn toggle_unread(self: &Rc<Self>) {
-        let Some(m) = self.current.borrow().clone() else { return };
+        let Some(mut m) = self.current.borrow().clone() else { return };
         let seen = !m.seen;
         if let Some(ticket) = self.act_on(&m, Action::SetSeen { uid: m.uid, seen }) {
             self.offer_undo(if seen { "Marked read" } else { "Marked unread" }, vec![ticket]);
         }
+        m.seen = seen;
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.seen = seen;
         }
@@ -545,16 +784,7 @@ impl Ui {
         {
             t.seen = seen;
         }
-        let in_junk = self
-            .store
-            .account(&m.account)
-            .ok()
-            .flatten()
-            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
-            .as_deref()
-            == Some(self.thread_base.borrow().as_str());
-        let is_vip = self.store.is_vip(&m.from_addr).unwrap_or(false);
-        self.update_read_menu(seen, in_junk, is_vip, who(&m));
+        self.refresh_read_menu(&m);
         self.refresh();
     }
 
@@ -575,15 +805,7 @@ impl Ui {
             return;
         }
         let is_vip = !was_vip;
-        let in_junk = self
-            .store
-            .account(&m.account)
-            .ok()
-            .flatten()
-            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
-            .as_deref()
-            == Some(self.thread_base.borrow().as_str());
-        self.update_read_menu(m.seen, in_junk, is_vip, who(&m));
+        self.refresh_read_menu(&m);
         self.refresh();
         self.toast(&if is_vip {
             format!("Added {} to VIPs", who(&m))
