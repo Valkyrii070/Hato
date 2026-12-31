@@ -16,6 +16,8 @@ pub struct Settings {
     pub remote_images: bool,
     /// Keep passwords in the desktop's keyring.
     pub keyring: bool,
+    /// Seconds to wait before sending a message so the user can Undo. 0 sends immediately.
+    pub undo_send_seconds: u32,
     path: Option<PathBuf>,
 }
 
@@ -29,6 +31,7 @@ impl Settings {
             notify: true,
             remote_images: false,
             keyring: true,
+            undo_send_seconds: 5,
             path,
         }
     }
@@ -53,6 +56,9 @@ impl Settings {
             if let Ok(n) = file.integer(GROUP, "check-minutes") {
                 s.check_minutes = n.clamp(0, 240) as u32;
             }
+            if let Ok(n) = file.integer(GROUP, "undo-send-seconds") {
+                s.undo_send_seconds = n.clamp(0, 30) as u32;
+            }
         }
         s
     }
@@ -65,6 +71,7 @@ impl Settings {
         file.set_boolean(GROUP, "remote-images", self.remote_images);
         file.set_boolean(GROUP, "keyring", self.keyring);
         file.set_integer(GROUP, "check-minutes", self.check_minutes as i32);
+        file.set_integer(GROUP, "undo-send-seconds", self.undo_send_seconds as i32);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

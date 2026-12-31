@@ -1088,13 +1088,23 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let over: gtk::Widget = window.clone().upcast();
             ui.credential(&account.clone(), true, Some(over), move |secret| {
                 let Some(password) = secret else { return };
+                let as_draft = snapshot();
+                let did = draft_id.get();
+                let oid = outbox_id.get();
+                let delay = ui2.settings.borrow().undo_send_seconds;
+                if delay > 0 {
+                    // Close Compose immediately and hold the send briefly with an Undo toast.
+                    finished.set(true);
+                    window.close();
+                    schedule_delayed_send(ui2, account, password, out, as_draft, did, oid, delay);
+                    return;
+                }
                 send_button.set_sensitive(false);
                 send_button.set_label("Sending…");
                 let ui3 = ui2.clone();
                 let acct = account.clone();
                 let password_copy = password.clone();
                 let waiting = out.clone();
-                let as_draft = snapshot();
                 worker::run_plain(
                     move |rt| {
                         rt.block_on(send_message(&account, &password, &out))
@@ -1109,47 +1119,13 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     },
                     move |result| match result {
                         Ok(Ok(saved)) => {
-                            ui3.save_verified_secret(&acct, &password_copy);
-                            if outbox_id.get() != 0 {
-                                let _ = ui3.store.remove_outgoing(outbox_id.get());
-                            }
-                            // Sent: its draft copies go from the server too,
-                            // including an original from another device.
-                            let mut id = draft_id.get();
-                            if id == 0 && as_draft.origin_id.is_some() {
-                                id = ui3.store.save_draft(&as_draft, 0).unwrap_or(0);
-                            }
-                            if id != 0 {
-                                let _ = ui3.store.draft_sent(id);
-                            }
-                            ui3.toast(if saved {
-                                "Message sent"
-                            } else {
-                                "Message sent, but no copy could be saved in Sent"
-                            });
+                            finish_sent(&ui3, &acct, &password_copy, saved, &as_draft, did, oid);
                             finished.set(true);
                             window.close();
-                            ui3.rebuild_nav();
-                            ui3.refresh();
                         }
                         Ok(Err((true, _, _))) => {
-                            // No connection: keep it in the Outbox and send it later.
-                            let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
-                            let oid = outbox_id.get();
-                            let queued = if oid != 0 {
-                                ui3.store.replace_outgoing(oid, &acct.name, &waiting, unix)
-                            } else {
-                                ui3.store.queue_outgoing(&acct.name, &waiting, unix)
-                            };
-                            match queued {
-                                Ok(_) => {
-                                    let mut id = draft_id.get();
-                                    if id == 0 && as_draft.origin_id.is_some() {
-                                        id = ui3.store.save_draft(&as_draft, 0).unwrap_or(0);
-                                    }
-                                    if id != 0 {
-                                        let _ = ui3.store.draft_sent(id);
-                                    }
+                            match queue_offline_outbox(&ui3, &acct.name, &waiting, &as_draft, did, oid) {
+                                Ok(()) => {
                                     ui3.toast("No connection. The message is in the Outbox and will be sent when you are back online");
                                     finished.set(true);
                                     window.close();
@@ -1188,6 +1164,208 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     } else {
         to.grab_focus();
     }
+}
+
+fn undo_send_title(out: &Outgoing) -> String {
+    let total = out.to.len() + out.cc.len() + out.bcc.len();
+    if total == 1 {
+        if let Some(rcpt) = out.to.first().or(out.cc.first()).or(out.bcc.first()) {
+            let trimmed = rcpt.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 40 {
+                return format!("Sending to {trimmed}…");
+            }
+        }
+    }
+    "Sending message…".into()
+}
+
+fn finish_sent(
+    ui: &Rc<Ui>,
+    acct: &hato_engine::Account,
+    password: &str,
+    saved: bool,
+    as_draft: &Draft,
+    draft_id: i64,
+    outbox_id: i64,
+) {
+    ui.save_verified_secret(acct, password);
+    if outbox_id != 0 {
+        let _ = ui.store.remove_outgoing(outbox_id);
+    }
+    // Sent: its draft copies go from the server too, including an original from another device.
+    let mut id = draft_id;
+    if id == 0 && as_draft.origin_id.is_some() {
+        id = ui.store.save_draft(as_draft, 0).unwrap_or(0);
+    }
+    if id != 0 {
+        let _ = ui.store.draft_sent(id);
+    }
+    ui.toast(if saved {
+        "Message sent"
+    } else {
+        "Message sent, but no copy could be saved in Sent"
+    });
+    ui.rebuild_nav();
+    ui.refresh();
+}
+
+fn queue_offline_outbox(
+    ui: &Rc<Ui>,
+    acct_name: &str,
+    waiting: &Outgoing,
+    as_draft: &Draft,
+    draft_id: i64,
+    outbox_id: i64,
+) -> hato_engine::Result<()> {
+    let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+    if outbox_id != 0 {
+        ui.store.replace_outgoing(outbox_id, acct_name, waiting, unix)?;
+    } else {
+        ui.store.queue_outgoing(acct_name, waiting, unix)?;
+    }
+    let mut id = draft_id;
+    if id == 0 && as_draft.origin_id.is_some() {
+        id = ui.store.save_draft(as_draft, 0).unwrap_or(0);
+    }
+    if id != 0 {
+        let _ = ui.store.draft_sent(id);
+    }
+    Ok(())
+}
+
+fn reopen_message(ui: &Rc<Ui>, outbox_id: i64, acct_name: &str, out: Outgoing, as_draft: Draft) {
+    if outbox_id != 0 {
+        let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+        open(
+            ui,
+            Start::Outbox(OutboxItem {
+                id: outbox_id,
+                account: acct_name.to_string(),
+                message: out,
+                created: unix,
+                error: None,
+            }),
+        );
+    } else {
+        open(ui, Start::Draft(as_draft, out.attachments));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_delayed_send(
+    ui: Rc<Ui>,
+    acct: hato_engine::Account,
+    password: String,
+    out: Outgoing,
+    as_draft: Draft,
+    draft_id: i64,
+    outbox_id: i64,
+    delay: u32,
+) {
+    let settled = Rc::new(Cell::new(false));
+    let payload = Rc::new(RefCell::new(Some((acct, password, out, as_draft))));
+
+    // If Hato closes while the Undo window is still open, save to Outbox so nothing is lost.
+    {
+        let settled = settled.clone();
+        let payload = payload.clone();
+        let ui_shutdown = ui.clone();
+        ui.register_pending_send(Rc::new(move || {
+            if !settled.replace(true) {
+                if let Some((acct, _, out, as_draft)) = payload.borrow_mut().take() {
+                    let _ = queue_offline_outbox(&ui_shutdown, &acct.name, &out, &as_draft, draft_id, outbox_id);
+                }
+            }
+        }));
+    }
+
+    let title = payload
+        .borrow()
+        .as_ref()
+        .map(|(_, _, out, _)| undo_send_title(out))
+        .unwrap_or_else(|| "Sending message…".into());
+    let toast = adw::Toast::builder()
+        .title(&title)
+        .button_label("Undo")
+        .timeout(delay)
+        .build();
+    {
+        let settled = settled.clone();
+        let payload = payload.clone();
+        let ui = ui.clone();
+        toast.connect_button_clicked(move |_| {
+            if !settled.replace(true) {
+                if let Some((acct, _, out, as_draft)) = payload.borrow_mut().take() {
+                    reopen_message(&ui, outbox_id, &acct.name, out, as_draft);
+                }
+            }
+        });
+    }
+    {
+        let settled = settled.clone();
+        let payload = payload.clone();
+        let ui = ui.clone();
+        toast.connect_dismissed(move |_| {
+            if !settled.replace(true) {
+                if let Some((acct, password, out, as_draft)) = payload.borrow_mut().take() {
+                    dispatch_send_background(ui.clone(), acct, password, out, as_draft, draft_id, outbox_id);
+                }
+            }
+        });
+    }
+    ui.add_toast(toast);
+}
+
+fn dispatch_send_background(
+    ui: Rc<Ui>,
+    acct: hato_engine::Account,
+    password: String,
+    out: Outgoing,
+    as_draft: Draft,
+    draft_id: i64,
+    outbox_id: i64,
+) {
+    let acct_for_thread = acct.clone();
+    let password_for_thread = password.clone();
+    let out_for_thread = out.clone();
+    worker::run_plain(
+        move |rt| {
+            rt.block_on(send_message(&acct_for_thread, &password_for_thread, &out_for_thread))
+                .map(|r| r.saved_copy.is_ok())
+                .map_err(|e| {
+                    (
+                        matches!(e, hato_engine::Error::Connect(_)),
+                        matches!(e, hato_engine::Error::SignIn(_)),
+                        crate::plain(&e),
+                    )
+                })
+        },
+        move |result| match result {
+            Ok(Ok(saved)) => finish_sent(&ui, &acct, &password, saved, &as_draft, draft_id, outbox_id),
+            Ok(Err((true, _, _))) => match queue_offline_outbox(&ui, &acct.name, &out, &as_draft, draft_id, outbox_id) {
+                Ok(()) => {
+                    ui.toast("No connection. The message is in the Outbox and will be sent when you are back online");
+                    ui.rebuild_nav();
+                    ui.refresh();
+                }
+                Err(e) => {
+                    ui.toast(&e.to_string());
+                    reopen_message(&ui, outbox_id, &acct.name, out, as_draft);
+                }
+            },
+            Ok(Err((false, sign_in, why))) => {
+                if sign_in {
+                    ui.mark_sign_in_rejected(&acct);
+                }
+                ui.toast(&why);
+                reopen_message(&ui, outbox_id, &acct.name, out, as_draft);
+            }
+            Err(why) => {
+                ui.toast(&why);
+                reopen_message(&ui, outbox_id, &acct.name, out, as_draft);
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1233,6 +1411,26 @@ mod tests {
         // 4. User manually edited old signature: leave body untouched.
         let edited = "Hello there\n\n-- \nEdited Work Sig";
         assert_eq!(signature_replacement(edited, old_sig, new_sig), None);
+    }
+
+    #[test]
+    fn undo_send_title_formats_single_and_multiple_recipients() {
+        let one = Outgoing {
+            to: vec!["alice@example.com".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: String::new(),
+            body: String::new(),
+            html: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        assert_eq!(undo_send_title(&one), "Sending to alice@example.com…");
+
+        let mut two = one.clone();
+        two.cc = vec!["bob@example.com".into()];
+        assert_eq!(undo_send_title(&two), "Sending message…");
     }
 }
 
