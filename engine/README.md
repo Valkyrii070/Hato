@@ -138,12 +138,20 @@ Stage 9, the audit batches:
   will not switch to encryption, and anything received before the switch
   is discarded.
 - Only what changed is asked for where the server can say: CONDSTORE
-  (`CHANGEDSINCE`) for flag changes, and QRESYNC (`VANISHED`) for removals.
+  (`CHANGEDSINCE`) for flag changes, QRESYNC (`VANISHED`) for removals,
+  and `LIST-STATUS` to fetch all unopened folder counts in one round-trip.
+- `COMPRESS=DEFLATE` stream compression is negotiated when advertised,
+  falling back cleanly to an uncompressed connection if the server refuses
+  the compression handshake.
 - Server search (`search_server`) finds mail older than what has been
   brought in. A server that refuses non-English search text is reported
-  plainly instead of looking like "nothing found".
+  plainly instead of looking like "nothing found", and draft clean-up
+  verifies search acceptance before forgetting a remote draft copy.
 - Attached files are kept with drafts, locally and in the copy on the
-  server. Large messages are fetched in parts on demand.
+  server. Large messages are fetched in parts on demand via
+  `BODYSTRUCTURE` and `fetch_attachment_in`.
+- `Action::Junk` / `imap::junk` moves mail to the account's Junk folder
+  with offline queueing and Undo support.
 - Waiting for new mail can be cancelled at once.
 
 The engine never writes a password or token to disk.

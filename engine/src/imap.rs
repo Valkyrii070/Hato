@@ -284,37 +284,57 @@ pub fn close_all_pooled_sessions() {
     pool.clear();
 }
 
+enum FreshConnect {
+    Ready(Session<ImapStream>, bool),
+    RetryWithoutCompress,
+}
+
+async fn sign_in_fresh(account: &Account, password: &str, try_compress: bool) -> Result<FreshConnect> {
+    let mut session = match account.security {
+        Security::Tls => {
+            let s = tls_stream(account).await?;
+            sign_in(ImapStream::Tls(Box::new(s)), account, password).await?
+        }
+        Security::StartTls => {
+            let s = starttls_stream(account).await?;
+            // Greeting already read before STARTTLS.
+            sign_in_client(async_imap::Client::new(ImapStream::Tls(Box::new(s))), account, password).await?
+        }
+        Security::PlainLocalOnly => {
+            let s = plain_stream(account).await?;
+            sign_in(ImapStream::Plain(s), account, password).await?
+        }
+    };
+    // RFC 5161: ENABLE is only valid in the Authenticated state (before SELECT).
+    let caps = session.capabilities().await.ok();
+    let qresync_enabled = match &caps {
+        Some(c) if c.has_str("QRESYNC") => {
+            session.run_command_and_check_ok("ENABLE QRESYNC").await.is_ok()
+        }
+        _ => false,
+    };
+    // RFC 4978: negotiate DEFLATE stream compression when advertised.
+    // `Session::compress` consumes `session`; if the server refuses the
+    // handshake, reconnect cleanly without compression.
+    if try_compress && caps.as_ref().map(|c| c.has_str("COMPRESS=DEFLATE")).unwrap_or(false) {
+        match session.compress(|d| ImapStream::Deflate(Box::pin(d))).await {
+            Ok(compressed) => session = compressed,
+            Err(_) => return Ok(FreshConnect::RetryWithoutCompress),
+        }
+    }
+    Ok(FreshConnect::Ready(session, qresync_enabled))
+}
+
 async fn connect_fresh_session(account: &Account, password: &str) -> Result<(PoolKey, Session<ImapStream>, bool)> {
     let key = pool_key(account, password);
     let connect = async {
-        let mut session = match account.security {
-            Security::Tls => {
-                let s = tls_stream(account).await?;
-                sign_in(ImapStream::Tls(Box::new(s)), account, password).await?
-            }
-            Security::StartTls => {
-                let s = starttls_stream(account).await?;
-                // Greeting already read before STARTTLS.
-                sign_in_client(async_imap::Client::new(ImapStream::Tls(Box::new(s))), account, password).await?
-            }
-            Security::PlainLocalOnly => {
-                let s = plain_stream(account).await?;
-                sign_in(ImapStream::Plain(s), account, password).await?
-            }
-        };
-        // RFC 5161: ENABLE is only valid in the Authenticated state (before SELECT).
-        let caps = session.capabilities().await.ok();
-        let qresync_enabled = match &caps {
-            Some(c) if c.has_str("QRESYNC") => {
-                session.run_command_and_check_ok("ENABLE QRESYNC").await.is_ok()
-            }
-            _ => false,
-        };
-        // RFC 4978: negotiate DEFLATE stream compression when advertised.
-        if caps.as_ref().map(|c| c.has_str("COMPRESS=DEFLATE")).unwrap_or(false) {
-            session = session.compress(|d| ImapStream::Deflate(Box::pin(d))).await?;
+        match sign_in_fresh(account, password, true).await? {
+            FreshConnect::Ready(session, qresync) => Ok::<_, Error>((session, qresync)),
+            FreshConnect::RetryWithoutCompress => match sign_in_fresh(account, password, false).await? {
+                FreshConnect::Ready(session, qresync) => Ok((session, qresync)),
+                FreshConnect::RetryWithoutCompress => unreachable!(),
+            },
         }
-        Ok::<_, Error>((session, qresync_enabled))
     };
     let (session, qresync_enabled) = match tokio::time::timeout(sign_in_limit(), connect).await {
         Ok(res) => res?,
@@ -675,8 +695,12 @@ where
         return Ok(());
     }
     s.select(folder).await?;
-    let found = s.uid_search(format!("HEADER Message-ID \"<{message_id}>\"")).await?;
+    let query = format!("HEADER Message-ID \"<{message_id}>\"");
+    let found = s.uid_search(&query).await?;
     if found.is_empty() {
+        // async-imap returns an empty set for a refused UID SEARCH; confirm
+        // the server accepted the search before treating the draft copy as gone.
+        s.run_command_and_check_ok(format!("UID SEARCH {query}")).await?;
         return Ok(());
     }
     let mut uids: Vec<u32> = found.into_iter().collect();

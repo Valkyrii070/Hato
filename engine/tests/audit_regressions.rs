@@ -880,3 +880,62 @@ async fn a_server_that_cannot_search_non_ascii_text_says_so_plainly() {
     // Plain text is unaffected.
     hato_engine::search_server(&store, &a, TEST_PASSWORD, "INBOX", "cabin", 10).await.unwrap();
 }
+
+#[tokio::test]
+async fn compress_refusal_falls_back_cleanly_without_compression() {
+    let (imap, server) = start().await;
+    {
+        let mut s = server.lock().unwrap();
+        s.has_compress = true;
+        s.refuse_compress = true;
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    let report = sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(report.added, 3);
+
+    // The fallback uncompressed session is pooled and reused.
+    let body = hato_engine::fetch_body(&store, &a, TEST_PASSWORD, 1).await.unwrap();
+    assert!(body.text.contains("Wednesday through Friday"));
+
+    let s = server.lock().unwrap();
+    assert_eq!(s.compress_calls, 0, "compression was refused");
+    assert_eq!(s.logins, 2, "first login tried compression, second fell back uncompressed and stayed pooled");
+}
+
+#[tokio::test]
+async fn refused_draft_cleanup_search_keeps_stale_copy_for_retry() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    // Save a draft and upload it to the server's Drafts folder.
+    let draft = hato_engine::Draft {
+        account: a.name.clone(),
+        to: "friend@example.test".into(),
+        subject: "Temporary draft".into(),
+        body: "Will be deleted.".into(),
+        ..Default::default()
+    };
+    let id = store.save_draft(&draft, 1_700_000_000).unwrap();
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(server.lock().unwrap().folder("Drafts").messages.len(), 1);
+
+    // Delete locally, then simulate a server refusing UID SEARCH HEADER Message-ID.
+    store.delete_draft(id).unwrap();
+    server.lock().unwrap().refuse_message_id_search = true;
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    // Stale copy is still on the server because the search was refused.
+    assert_eq!(server.lock().unwrap().folder("Drafts").messages.len(), 1);
+
+    // Once the server accepts searches again, the queued cleanup retries and removes it.
+    server.lock().unwrap().refuse_message_id_search = false;
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert!(
+        server.lock().unwrap().folder("Drafts").messages.is_empty(),
+        "draft_gone must stay queued after a refused search so the next sync cleans up the stale copy"
+    );
+}
+

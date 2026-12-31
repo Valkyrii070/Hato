@@ -106,6 +106,16 @@ and are queued for the server, so they work offline.
 - Hato can be the system's handler for `mailto:` links, opening a new
   message filled in from the link.
 - Files attached to a draft are kept with it.
+- Large messages open immediately by downloading only the text/HTML parts
+  first; individual attachments download on demand when clicked.
+- Mark as Junk / Not Junk and Mark as Unread / Read toolbar actions with
+  Undo support.
+- Conversation thread bar with Previous/Next navigation, position counter,
+  and flag/attachment indicators on thread pills.
+- Keyboard shortcuts for Compose (`Ctrl+N`), Reply (`Ctrl+R`), Reply All
+  (`Ctrl+Shift+R`), Forward (`Ctrl+Shift+F`), Archive (`Ctrl+E`), Junk
+  (`Ctrl+Shift+J`), Mark Unread (`Ctrl+Shift+U`), and stepping through
+  messages in a conversation (`Alt+Up` / `Alt+Down`).
 - After the network comes back or the computer wakes, connections are
   re-made by themselves.
 - Accounts can use port 143 with STARTTLS.
@@ -119,7 +129,7 @@ and are queued for the server, so they work offline.
 - Selecting several conversations at once.
 - Changing the signature when you switch the From account in a message
   already open.
-- Printing, and keyboard shortcuts beyond Ctrl+comma, Ctrl+B, I and U.
+- Printing.
 
 ## What has and has not been tested
 
