@@ -115,14 +115,21 @@ and are queued for the server, so they work offline.
 - Draft and Outbox bold/italic/underline formatting is preserved locally,
   synced as `multipart/alternative` to the server's Drafts folder, and
   restored when reopened.
-- Compose automatically saves edited drafts every 30 seconds and swaps
-  account signatures cleanly when changing the From account.
+- Compose automatically saves edited drafts every 30 seconds, swaps
+  account signatures cleanly when changing the From account, and holds
+  outgoing mail briefly for Undo Send (configurable in Preferences;
+  cancelling reopens the message in Compose).
+- Print Message (`Ctrl+P` or the reading pane's More menu) renders a
+  headered, CSP-sandboxed copy of either HTML or plain-text mail via the
+  system print dialog.
 - Conversation thread bar with Previous/Next navigation, position counter,
   and flag/attachment indicators on thread pills.
-- Keyboard shortcuts for Compose (`Ctrl+N`), Reply (`Ctrl+R`), Reply All
+- Keyboard shortcuts dialog (`Ctrl+?` or Main Menu → Keyboard Shortcuts)
+  covering Compose (`Ctrl+N`), Reply (`Ctrl+R`), Reply All
   (`Ctrl+Shift+R`), Forward (`Ctrl+Shift+F`), Archive (`Ctrl+E`), Junk
-  (`Ctrl+Shift+J`), Mark Unread (`Ctrl+Shift+U`), and stepping through
-  messages in a conversation (`Alt+Up` / `Alt+Down`).
+  (`Ctrl+Shift+J`), Mark Unread (`Ctrl+Shift+U`), Print (`Ctrl+P`), Search
+  (`Ctrl+F`), Escape to exit selection mode or clear search, and stepping
+  through messages in a conversation (`Alt+Up` / `Alt+Down`).
 - After the network comes back or the computer wakes, connections are
   re-made by themselves.
 - Accounts can use port 143 with STARTTLS.
@@ -130,8 +137,6 @@ and are queued for the server, so they work offline.
 ## What is not built yet
 
 - More formatting when writing: lists, links, colours, pictures.
-- Undo for sending.
-- Printing.
 
 ## What has and has not been tested
 

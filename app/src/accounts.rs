@@ -485,6 +485,25 @@ pub fn open_preferences(ui: &Rc<Ui>) {
     ));
     page.add(&reading);
 
+    let writing = adw::PreferencesGroup::builder().title("Writing").build();
+    const UNDO_CHOICES: [(u32, &str); 4] =
+        [(0, "Send immediately"), (5, "5 seconds"), (10, "10 seconds"), (20, "20 seconds")];
+    let undo_delay = adw::ComboRow::builder()
+        .title("Undo send delay")
+        .subtitle("Hold outgoing messages briefly so you can cancel before they are sent")
+        .model(&gtk::StringList::new(&UNDO_CHOICES.map(|c| c.1)))
+        .selected(UNDO_CHOICES.iter().position(|c| c.0 == s.undo_send_seconds).unwrap_or(1) as u32)
+        .build();
+    {
+        let ui = ui.clone();
+        undo_delay.connect_selected_notify(move |r| {
+            ui.settings.borrow_mut().undo_send_seconds = UNDO_CHOICES[r.selected() as usize].0;
+            ui.settings.borrow().save();
+        });
+    }
+    writing.add(&undo_delay);
+    page.add(&writing);
+
     let checking = adw::PreferencesGroup::builder().title("New Mail").build();
     const CHOICES: [(u32, &str); 5] =
         [(0, "Only when I ask"), (5, "Every 5 minutes"), (10, "Every 10 minutes"), (30, "Every 30 minutes"), (60, "Every hour")];

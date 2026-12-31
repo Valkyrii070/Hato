@@ -114,6 +114,9 @@ button.hato-new {
 .hato-body {
   font-size: 1.05em;
 }
+.hato-web {
+  border-radius: 12px;
+}
 
 /* Compose window */
 window.hato scrolledwindow.hato-compose-card {

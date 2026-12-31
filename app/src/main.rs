@@ -137,10 +137,15 @@ pub(crate) struct Ui {
     select_bar: gtk::ActionBar,
     select_count: gtk::Label,
     select_actions: gtk::Box,
+    /// Pending Undo-Send flush hooks so closing Hato saves them to Outbox.
+    pending_sends: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// Offscreen WebView kept alive while a PrintOperation runs.
+    print_web: RefCell<Option<webkit::WebView>>,
 
     nav: gtk::ListBox,
     nav_views: RefCell<Vec<Option<View>>>,
     nav_counts: RefCell<Vec<(View, gtk::Label)>>,
+    search_entry: gtk::SearchEntry,
     list: gtk::ListBox,
     list_title: adw::WindowTitle,
     split: adw::NavigationSplitView,
@@ -326,6 +331,64 @@ fn safe_page(html: &str, pictures: bool) -> String {
     )
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a print-ready HTML document containing the message headers and body,
+/// wrapped under the same strict CSP as `safe_page`.
+fn printable_page(m: &MessageSummary, body: Option<&MessageBody>, pictures: bool) -> String {
+    let img = if pictures { "img-src data: cid: https: http:;" } else { "img-src data: cid:;" };
+    let subject = escape_html(if m.subject.is_empty() { "(No subject)" } else { &m.subject });
+    let from = if m.from_name.is_empty() {
+        escape_html(&m.from_addr)
+    } else if m.from_addr.is_empty() {
+        escape_html(&m.from_name)
+    } else {
+        format!("{} &lt;{}&gt;", escape_html(&m.from_name), escape_html(&m.from_addr))
+    };
+    let to_line = if m.to.trim().is_empty() {
+        String::new()
+    } else {
+        format!("<div><strong>To:</strong> {}</div>", escape_html(&m.to))
+    };
+    let date = escape_html(&long_date(m.date));
+    let content = match body {
+        Some(MessageBody { html: Some(html), raw, .. }) if !html.trim().is_empty() => {
+            let inlined = hato_engine::html_with_inline_images(raw, html);
+            sanitize_email_html(&inlined)
+        }
+        Some(b) => format!(
+            "<pre style=\"white-space:pre-wrap;font-family:sans-serif;font-size:14px;margin:0\">{}</pre>",
+            escape_html(b.text.trim_end())
+        ),
+        None => "<p><em>Message body has not been downloaded.</em></p>".into(),
+    };
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; {img}\">\
+         <meta name=\"color-scheme\" content=\"light\">\
+         <style>body{{font-family:sans-serif;font-size:14px;color:#111;margin:20px;overflow-wrap:anywhere}}\
+         h1{{font-size:20px;margin:0 0 8px 0}}.hdr{{font-size:12px;color:#444;line-height:1.5;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid #ccc}}\
+         img{{max-width:100%;height:auto}}</style></head><body>\
+         <h1>{subject}</h1>\
+         <div class=\"hdr\"><div><strong>From:</strong> {from}</div>{to_line}<div><strong>Date:</strong> {date}</div></div>\
+         {content}</body></html>"
+    )
+}
+
 /// True when `uri` is the internal `about:blank` document loaded by `load_html`.
 fn is_allowed_internal_navigation(uri: &str) -> bool {
     uri.eq_ignore_ascii_case("about:blank")
@@ -375,6 +438,21 @@ fn has_remote_pictures(html: &str) -> bool {
 impl Ui {
     pub(crate) fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::new(text));
+    }
+
+    pub(crate) fn add_toast(&self, toast: adw::Toast) {
+        self.toasts.add_toast(toast);
+    }
+
+    pub(crate) fn register_pending_send(&self, flush: Rc<dyn Fn()>) {
+        self.pending_sends.borrow_mut().push(flush);
+    }
+
+    fn flush_pending_sends(&self) {
+        let pending = std::mem::take(&mut *self.pending_sends.borrow_mut());
+        for flush in pending {
+            flush();
+        }
     }
 
     pub(crate) fn body_of(&self, m: &MessageSummary) -> Option<MessageBody> {
@@ -2582,6 +2660,134 @@ impl Ui {
             .build();
         about.present(Some(&self.window));
     }
+
+    /// Focuses the search bar in the message list pane.
+    fn focus_search(&self) {
+        self.split.set_show_content(false);
+        self.search_entry.grab_focus();
+        self.search_entry.select_region(0, -1);
+    }
+
+    /// Prints the currently open message (with headers and either HTML or plain body)
+    /// using an isolated offscreen WebKitGTK PrintOperation.
+    fn print_current(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let body = self.body_of(&m);
+        let html = printable_page(&m, body.as_ref(), self.pictures_allowed.get());
+
+        let print_session = webkit::NetworkSession::new_ephemeral();
+        let print_web = webkit::WebView::builder().network_session(&print_session).build();
+        if let Some(s) = webkit::prelude::WebViewExt::settings(&print_web) {
+            s.set_enable_javascript(false);
+            s.set_enable_javascript_markup(false);
+            s.set_enable_media(false);
+            s.set_enable_webrtc(false);
+            s.set_enable_developer_extras(false);
+        }
+        print_web.connect_decide_policy(|_, decision, kind| {
+            if kind == webkit::PolicyDecisionType::Response {
+                return false;
+            }
+            if let Some(nav) = decision.downcast_ref::<webkit::NavigationPolicyDecision>() {
+                if let Some(mut action) = nav.navigation_action() {
+                    let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+                    if kind == webkit::PolicyDecisionType::NavigationAction
+                        && action.navigation_type() == webkit::NavigationType::Other
+                        && is_allowed_internal_navigation(&uri)
+                    {
+                        return false;
+                    }
+                }
+            }
+            decision.ignore();
+            true
+        });
+
+        let ui = self.clone();
+        let started = Rc::new(Cell::new(false));
+        print_web.connect_load_changed(move |view, event| {
+            if event != webkit::LoadEvent::Finished || started.replace(true) {
+                return;
+            }
+            let op = webkit::PrintOperation::new(view);
+            {
+                let ui = ui.clone();
+                op.connect_finished(move |_| {
+                    *ui.print_web.borrow_mut() = None;
+                });
+            }
+            {
+                let ui = ui.clone();
+                op.connect_failed(move |_, err| {
+                    *ui.print_web.borrow_mut() = None;
+                    ui.toast(&format!("Could not print: {}", err.message()));
+                });
+            }
+            if op.run_dialog(Some(&ui.window)) == webkit::PrintOperationResponse::Cancel {
+                *ui.print_web.borrow_mut() = None;
+            }
+        });
+
+        *self.print_web.borrow_mut() = Some(print_web.clone());
+        print_web.load_html(&html, None);
+    }
+
+    /// Shows a GNOME-native dialog listing Hato's keyboard shortcuts.
+    fn show_shortcuts(&self) {
+        let dialog = adw::PreferencesDialog::builder()
+            .title("Keyboard Shortcuts")
+            .search_enabled(true)
+            .build();
+        let page = adw::PreferencesPage::new();
+
+        let add_group = |title: &str, items: &[(&str, &str)]| {
+            let group = adw::PreferencesGroup::builder().title(title).build();
+            for (label, accel) in items {
+                let row = adw::ActionRow::builder().title(*label).build();
+                let shortcut = gtk::ShortcutLabel::builder()
+                    .accelerator(*accel)
+                    .valign(gtk::Align::Center)
+                    .build();
+                row.add_suffix(&shortcut);
+                group.add(&row);
+            }
+            page.add(&group);
+        };
+
+        add_group(
+            "Writing",
+            &[
+                ("New Message", "<Control>n"),
+                ("Reply", "<Control>r"),
+                ("Reply to All", "<Control><Shift>r"),
+                ("Forward", "<Control><Shift>f"),
+                ("Bold / Italic / Underline (in Compose)", "<Control>b"),
+            ],
+        );
+        add_group(
+            "Reading & Organizing",
+            &[
+                ("Archive Conversation", "<Control>e"),
+                ("Mark as Junk / Not Junk", "<Control><Shift>j"),
+                ("Mark as Read / Unread", "<Control><Shift>u"),
+                ("Older Message in Conversation", "<Alt>Up"),
+                ("Newer Message in Conversation", "<Alt>Down"),
+                ("Print Message", "<Control>p"),
+            ],
+        );
+        add_group(
+            "Navigation & Window",
+            &[
+                ("Search Mail", "<Control>f"),
+                ("Exit Selection Mode / Clear Search", "Escape"),
+                ("Preferences", "<Control>comma"),
+                ("Keyboard Shortcuts", "<Control>question"),
+            ],
+        );
+
+        dialog.add(&page);
+        dialog.present(Some(&self.window));
+    }
 }
 
 /// What a folder is called in the sidebar: its role where it has one, since
@@ -2665,6 +2871,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     let menu_model = gio::Menu::new();
     menu_model.append(Some("Add Account…"), Some("win.add-account"));
     menu_model.append(Some("Preferences"), Some("win.preferences"));
+    menu_model.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     menu_model.append(Some("About Hato"), Some("win.about"));
     let menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -2815,11 +3022,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list_view.add_bottom_bar(&select_bar);
 
     // ----- reading pane -----
-    let reply = icon_button("mail-reply-sender-symbolic", "Reply");
-    let reply_all = icon_button("mail-reply-all-symbolic", "Reply to All");
-    let forward = icon_button("mail-forward-symbolic", "Forward");
-    let archive = icon_button("folder-symbolic", "Archive");
-    let junk_button = icon_button("dialog-warning-symbolic", "Mark as Junk");
+    let reply = icon_button("mail-reply-sender-symbolic", "Reply (Ctrl+R)");
+    let reply_all = icon_button("mail-reply-all-symbolic", "Reply to All (Ctrl+Shift+R)");
+    let forward = icon_button("mail-forward-symbolic", "Forward (Ctrl+Shift+F)");
+    let archive = icon_button("folder-symbolic", "Archive (Ctrl+E)");
+    let junk_button = icon_button("dialog-warning-symbolic", "Mark as Junk (Ctrl+Shift+J)");
     let delete = icon_button("user-trash-symbolic", "Move to Trash");
     let move_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     let move_scroll = gtk::ScrolledWindow::builder()
@@ -2834,15 +3041,34 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .tooltip_text("Move to Folder")
         .popover(&gtk::Popover::builder().child(&move_scroll).build())
         .build();
-    let unread_button = icon_button("mail-unread-symbolic", "Mark as Unread");
+    let unread_button = icon_button("mail-unread-symbolic", "Mark as Unread (Ctrl+Shift+U)");
     let flag_button = icon_button("non-starred-symbolic", "Flag");
+    let read_menu = gio::Menu::new();
+    read_menu.append(Some("Print…"), Some("win.print"));
+    let read_more = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("More Message Actions")
+        .menu_model(&read_menu)
+        .build();
+    let reply_sep = gtk::Separator::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(2)
+        .margin_end(2)
+        .build();
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    for b in [&reply, &reply_all, &forward, &archive, &junk_button, &delete] {
+    for b in [&reply, &reply_all, &forward] {
+        actions.append(b);
+    }
+    actions.append(&reply_sep);
+    for b in [&archive, &junk_button, &delete] {
         actions.append(b);
     }
     actions.append(&move_button);
     actions.append(&unread_button);
     actions.append(&flag_button);
+    actions.append(&read_more);
     let read_header = adw::HeaderBar::builder().show_title(false).build();
     read_header.pack_start(&actions);
 
@@ -2946,9 +3172,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         s.set_allow_file_access_from_file_urls(false);
         s.set_allow_universal_access_from_file_urls(false);
     }
+    let web_frame = gtk::Box::builder()
+        .css_classes(["hato-web"])
+        .overflow(gtk::Overflow::Hidden)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    web.set_hexpand(true);
+    web.set_vexpand(true);
+    web_frame.append(&web);
     let body_stack = gtk::Stack::builder().vexpand(true).build();
     body_stack.add_named(&body_scroll, Some("text"));
-    body_stack.add_named(&web, Some("html"));
+    body_stack.add_named(&web_frame, Some("html"));
 
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -3085,9 +3320,12 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         select_bar,
         select_count,
         select_actions,
+        pending_sends: RefCell::new(Vec::new()),
+        print_web: RefCell::new(None),
         nav: nav.clone(),
         nav_views: RefCell::new(Vec::new()),
         nav_counts: RefCell::new(Vec::new()),
+        search_entry: search.clone(),
         list: list.clone(),
         list_title,
         split: split.clone(),
@@ -3403,7 +3641,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     };
     add_action("add-account", accounts::open_add);
     add_action("preferences", accounts::open_preferences);
+    add_action("shortcuts", |ui| ui.show_shortcuts());
     add_action("about", |ui| ui.about());
+    add_action("print", |ui| ui.print_current());
+    add_action("search", |ui| ui.focus_search());
     add_action("mark-all-read", |ui| ui.mark_all_read());
     add_action("empty-folder", |ui| ui.empty_folder());
     add_action("new-folder", |ui| ui.new_folder());
@@ -3437,6 +3678,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         app.add_action(&show);
     }
     app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+    app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
+    app.set_accels_for_action("win.print", &["<Control>p"]);
+    app.set_accels_for_action("win.search", &["<Control>f"]);
     app.set_accels_for_action("win.compose", &["<Control>n"]);
     app.set_accels_for_action("win.reply", &["<Control>r"]);
     app.set_accels_for_action("win.reply-all", &["<Control><Shift>r"]);
@@ -3446,6 +3690,35 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     app.set_accels_for_action("win.toggle-unread", &["<Control><Shift>u"]);
     app.set_accels_for_action("win.prev-in-thread", &["<Alt>Up"]);
     app.set_accels_for_action("win.next-in-thread", &["<Alt>Down"]);
+
+    // Escape exits multi-select mode, or clears an active search query.
+    {
+        let keys = gtk::EventControllerKey::new();
+        let ui = ui.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                if ui.select_mode.get() {
+                    ui.set_select_mode(false);
+                    return glib::Propagation::Stop;
+                }
+                if !ui.search_entry.text().is_empty() {
+                    ui.search_entry.set_text("");
+                    ui.list.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+    // Persist any delayed Undo-Send messages into Outbox if the user closes Hato mid-countdown.
+    {
+        let ui = ui.clone();
+        window.connect_close_request(move |_| {
+            ui.flush_pending_sends();
+            glib::Propagation::Proceed
+        });
+    }
 
     // ----- checking for mail on its own -----
     {
@@ -3658,5 +3931,48 @@ mod tests {
             bulk_undo_label(BulkAction::Delete, 4, true),
             "Deleted 4 conversations for good at the next check"
         );
+    }
+
+    #[test]
+    fn printable_page_escapes_headers_and_sanitizes_html() {
+        use super::printable_page;
+        let summary = hato_engine::MessageSummary {
+            account: "icloud".into(),
+            folder: "INBOX".into(),
+            uid: 1,
+            from_name: "Alice <Boss>".into(),
+            from_addr: "alice@example.test".into(),
+            to: "you@icloud.com".into(),
+            subject: "Q1 & Q2 <Plan>".into(),
+            preview: String::new(),
+            date: 1_700_000_000,
+            seen: true,
+            flagged: false,
+            has_attachments: false,
+            size: 120,
+            has_body: true,
+            message_id: None,
+            thread_key: "t".into(),
+        };
+        let html_body = hato_engine::MessageBody {
+            text: "Fallback".into(),
+            html: Some("<p>Hello <b>world</b></p><script>alert(1)</script>".into()),
+            raw: Vec::new(),
+        };
+        let doc = printable_page(&summary, Some(&html_body), false);
+        assert!(doc.contains("<h1>Q1 &amp; Q2 &lt;Plan&gt;</h1>"), "{doc}");
+        assert!(doc.contains("Alice &lt;Boss&gt; &lt;alice@example.test&gt;"), "{doc}");
+        assert!(doc.contains("<strong>To:</strong> you@icloud.com"), "{doc}");
+        assert!(doc.contains("default-src 'none'"), "{doc}");
+        assert!(!doc.contains("<script"), "{doc}");
+        assert!(doc.contains("<p>Hello <b>world</b></p>"), "{doc}");
+
+        let plain_body = hato_engine::MessageBody {
+            text: "Line 1 <tag>\nLine 2".into(),
+            html: None,
+            raw: Vec::new(),
+        };
+        let plain_doc = printable_page(&summary, Some(&plain_body), false);
+        assert!(plain_doc.contains("Line 1 &lt;tag&gt;\nLine 2"), "{plain_doc}");
     }
 }
