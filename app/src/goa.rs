@@ -1,24 +1,27 @@
 //! Accounts from GNOME Settings › Online Accounts.
 //!
-//! Google does not let small apps sign in to Gmail with their own key, so
-//! Hato does what Geary does: it uses the Google account already signed in to
-//! in GNOME Settings, and asks GNOME for a short-lived access token each time
-//! it connects. Hato never sees the Google password.
+//! Hato integrates directly with GNOME Online Accounts (`org.gnome.OnlineAccounts`)
+//! for both OAuth2 providers (Google, Microsoft 365 / Outlook.com) and
+//! password-based IMAP/SMTP accounts configured in GNOME Settings (such as
+//! iCloud, Fastmail, or Yahoo). Credentials stay inside GNOME Online Accounts
+//! and are fetched on demand so Hato never stores passwords itself.
 
 use gtk::gio;
 use gtk::glib;
+use gtk::prelude::ToVariant;
 
 const BUS: &str = "org.gnome.OnlineAccounts";
 const ROOT: &str = "/org/gnome/OnlineAccounts";
 const ACCOUNT: &str = "org.gnome.OnlineAccounts.Account";
 const MAIL: &str = "org.gnome.OnlineAccounts.Mail";
 const OAUTH2: &str = "org.gnome.OnlineAccounts.OAuth2Based";
+const PASSWORD: &str = "org.gnome.OnlineAccounts.PasswordBased";
 
-/// A mail account that GNOME Settings can sign in to with a token.
+/// A mail account managed by GNOME Settings › Online Accounts.
 #[derive(Debug, Clone)]
 pub struct OnlineAccount {
     pub path: String,
-    /// For example "Google".
+    /// Provider display name, e.g. "Google", "Microsoft 365", or "IMAP and SMTP".
     pub provider: String,
     pub email: String,
     pub display_name: String,
@@ -27,16 +30,24 @@ pub struct OnlineAccount {
     pub imap_user: String,
     pub smtp_host: String,
     pub smtp_tls: bool,
+    /// True when the account authenticates with `XOAUTH2` (`OAuth2Based`),
+    /// false when it uses a GOA-managed password (`PasswordBased`).
+    pub oauth: bool,
 }
 
-fn call(path: &str, interface: &str, method: &str) -> Result<glib::Variant, String> {
+fn call_with_args(
+    path: &str,
+    interface: &str,
+    method: &str,
+    args: Option<&glib::Variant>,
+) -> Result<glib::Variant, String> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).map_err(|e| e.to_string())?;
     bus.call_sync(
         Some(BUS),
         path,
         interface,
         method,
-        None,
+        args,
         None,
         gio::DBusCallFlags::NONE,
         15_000,
@@ -45,8 +56,16 @@ fn call(path: &str, interface: &str, method: &str) -> Result<glib::Variant, Stri
     .map_err(|e| e.message().to_string())
 }
 
-/// Mail accounts in GNOME Settings that sign in with a token. Empty when
-/// Online Accounts is not running or has none. Safe to call from a
+fn call(path: &str, interface: &str, method: &str) -> Result<glib::Variant, String> {
+    call_with_args(path, interface, method, None)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Mail accounts in GNOME Settings (both OAuth2 and PasswordBased IMAP/SMTP).
+/// Empty when Online Accounts is not running or has none. Safe to call from a
 /// background thread.
 pub fn accounts() -> Vec<OnlineAccount> {
     let Ok(reply) = call(ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects") else {
@@ -58,7 +77,9 @@ pub fn accounts() -> Vec<OnlineAccount> {
     let mut found = Vec::new();
     for (path, interfaces) in objects {
         let (Some(account), Some(mail)) = (interfaces.get(ACCOUNT), interfaces.get(MAIL)) else { continue };
-        if !interfaces.contains_key(OAUTH2) {
+        let is_oauth = interfaces.contains_key(OAUTH2);
+        let is_password = interfaces.contains_key(PASSWORD);
+        if !is_oauth && !is_password {
             continue;
         }
         let text = |p: &Props, key: &str| p.get(key).and_then(|v| v.get::<String>()).unwrap_or_default();
@@ -70,13 +91,23 @@ pub fn accounts() -> Vec<OnlineAccount> {
         let imap_host = text(mail, "ImapHost");
         let imap_ssl = flag(mail, "ImapUseSsl");
         let imap_tls = flag(mail, "ImapUseTls");
-        if email.is_empty() || imap_host.is_empty() || (!imap_ssl && !imap_tls) {
+        let (parsed_host, _) = host_and_port(&imap_host, 993);
+        if email.is_empty()
+            || imap_host.is_empty()
+            || (!imap_ssl && !imap_tls && !is_loopback_host(&parsed_host))
+        {
             continue;
         }
         let imap_user = text(mail, "ImapUserName");
         let smtp_ssl = flag(mail, "SmtpUseSsl");
         let smtp_starttls = flag(mail, "SmtpUseTls");
-        let smtp_host = if smtp_ssl || smtp_starttls { text(mail, "SmtpHost") } else { String::new() };
+        let raw_smtp_host = text(mail, "SmtpHost");
+        let (parsed_smtp_host, _) = host_and_port(&raw_smtp_host, 587);
+        let smtp_host = if smtp_ssl || smtp_starttls || is_loopback_host(&parsed_smtp_host) {
+            raw_smtp_host
+        } else {
+            String::new()
+        };
         found.push(OnlineAccount {
             path: path.as_str().to_string(),
             provider: text(account, "ProviderName"),
@@ -87,6 +118,7 @@ pub fn accounts() -> Vec<OnlineAccount> {
             smtp_tls: smtp_ssl,
             imap_host,
             email,
+            oauth: is_oauth,
         });
     }
     found.sort_by(|a, b| a.email.cmp(&b.email));
@@ -113,19 +145,34 @@ pub fn host_and_port(text: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-/// A fresh access token for the GNOME Settings account that signs in as
-/// `user` on `host`. Safe to call from a background thread.
-pub fn token(host: &str, user: &str) -> Result<String, String> {
+/// Fetches a fresh credential (OAuth2 access token or GOA-managed IMAP/SMTP
+/// password) from GNOME Settings for the account signing in as `user` on `host`.
+/// Safe to call from a background thread.
+pub fn secret(host: &str, user: &str, oauth: bool) -> Result<String, String> {
     let account = accounts()
         .into_iter()
         .find(|a| host_and_port(&a.imap_host, 993).0.eq_ignore_ascii_case(host) && a.imap_user.eq_ignore_ascii_case(user))
         .ok_or_else(|| format!("{user} is not signed in under Online Accounts in GNOME Settings"))?;
     // Renews the sign-in if it has run out.
     call(&account.path, ACCOUNT, "EnsureCredentials")?;
-    let reply = call(&account.path, OAUTH2, "GetAccessToken")?;
-    reply
-        .get::<(String, i32)>()
-        .map(|(token, _expires)| token)
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| "GNOME Settings did not return a sign-in token".to_string())
+    if oauth || account.oauth {
+        let reply = call(&account.path, OAUTH2, "GetAccessToken")?;
+        reply
+            .get::<(String, i32)>()
+            .map(|(token, _expires)| token)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "GNOME Settings did not return a sign-in token".to_string())
+    } else {
+        for key in ["imap-password", "smtp-password"] {
+            let args = (key,).to_variant();
+            if let Ok(reply) = call_with_args(&account.path, PASSWORD, "GetPassword", Some(&args)) {
+                if let Some((pw,)) = reply.get::<(String,)>() {
+                    if !pw.is_empty() {
+                        return Ok(pw);
+                    }
+                }
+            }
+        }
+        Err("GNOME Settings did not return a saved password for this account".to_string())
+    }
 }

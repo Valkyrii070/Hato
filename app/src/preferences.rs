@@ -138,7 +138,7 @@ pub fn open_preferences(ui: &Rc<Ui>) {
     for a in ui.store.accounts().unwrap_or_default() {
         let row = adw::ActionRow::builder()
             .title(glib::markup_escape_text(&a.name))
-            .subtitle(glib::markup_escape_text(&if a.oauth {
+            .subtitle(glib::markup_escape_text(&if a.goa {
                 format!("{} · signed in through GNOME Settings", a.host)
             } else {
                 a.host.clone()
@@ -188,7 +188,7 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                         ui.passwords.borrow_mut().remove(&a.name);
                         ui.unwatch(&a.name);
                         hato_engine::close_pooled_sessions(&a);
-                        if !a.oauth {
+                        if !a.goa {
                             let a = a.clone();
                             worker::run_plain(move |rt| rt.block_on(secrets::forget(&a)), |_| {});
                         }

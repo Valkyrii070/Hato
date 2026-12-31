@@ -418,6 +418,8 @@ button.hato-invite-btn:hover {
 .hato-prov-google { background-color: #e66100; }
 .hato-prov-microsoft { background-color: #007d85; }
 .hato-prov-fastmail { background-color: #813d9c; }
+.hato-prov-yahoo { background-color: #6001d2; }
+.hato-prov-proton { background-color: #6d4aff; }
 .hato-prov-other { background-color: #5e5c64; }
 .hato-provider-tag {
   background-color: alpha(@accent_bg_color, 0.16);

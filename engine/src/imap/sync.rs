@@ -191,7 +191,11 @@ fn classify_folders(names: &[async_imap::types::Name]) -> Vec<(String, Role)> {
     let mut out: Vec<(String, Role)> = Vec::new();
     let mut all_mail_idx: Option<usize> = None;
     for n in names {
-        if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
+        if n.attributes().iter().any(|a| match a {
+            NameAttribute::NoSelect | NameAttribute::Flagged => true,
+            NameAttribute::Extension(c) => c.eq_ignore_ascii_case("\\NonExistent"),
+            _ => false,
+        }) {
             continue;
         }
         let name = n.name().to_string();
@@ -455,7 +459,11 @@ where
         BatchKind::Flagged(on) => server_set_flag_selected(s, &set, "\\Flagged", *on).await,
         BatchKind::Archive => {
             let to = find_special(folders.as_deref().unwrap_or(&[]), Role::Archive)?;
-            server_move_selected(s, &set, &to, has_move, has_uidplus).await
+            if to == folder {
+                Ok(())
+            } else {
+                server_move_selected(s, &set, &to, has_move, has_uidplus).await
+            }
         }
         BatchKind::Junk => {
             let to = find_special(folders.as_deref().unwrap_or(&[]), Role::Junk)?;

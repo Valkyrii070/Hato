@@ -23,13 +23,13 @@ impl Ui {
         then: impl FnOnce(Option<String>) + 'static,
     ) {
         let then: Box<dyn FnOnce(Option<String>)> = Box::new(then);
-        if account.oauth {
-            let (host, user) = (account.host.clone(), account.username.clone());
+        if account.goa {
+            let (host, user, oauth) = (account.host.clone(), account.username.clone(), account.oauth);
             let ui = self.clone();
             worker::run_plain(
-                move |_rt| goa::token(&host, &user),
+                move |_rt| goa::secret(&host, &user, oauth),
                 move |result| match result.and_then(|r| r) {
-                    Ok(token) => then(Some(token)),
+                    Ok(secret) => then(Some(secret)),
                     Err(why) => {
                         if interactive {
                             ui.toast(&why);
@@ -137,7 +137,7 @@ impl Ui {
     /// Persists a password to the desktop keyring only after the server has
     /// accepted it, so a mistyped password never overwrites a saved one.
     pub(crate) fn save_verified_secret(self: &Rc<Self>, account: &Account, secret: &str) {
-        if !self.settings.borrow().keyring || account.oauth {
+        if !self.settings.borrow().keyring || account.goa {
             return;
         }
         let (a, p) = (account.clone(), secret.to_string());
@@ -156,7 +156,7 @@ impl Ui {
     /// again next time instead of retrying bad credentials.
     pub(crate) fn mark_sign_in_rejected(&self, account: &Account) {
         hato_engine::close_pooled_sessions(account);
-        if !account.oauth {
+        if !account.goa {
             self.passwords.borrow_mut().remove(&account.name);
             self.rejected.borrow_mut().insert(account.name.clone());
         }
@@ -245,11 +245,11 @@ impl Ui {
                                 // Mail written offline goes out first.
                                 let mut out = rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
                                 let mut res = rt.block_on(sync_inbox(store, &account, &secret));
-                                // If an OAuth access token expired mid-session, fetch a fresh
-                                // token from GNOME Online Accounts and retry once.
-                                if account.oauth && matches!(res, Err(hato_engine::Error::SignIn(_))) {
+                                // If a GNOME Online Accounts credential expired or changed mid-session,
+                                // fetch a fresh one from GNOME Online Accounts and retry once.
+                                if account.goa && matches!(res, Err(hato_engine::Error::SignIn(_))) {
                                     hato_engine::close_pooled_sessions(&account);
-                                    if let Ok(fresh) = goa::token(&account.host, &account.username) {
+                                    if let Ok(fresh) = goa::secret(&account.host, &account.username, account.oauth) {
                                         secret = fresh;
                                         let retry_out =
                                             rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();

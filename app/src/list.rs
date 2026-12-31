@@ -44,7 +44,15 @@ pub(crate) fn folder_label(f: &hato_engine::Folder) -> &str {
         Role::Archive => "Archive",
         Role::Trash => "Trash",
         Role::Junk => "Junk",
-        _ => &f.display,
+        _ => {
+            let d = f.display.as_str();
+            for prefix in ["[Gmail]/", "[Google Mail]/"] {
+                if d.len() > prefix.len() && d[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                    return &d[prefix.len()..];
+                }
+            }
+            d
+        }
     }
 }
 
@@ -1158,7 +1166,8 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use super::{bulk_undo_label, BulkAction};
+    use super::{bulk_undo_label, folder_label, BulkAction};
+    use hato_engine::{Folder, Role};
 
     #[test]
     fn bulk_undo_labels_handle_single_and_plural_actions() {
@@ -1170,5 +1179,22 @@ mod tests {
             bulk_undo_label(BulkAction::Delete, 4, true),
             "Deleted 4 conversations for good at the next check"
         );
+    }
+
+    #[test]
+    fn folder_label_strips_gmail_container_prefix_for_other_folders() {
+        let mk = |display: &str, role: Role| Folder {
+            name: display.to_string(),
+            display: display.to_string(),
+            role,
+            total: 0,
+            unread: 0,
+            last_sync: None,
+            partial: false,
+        };
+        assert_eq!(folder_label(&mk("[Gmail]/Important", Role::Other)), "Important");
+        assert_eq!(folder_label(&mk("[Google Mail]/Receipts", Role::Other)), "Receipts");
+        assert_eq!(folder_label(&mk("[Gmail]/All Mail", Role::Archive)), "Archive");
+        assert_eq!(folder_label(&mk("Work", Role::Other)), "Work");
     }
 }
