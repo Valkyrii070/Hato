@@ -150,7 +150,9 @@ impl Ui {
 
         self.set_flag_icon(m.flagged);
         self.refresh_read_menu(&m);
-        self.pictures_allowed.set(self.settings.borrow().remote_images);
+        let trusted_sender = self.store.sender_images_trusted(&m.from_addr).unwrap_or(false);
+        self.pictures_allowed
+            .set(self.settings.borrow().remote_images || trusted_sender);
 
         let body = self.body_of(&m);
         let unsub = body.as_ref().and_then(|b| hato_engine::unsubscribe_info(&b.raw));
@@ -180,7 +182,8 @@ impl Ui {
         } else {
             Vec::new()
         };
-        self.files.set_visible(!infos.is_empty() || !remote_parts.is_empty());
+        let total_files = infos.len() + remote_parts.len();
+        self.files.set_visible(total_files > 0);
         for info in infos {
             let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
@@ -214,6 +217,20 @@ impl Ui {
             let name = part.name.clone();
             button.connect_clicked(move |_| ui.save_remote_attachment(&m, &section, &name));
             self.files.insert(&button, -1);
+        }
+        if total_files >= 2 {
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            inner.append(&gtk::Image::from_icon_name("document-save-symbolic"));
+            inner.append(&gtk::Label::new(Some("Save All")));
+            let save_all = gtk::Button::builder()
+                .child(&inner)
+                .tooltip_text("Save all attachments to a folder")
+                .css_classes(["hato-chip"])
+                .build();
+            let ui = self.clone();
+            let m = m.clone();
+            save_all.connect_clicked(move |_| ui.save_all_attachments(&m));
+            self.files.insert(&save_all, -1);
         }
         let missing = body.is_none();
         self.show_body(body);
@@ -515,6 +532,7 @@ impl Ui {
             Some("win.junk"),
         );
         self.read_menu.append(Some("Print…"), Some("win.print"));
+        self.read_menu.append(Some("View Message Source…"), Some("win.view-source"));
     }
 
     /// Sends a quick inline reply from the bottom reading-pane pill, or opens full Compose if empty.
@@ -964,6 +982,99 @@ impl Ui {
         print_web.load_html(&html, None);
     }
 
+    /// Trusts the current message's sender so remote images always load for them.
+    pub(crate) fn trust_current_sender_images(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        if m.from_addr.trim().is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.trust_sender_images(&m.from_addr) {
+            self.toast(&e.to_string());
+            return;
+        }
+        self.pictures_allowed.set(true);
+        let body = self.body_of(&m);
+        self.show_body(body);
+        self.toast(&format!("Always loading remote images from {}", who(&m)));
+    }
+
+    /// Steps forward (`+1`, `J`) or backward (`-1`, `K`) through the message list.
+    pub(crate) fn step_list(self: &Rc<Self>, delta: i32) {
+        if self.select_mode.get() {
+            return;
+        }
+        let count = self.messages.borrow().len() as i32;
+        if count == 0 {
+            return;
+        }
+        let next = match self.list.selected_row().map(|r| r.index()) {
+            Some(i) => (i + delta).clamp(0, count - 1),
+            None => {
+                if delta >= 0 { 0 } else { count - 1 }
+            }
+        };
+        if let Some(row) = self.list.row_at_index(next) {
+            self.list.select_row(Some(&row));
+            row.grab_focus();
+        }
+    }
+
+    /// Opens a read-only monospace dialog showing the raw RFC 5322 headers and body.
+    pub(crate) fn view_source(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let Some(body) = self.body_of(&m) else {
+            self.toast("Wait for the message to finish downloading first");
+            return;
+        };
+        let raw_text = String::from_utf8_lossy(&body.raw).into_owned();
+        let text = gtk::TextView::builder()
+            .editable(false)
+            .cursor_visible(true)
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(14)
+            .bottom_margin(14)
+            .left_margin(16)
+            .right_margin(16)
+            .build();
+        text.buffer().set_text(&raw_text);
+        let scroll = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .child(&text)
+            .build();
+
+        let copy = gtk::Button::builder()
+            .label("Copy")
+            .tooltip_text("Copy raw message source to clipboard")
+            .css_classes(["flat"])
+            .build();
+        let header = adw::HeaderBar::new();
+        header.pack_start(&copy);
+        let view = adw::ToolbarView::builder().content(&scroll).build();
+        view.add_top_bar(&header);
+
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&view));
+        {
+            let toasts = toasts.clone();
+            let text = text.clone();
+            copy.connect_clicked(move |_| {
+                text.clipboard().set_text(&raw_text);
+                toasts.add_toast(adw::Toast::new("Message source copied"));
+            });
+        }
+
+        let dialog = adw::Dialog::builder()
+            .title("Message Source")
+            .content_width(720)
+            .content_height(560)
+            .child(&toasts)
+            .build();
+        dialog.add_css_class("hato");
+        dialog.present(Some(&self.window));
+    }
+
     /// Shows a GNOME-native dialog listing Hato's keyboard shortcuts.
     pub(crate) fn show_shortcuts(&self) {
         let dialog = adw::PreferencesDialog::builder()
@@ -991,6 +1102,7 @@ impl Ui {
             &[
                 ("New Message", "<Control>n"),
                 ("Reply", "<Control>r"),
+                ("Reply (single-key when reading)", "r"),
                 ("Reply to All", "<Control><Shift>r"),
                 ("Forward", "<Control><Shift>f"),
                 ("Bold / Italic / Underline (in Compose)", "<Control>b"),
@@ -1001,7 +1113,11 @@ impl Ui {
         add_group(
             "Reading & Organizing",
             &[
+                ("Next / Previous Conversation", "j"),
+                ("Previous Conversation", "k"),
+                ("Flag / Unflag Message", "s"),
                 ("Archive Conversation", "<Control>e"),
+                ("Delete Conversation", "Delete"),
                 ("Mark as Junk / Not Junk", "<Control><Shift>j"),
                 ("Mark as Read / Unread", "<Control><Shift>u"),
                 ("Older Message in Conversation", "<Alt>Up"),

@@ -641,4 +641,49 @@ impl Store {
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    // ----- Trusted remote-image senders -----
+
+    /// Always allows remote images from `address` (case-insensitive).
+    pub fn trust_sender_images(&self, address: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        if addr.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO trusted_sender (address) VALUES (?1)",
+            params![addr],
+        )?;
+        Ok(())
+    }
+
+    /// Stops automatically loading remote images for `address`.
+    pub fn untrust_sender_images(&self, address: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        self.conn
+            .execute("DELETE FROM trusted_sender WHERE address=?1", params![addr])?;
+        Ok(())
+    }
+
+    /// True when remote images are always allowed for `address`.
+    pub fn sender_images_trusted(&self, address: &str) -> Result<bool> {
+        let addr = address.trim().to_ascii_lowercase();
+        if addr.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM trusted_sender WHERE address=?1", params![addr], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// All sender addresses allowed to load remote images automatically.
+    pub fn trusted_image_senders(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT address FROM trusted_sender ORDER BY address")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 }

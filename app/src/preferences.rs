@@ -427,6 +427,46 @@ pub fn open_preferences(ui: &Rc<Ui>) {
     }
     page.add(&vips_group);
 
+    let trusted_group = adw::PreferencesGroup::builder()
+        .title("Trusted Image Senders")
+        .description("Senders whose remote pictures load automatically, even when remote pictures are blocked globally.")
+        .build();
+    let trusted = ui.store.trusted_image_senders().unwrap_or_default();
+    if trusted.is_empty() {
+        trusted_group.add(
+            &adw::ActionRow::builder()
+                .title("No trusted senders yet")
+                .subtitle("Click Always for Sender on any blocked-images banner to add one")
+                .build(),
+        );
+    } else {
+        for addr in trusted {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&addr))
+                .build();
+            let remove = gtk::Button::builder()
+                .label("Remove")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let ui = ui.clone();
+            let addr_copy = addr.clone();
+            let row2 = row.clone();
+            remove.connect_clicked(move |_| {
+                if let Err(e) = ui.store.untrust_sender_images(&addr_copy) {
+                    ui.toast(&e.to_string());
+                    return;
+                }
+                row2.set_visible(false);
+                ui.show_current();
+                ui.toast("Removed from trusted image senders");
+            });
+            row.add_suffix(&remove);
+            trusted_group.add(&row);
+        }
+    }
+    page.add(&trusted_group);
+
     page.add(&accounts);
 
     dialog.add(&page);

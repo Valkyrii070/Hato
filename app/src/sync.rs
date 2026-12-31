@@ -750,4 +750,182 @@ impl Ui {
         });
     }
 
+    /// Saves every attachment of `m` (either already in `body.raw` or deferred
+    /// via `BODYSTRUCTURE`) into a user-selected folder with collision-safe names.
+    pub(crate) fn save_all_attachments(self: &Rc<Self>, m: &MessageSummary) {
+        let body = self.body_of(m);
+        let inline_files: Vec<(String, Vec<u8>)> = body
+            .as_ref()
+            .map(|b| {
+                hato_engine::attachments(&b.raw)
+                    .into_iter()
+                    .filter_map(|info| {
+                        hato_engine::attachment_data(&b.raw, info.index).map(|data| (info.name, data))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !inline_files.is_empty() {
+            let dialog = gtk::FileDialog::builder()
+                .title("Save All Attachments")
+                .modal(true)
+                .build();
+            let ui = self.clone();
+            dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
+                let Ok(dir) = result else { return };
+                let (saved, failed) = write_files_to_folder(&dir, &inline_files);
+                report_bulk_save(&ui, saved, failed);
+            });
+            return;
+        }
+
+        // Deferred BODYSTRUCTURE attachments: choose folder first, then download missing parts.
+        let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&m.account)) else {
+            self.toast("Attachments could not be read from this message");
+            return;
+        };
+        let remote_parts = self
+            .store
+            .message_parts(&account, &m.folder, m.uid)
+            .unwrap_or_default();
+        if remote_parts.is_empty() {
+            self.toast("This message has no attachments to save");
+            return;
+        }
+        let dialog = gtk::FileDialog::builder()
+            .title("Save All Attachments")
+            .modal(true)
+            .build();
+        let ui = self.clone();
+        let folder = m.folder.clone();
+        let uid = m.uid;
+        dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let Ok(dir) = result else { return };
+            let ui2 = ui.clone();
+            let account2 = account.clone();
+            let folder2 = folder.clone();
+            let parts = remote_parts.clone();
+            ui.credential(&account.clone(), false, None, move |secret| {
+                let Some(secret) = secret else {
+                    ui2.toast("Sign in first to download attachments");
+                    return;
+                };
+                ui2.toast(&format!("Downloading {} attachments…", parts.len()));
+                let ui3 = ui2.clone();
+                let dir2 = dir.clone();
+                worker::run(
+                    db.clone(),
+                    move |store, rt| {
+                        let mut out = Vec::with_capacity(parts.len());
+                        for p in &parts {
+                            let data = rt
+                                .block_on(hato_engine::fetch_attachment_in(
+                                    store, &account2, &secret, &folder2, uid, &p.section,
+                                ))
+                                .map_err(|e| plain(&e))?;
+                            out.push((p.name.clone(), data));
+                        }
+                        Ok::<_, String>(out)
+                    },
+                    move |res| match res {
+                        Ok(Ok(files)) => {
+                            let (saved, failed) = write_files_to_folder(&dir2, &files);
+                            report_bulk_save(&ui3, saved, failed);
+                        }
+                        Ok(Err(why)) | Err(why) => {
+                            ui3.toast(&format!("Attachments could not be downloaded: {why}"))
+                        }
+                    },
+                );
+            });
+        });
+    }
+}
+
+/// Produces a safe, unique filename inside a folder, appending ` (2)`, ` (3)`
+/// before the extension if needed.
+pub(crate) fn unique_file_name(used: &mut std::collections::HashSet<String>, raw_name: &str) -> String {
+    let base_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.');
+    let clean = if base_name.is_empty() { "attachment" } else { base_name };
+    let key = clean.to_ascii_lowercase();
+    if used.insert(key) {
+        return clean.to_string();
+    }
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (clean, None),
+    };
+    let mut n = 2u32;
+    loop {
+        let candidate = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn write_files_to_folder(dir: &gio::File, files: &[(String, Vec<u8>)]) -> (usize, usize) {
+    let mut used = std::collections::HashSet::new();
+    let mut saved = 0usize;
+    let mut failed = 0usize;
+    for (name, data) in files {
+        let mut target_name = unique_file_name(&mut used, name);
+        let mut dest = dir.child(&target_name);
+        while dest.query_exists(gio::Cancellable::NONE) {
+            target_name = unique_file_name(&mut used, name);
+            dest = dir.child(&target_name);
+        }
+        if dest
+            .replace_contents(
+                data,
+                None,
+                false,
+                gio::FileCreateFlags::REPLACE_DESTINATION,
+                gio::Cancellable::NONE,
+            )
+            .is_ok()
+        {
+            saved += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (saved, failed)
+}
+
+fn report_bulk_save(ui: &Rc<Ui>, saved: usize, failed: usize) {
+    let msg = match (saved, failed) {
+        (0, _) => "Attachments could not be saved".to_string(),
+        (1, 0) => "Saved 1 attachment".to_string(),
+        (n, 0) => format!("Saved {n} attachments"),
+        (n, f) => format!("Saved {n} attachments ({f} could not be saved)"),
+    };
+    ui.toast(&msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_file_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn unique_file_name_deduplicates_and_strips_paths() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_file_name(&mut used, "../report.pdf"), "report.pdf");
+        assert_eq!(unique_file_name(&mut used, "REPORT.PDF"), "REPORT (2).PDF");
+        assert_eq!(unique_file_name(&mut used, "report.pdf"), "report (3).pdf");
+        assert_eq!(unique_file_name(&mut used, "README"), "README");
+        assert_eq!(unique_file_name(&mut used, "README"), "README (2)");
+        assert_eq!(unique_file_name(&mut used, "..."), "attachment");
+    }
 }
