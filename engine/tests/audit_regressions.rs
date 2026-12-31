@@ -87,6 +87,7 @@ async fn remove_account_cleans_undo_stash_draft_gone_and_lightweight_counts() {
         origin_id: None,
         subject: "Draft".into(),
         body: "Hello".into(),
+        html: None,
         in_reply_to: None,
         references: vec![],
         updated: 0,
@@ -937,5 +938,48 @@ async fn refused_draft_cleanup_search_keeps_stale_copy_for_retry() {
         server.lock().unwrap().folder("Drafts").messages.is_empty(),
         "draft_gone must stay queued after a refused search so the next sync cleans up the stale copy"
     );
+}
+
+#[tokio::test]
+async fn html_draft_persists_and_syncs_as_multipart_alternative() {
+    let (imap, server) = start().await;
+    let store = Store::open_in_memory().unwrap();
+    let a = account(&store, imap);
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+
+    let html = "<!doctype html><html><body><div><b>Important</b> <i>update</i></div></body></html>";
+    let draft = hato_engine::Draft {
+        account: a.name.clone(),
+        to: "bob@example.test".into(),
+        subject: "Formatted draft".into(),
+        body: "Important update".into(),
+        html: Some(html.into()),
+        ..Default::default()
+    };
+    let id = store.save_draft(&draft, 1_700_000_100).unwrap();
+
+    // 1. HTML survives local SQLite round-trip.
+    let loaded = store.drafts().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, id);
+    assert_eq!(loaded[0].html.as_deref(), Some(html));
+
+    // 2. HTML syncs to the IMAP Drafts folder as multipart/alternative and
+    //    survives syncing back into another client + draft_from_message.
+    sync_inbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    let raw = server.lock().unwrap().folder("Drafts").messages[0].raw.clone();
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert!(raw_str.contains("Content-Type: multipart/alternative;"), "{raw_str}");
+
+    let store2 = Store::open_in_memory().unwrap();
+    let a2 = account(&store2, imap);
+    sync_inbox(&store2, &a2, TEST_PASSWORD).await.unwrap();
+    hato_engine::sync_folder(&store2, &a2, TEST_PASSWORD, "Drafts").await.unwrap();
+    let remote = store2.server_drafts(&a2).unwrap();
+    assert_eq!(remote.len(), 1);
+    let body = store2.body_of(&remote[0]).unwrap().expect("draft body downloaded");
+    let reopened = hato_engine::draft_from_message(&remote[0], &body);
+    assert_eq!(reopened.body.trim(), "Important update");
+    assert_eq!(reopened.html.as_deref().map(str::trim), Some(html));
 }
 

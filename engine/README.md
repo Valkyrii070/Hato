@@ -147,9 +147,11 @@ Stage 9, the audit batches:
   brought in. A server that refuses non-English search text is reported
   plainly instead of looking like "nothing found", and draft clean-up
   verifies search acceptance before forgetting a remote draft copy.
-- Attached files are kept with drafts, locally and in the copy on the
-  server. Large messages are fetched in parts on demand via
-  `BODYSTRUCTURE` and `fetch_attachment_in`.
+- Attached files and rich-text HTML bodies (`Draft::html`) are kept with
+  drafts locally and uploaded to the server's Drafts folder as
+  `multipart/alternative` (or `multipart/mixed` when files are attached).
+  Large messages are fetched in parts on demand via `BODYSTRUCTURE` and
+  `fetch_attachment_in`.
 - `Action::Junk` / `imap::junk` moves mail to the account's Junk folder
   with offline queueing and Undo support.
 - Waiting for new mail can be cancelled at once.

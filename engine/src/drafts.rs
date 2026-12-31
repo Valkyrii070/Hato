@@ -40,6 +40,7 @@ pub fn draft_from_message(summary: &MessageSummary, body: &MessageBody) -> Draft
             .unwrap_or_default(),
         subject: summary.subject.clone(),
         body: body.text.replace("\r\n", "\n").trim_end().to_string(),
+        html: body.html.clone(),
         in_reply_to,
         references,
         updated: summary.date,
@@ -224,7 +225,39 @@ pub(crate) fn draft_raw(
         head.push_str(&format!("References: {}\r\n", chain.join("\r\n ")));
     }
     let body_crlf = draft.body.replace("\r\n", "\n").replace('\n', "\r\n");
+    let html_part = draft.html.as_deref().filter(|h| !h.trim().is_empty());
+    // Standard base64 never emits `-` or `_`, so these boundaries cannot
+    // collide with any encoded part body.
+    let alt_boundary = format!("----hato_alt_{}_{}", draft.id, now);
+    let mix_boundary = format!("----hato_draft_{}_{}", draft.id, now);
+
+    let push_alt_body = |raw: &mut Vec<u8>, html: &str| {
+        raw.extend_from_slice(
+            format!(
+                "--{alt_boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        push_base64_lines(raw, body_crlf.as_bytes());
+        raw.extend_from_slice(
+            format!(
+                "--{alt_boundary}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        push_base64_lines(raw, html.as_bytes());
+        raw.extend_from_slice(format!("--{alt_boundary}--\r\n").as_bytes());
+    };
+
     if attachments.is_empty() {
+        if let Some(html) = html_part {
+            head.push_str(&format!(
+                "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+            ));
+            let mut raw = head.into_bytes();
+            push_alt_body(&mut raw, html);
+            return raw;
+        }
         head.push_str(
             "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
         );
@@ -233,20 +266,27 @@ pub(crate) fn draft_raw(
         return raw;
     }
 
-    // Standard base64 never emits `-` or `_`, so this boundary cannot collide
-    // with any encoded part body.
-    let boundary = format!("----hato_draft_{}_{}", draft.id, now);
     head.push_str(&format!(
-        "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        "X-Mailer: Hato\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{mix_boundary}\"\r\n\r\n"
     ));
     let mut raw = head.into_bytes();
-    raw.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    push_base64_lines(&mut raw, body_crlf.as_bytes());
+    if let Some(html) = html_part {
+        raw.extend_from_slice(
+            format!(
+                "--{mix_boundary}\r\nContent-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        push_alt_body(&mut raw, html);
+    } else {
+        raw.extend_from_slice(
+            format!(
+                "--{mix_boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        push_base64_lines(&mut raw, body_crlf.as_bytes());
+    }
 
     for att in attachments {
         let mime = safe_mime(&att.mime);
@@ -257,13 +297,13 @@ pub(crate) fn draft_raw(
         };
         raw.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                "--{mix_boundary}\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
             )
             .as_bytes(),
         );
         push_base64_lines(&mut raw, &att.data);
     }
-    raw.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    raw.extend_from_slice(format!("--{mix_boundary}--\r\n").as_bytes());
     raw
 }
 
@@ -365,5 +405,46 @@ mod tests {
         assert_eq!(parts::attachment_data(&raw, listed[1].index).unwrap(), b"Line 1\nLine 2");
         let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
         assert_eq!(parsed.body_text(0).unwrap().trim(), "See attached PDF.");
+    }
+
+    #[test]
+    fn draft_raw_round_trips_html_and_attachments() {
+        let account = test_account();
+        let html = "<!doctype html><html><body><div>Hello <b>world</b></div></body></html>";
+        let draft = Draft {
+            id: 43,
+            account: "test".into(),
+            to: "a@example.test".into(),
+            subject: "Styled".into(),
+            body: "Hello world".into(),
+            html: Some(html.into()),
+            ..Draft::default()
+        };
+
+        // 1. HTML-only draft -> multipart/alternative
+        let raw_alt = draft_raw(&account, &draft, &[], "draft-43a@example.test", 1_700_000_001);
+        let alt_text = String::from_utf8_lossy(&raw_alt);
+        assert!(alt_text.contains("Content-Type: multipart/alternative;"), "{alt_text}");
+        let parsed = mail_parser::MessageParser::default().parse(&raw_alt).unwrap();
+        assert_eq!(parsed.body_text(0).unwrap().trim(), "Hello world");
+        assert_eq!(parsed.body_html(0).unwrap().trim(), html);
+
+        // 2. HTML + attachment draft -> multipart/mixed wrapping multipart/alternative + file
+        let files = vec![Attachment {
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+            data: b"Attached note".to_vec(),
+        }];
+        let raw_mix = draft_raw(&account, &draft, &files, "draft-43b@example.test", 1_700_000_002);
+        let mix_text = String::from_utf8_lossy(&raw_mix);
+        assert!(mix_text.contains("Content-Type: multipart/mixed;"), "{mix_text}");
+        assert!(mix_text.contains("Content-Type: multipart/alternative;"), "{mix_text}");
+        let parsed_mix = mail_parser::MessageParser::default().parse(&raw_mix).unwrap();
+        assert_eq!(parsed_mix.body_text(0).unwrap().trim(), "Hello world");
+        assert_eq!(parsed_mix.body_html(0).unwrap().trim(), html);
+        let listed = parts::attachments(&raw_mix);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "note.txt");
+        assert_eq!(parts::attachment_data(&raw_mix, listed[0].index).unwrap(), b"Attached note");
     }
 }
