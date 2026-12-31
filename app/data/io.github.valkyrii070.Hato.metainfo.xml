@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.valkyrii070.Hato</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Hato</name>
+  <summary>Fast, native mail for GNOME</summary>
+
+  <description>
+    <p>
+      Hato is a modern mail client for the GNOME desktop built with GTK4,
+      libadwaita, and a dedicated Rust IMAP/SMTP engine. Designed for clarity,
+      speed, and privacy, it pairs an offline-first conversation view with
+      native GNOME Online Accounts integration.
+    </p>
+    <ul>
+      <li>Unified All Inboxes, VIPs, Today, Remind Me, and Flagged smart mailboxes</li>
+      <li>GNOME Online Accounts support for Google/Gmail, Microsoft/Outlook, and IMAP/SMTP accounts without storing passwords in Hato</li>
+      <li>Modern IMAP engine with IDLE instant delivery, CONDSTORE, QRESYNC, LIST-STATUS, COMPRESS=DEFLATE, and lazy attachment downloads</li>
+      <li>Offline Outbox with Undo Send and Send Later scheduled delivery</li>
+      <li>Per-account From aliases and Reply-To (iCloud aliases, Hide My Email, Gmail "Send mail as")</li>
+      <li>Inline Calendar Invitation cards with RFC 6047 RSVP replies</li>
+      <li>Privacy-first reading pane with per-sender remote image trust and one-click List-Unsubscribe</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.valkyrii070.Hato.desktop</launchable>
+  <url type="homepage">https://github.com/Valkyrii070/Hato</url>
+  <url type="bugtracker">https://github.com/Valkyrii070/Hato/issues</url>
+  <url type="vcs-browser">https://github.com/Valkyrii070/Hato</url>
+
+  <developer id="io.github.valkyrii070">
+    <name>Hato Contributors</name>
+  </developer>
+
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </recommends>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-31">
+      <description>
+        <p>Initial feature-complete release with GNOME Online Accounts, iCloud and Gmail support, smart mailboxes, calendar invitations, and offline-first sync.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -375,7 +375,7 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     b
 }
 
-fn build(app: &adw::Application, demo: bool, open_first: bool) {
+fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>> {
     let (store, db, settings) = if demo {
         let s = Store::open_in_memory().expect("an in-memory store opens");
         s.fill_with_demo_mail(unix_now()).expect("sample mail loads");
@@ -405,7 +405,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                     .content(&view)
                     .build();
                 win.present();
-                return;
+                return None;
             }
         }
     };
@@ -1581,13 +1581,35 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     window.present();
     ui.list.grab_focus();
+    Some(ui)
+}
+
+/// Filters Hato's custom CLI flags (`--demo`, `--open-first`) while keeping
+/// `argv[0]` and any `mailto:` URIs for GTK's `HANDLES_OPEN` dispatch.
+fn collect_gtk_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(bin) = args.first() {
+        out.push(bin.clone());
+    }
+    for arg in args.iter().skip(1) {
+        if arg.len() >= 7 && arg[..7].eq_ignore_ascii_case("mailto:") {
+            out.push(arg.clone());
+        }
+    }
+    out
 }
 
 fn main() -> glib::ExitCode {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let raw_args: Vec<String> = std::env::args().collect();
+    let demo = raw_args.iter().any(|a| a == "--demo");
     // For screenshots of the sample mail: start with the newest message open.
-    let open_first = demo && std::env::args().any(|a| a == "--open-first");
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let open_first = demo && raw_args.iter().any(|a| a == "--open-first");
+    let gtk_args = collect_gtk_args(&raw_args);
+
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
     app.connect_startup(|_| {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(include_str!("style.css"));
@@ -1605,22 +1627,46 @@ fn main() -> glib::ExitCode {
             }
         }
     });
-    app.connect_activate(move |app| {
-        // A second launch brings the window forward instead of opening another.
-        if let Some(window) = app.active_window() {
-            window.present();
-            return;
+
+    let active_ui: Rc<RefCell<Option<Rc<Ui>>>> = Rc::new(RefCell::new(None));
+    let ensure_ui = move |app: &adw::Application, slot: &Rc<RefCell<Option<Rc<Ui>>>>| -> Option<Rc<Ui>> {
+        if let Some(ui) = slot.borrow().clone() {
+            if app.active_window().is_some() {
+                ui.window.present();
+                return Some(ui);
+            }
         }
-        build(app, demo, open_first)
-    });
-    // Our own flags are read above; GTK gets none.
-    app.run_with_args::<&str>(&[])
+        let built = build(app, demo, open_first);
+        *slot.borrow_mut() = built.clone();
+        built
+    };
+
+    {
+        let active_ui = active_ui.clone();
+        app.connect_activate(move |app| {
+            let _ = ensure_ui(app, &active_ui);
+        });
+    }
+    {
+        let active_ui = active_ui.clone();
+        app.connect_open(move |app, files, _| {
+            let Some(ui) = ensure_ui(app, &active_ui) else { return };
+            for file in files {
+                let uri = file.uri();
+                if let Some(start) = html::parse_mailto(&uri) {
+                    compose::open(&ui, start);
+                }
+            }
+        });
+    }
+
+    app.run_with_args(&gtk_args)
 }
 
 
 #[cfg(test)]
 mod tests {
-    use super::{account_color_class, goa};
+    use super::{account_color_class, collect_gtk_args, goa};
 
     #[test]
     fn goa_host_and_port_handles_ipv6_literals() {
@@ -1636,5 +1682,20 @@ mod tests {
         assert_eq!(account_color_class("you@icloud.com"), "hato-acct-0");
         assert_eq!(account_color_class("Gmail"), "hato-acct-1");
         assert_eq!(account_color_class("Work"), account_color_class("work"));
+    }
+
+    #[test]
+    fn collect_gtk_args_strips_demo_flags_and_preserves_mailto_uris() {
+        let args: Vec<String> = vec![
+            "hato".into(),
+            "--demo".into(),
+            "--open-first".into(),
+            "MAILTO:alex@icloud.com?subject=Hello".into(),
+            "https://ignored.example".into(),
+        ];
+        assert_eq!(
+            collect_gtk_args(&args),
+            vec!["hato", "MAILTO:alex@icloud.com?subject=Hello"]
+        );
     }
 }
