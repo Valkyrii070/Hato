@@ -1,0 +1,45 @@
+{
+  "id": "io.github.valkyrii070.Hato",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "48",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "command": "hato",
+  "finish-args": [
+    "--share=ipc",
+    "--share=network",
+    "--socket=fallback-x11",
+    "--socket=wayland",
+    "--device=dri",
+    "--talk-name=org.gnome.OnlineAccounts",
+    "--talk-name=org.freedesktop.secrets",
+    "--talk-name=org.freedesktop.Notifications"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/hato/cargo"
+    }
+  },
+  "modules": [
+    {
+      "name": "hato",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --manifest-path app/Cargo.toml --release",
+        "install -Dm755 app/target/release/hato /app/bin/hato",
+        "install -Dm644 app/data/io.github.valkyrii070.Hato.desktop /app/share/applications/io.github.valkyrii070.Hato.desktop",
+        "install -Dm644 app/data/io.github.valkyrii070.Hato.metainfo.xml /app/share/metainfo/io.github.valkyrii070.Hato.metainfo.xml",
+        "install -Dm644 app/data/io.github.valkyrii070.Hato.svg /app/share/icons/hicolor/scalable/apps/io.github.valkyrii070.Hato.svg"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "."
+        }
+      ]
+    }
+  ]
+}
