@@ -122,8 +122,16 @@ and are queued for the server, so they work offline.
 - Print Message (`Ctrl+P` or the reading pane's More menu) renders a
   headered, CSP-sandboxed copy of either HTML or plain-text mail via the
   system print dialog.
-- Conversation thread bar with Previous/Next navigation, position counter,
-  and flag/attachment indicators on thread pills.
+- Stacked collapsible conversation cards in the reading pane with subject
+  metadata subtitle, floating pill toolbar clusters, pinned inline
+  Quick-Reply bar, and softly padded rounded paper framing for dark-mode
+  HTML mail.
+- Message list sender avatars, accent-blue selected rows, quick filter
+  pills (`All`, `Unread`, `Flagged`, `Files`), per-account color dots, and
+  clean HTML preview spacing.
+- Borderless Compose header (`To`, collapsible `Cc / Bcc`, `From` with
+  account dot, `Subject`), dimmed reply quotes and signatures, and a bottom
+  `Attach` / `Format` / `Draft saved` bar.
 - Keyboard shortcuts dialog (`Ctrl+?` or Main Menu → Keyboard Shortcuts)
   covering Compose (`Ctrl+N`), Reply (`Ctrl+R`), Reply All
   (`Ctrl+Shift+R`), Forward (`Ctrl+Shift+F`), Archive (`Ctrl+E`), Junk

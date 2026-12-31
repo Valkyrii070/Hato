@@ -258,7 +258,7 @@ fn signature_block(ui: &Ui, account: &str) -> String {
 
 /// Suggests addresses under an address field while typing. Clicking a
 /// suggestion, or pressing Tab or Enter, takes the first one.
-fn suggest_addresses(ui: &Rc<Ui>, row: &adw::EntryRow) {
+fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).can_focus(false).build();
     let popover = gtk::Popover::builder()
         .autohide(false)
@@ -380,6 +380,46 @@ fn forwarded(original: &MessageSummary, text: &str) -> String {
     )
 }
 
+/// Visually dims quoted reply blocks, forwarded blocks, `>` lines, and trailing
+/// `-- ` signatures inside the compose editor without affecting sent HTML.
+fn apply_quote_dimming(buffer: &gtk::TextBuffer, dim_tag: &gtk::TextTag) {
+    let start = buffer.start_iter();
+    let end = buffer.end_iter();
+    buffer.remove_tag(dim_tag, &start, &end);
+    let full = buffer.text(&start, &end, false).to_string();
+    let byte_to_char = |idx: usize| full[..idx].chars().count() as i32;
+
+    // 1. Everything from a reply/forward attribution block onward is dimmed.
+    let mut quote_from: Option<usize> = None;
+    for marker in ["\n\nOn ", "\n\n---------- Forwarded message ----------"] {
+        if let Some(pos) = full.find(marker) {
+            quote_from = Some(quote_from.map_or(pos + 2, |prev| prev.min(pos + 2)));
+        }
+    }
+    if let Some(pos) = quote_from {
+        let s = buffer.iter_at_offset(byte_to_char(pos));
+        let e = buffer.end_iter();
+        buffer.apply_tag(dim_tag, &s, &e);
+    }
+
+    // 2. Also dim any individual `>` quote lines or `-- ` signature lines above it.
+    let scan_end = quote_from.unwrap_or(full.len());
+    let mut offset_bytes = 0usize;
+    let mut in_sig = false;
+    for line in full[..scan_end].split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "--" || trimmed == "-- " {
+            in_sig = true;
+        }
+        if in_sig || trimmed.starts_with('>') {
+            let s = buffer.iter_at_offset(byte_to_char(offset_bytes));
+            let e = buffer.iter_at_offset(byte_to_char(offset_bytes + line.len()));
+            buffer.apply_tag(dim_tag, &s, &e);
+        }
+        offset_bytes += line.len();
+    }
+}
+
 pub fn open(ui: &Rc<Ui>, start: Start) {
     let accounts = ui.store.accounts().unwrap_or_default();
     if accounts.is_empty() {
@@ -390,27 +430,91 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let names: Vec<String> = accounts
         .iter()
         .map(|a| match &a.smtp {
-            Some(s) if !s.from_addr.is_empty() => format!("{}  ({})", a.name, s.from_addr),
+            Some(s) if !s.from_addr.is_empty() => format!("{}  ·  {}", a.name, s.from_addr),
             _ => a.name.clone(),
         })
         .collect();
-    let from = adw::ComboRow::builder()
-        .title("From")
+    let from = gtk::DropDown::builder()
         .model(&gtk::StringList::new(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+        .hexpand(true)
+        .halign(gtk::Align::Start)
+        .css_classes(["hato-flat-dropdown"])
         .build();
-    let to = adw::EntryRow::builder().title("To").build();
-    let cc = adw::EntryRow::builder().title("Cc").build();
-    let bcc = adw::EntryRow::builder().title("Bcc").build();
-    let subject = adw::EntryRow::builder().title("Subject").build();
-    let fields = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
+    let from_dot_holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    from_dot_holder.set_valign(gtk::Align::Center);
+
+    let to = gtk::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("Recipients")
+        .css_classes(["hato-flat-entry"])
         .build();
-    fields.append(&from);
-    fields.append(&to);
-    fields.append(&cc);
-    fields.append(&bcc);
-    fields.append(&subject);
+    let cc = gtk::Entry::builder()
+        .hexpand(true)
+        .css_classes(["hato-flat-entry"])
+        .build();
+    let bcc = gtk::Entry::builder()
+        .hexpand(true)
+        .css_classes(["hato-flat-entry"])
+        .build();
+    let subject = gtk::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("Subject")
+        .css_classes(["hato-flat-entry"])
+        .build();
+
+    let cc_toggle = gtk::ToggleButton::builder()
+        .label("Cc / Bcc")
+        .css_classes(["flat", "hato-dim"])
+        .valign(gtk::Align::Center)
+        .build();
+
+    fn field_row(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_valign(gtk::Align::Center);
+        row.append(
+            &gtk::Label::builder()
+                .label(label)
+                .xalign(0.0)
+                .css_classes(["hato-field-label"])
+                .build(),
+        );
+        row.append(widget);
+        row
+    }
+
+    let to_row = field_row("To", &to);
+    to_row.append(&cc_toggle);
+
+    let cc_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    cc_box.append(&field_row("Cc", &cc));
+    cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    cc_box.append(&field_row("Bcc", &bcc));
+    cc_box.set_visible(false);
+
+    let from_inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    from_inner.set_valign(gtk::Align::Center);
+    from_inner.append(&from_dot_holder);
+    from_inner.append(&from);
+    let from_row = field_row("From", &from_inner);
+    let subject_row = field_row("Subject", &subject);
+
+    let fields = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .css_classes(["hato-compose-fields"])
+        .build();
+    fields.append(&to_row);
+    fields.append(&cc_box);
+    fields.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    fields.append(&from_row);
+    fields.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    fields.append(&subject_row);
+
+    {
+        let cc_box = cc_box.clone();
+        cc_toggle.connect_toggled(move |b| cc_box.set_visible(b.is_active()));
+    }
 
     let text = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -427,6 +531,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         text.buffer().create_tag(Some("italic"), &[("style", &gtk::pango::Style::Italic)]).expect("a new tag"),
         text.buffer().create_tag(Some("underline"), &[("underline", &gtk::pango::Underline::Single)]).expect("a new tag"),
     ];
+    let dim_tag = text
+        .buffer()
+        .create_tag(Some("dim-quote"), &[("foreground", &"#77767b")])
+        .expect("a new tag");
     let text_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -580,6 +688,23 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             "New Message"
         }
     };
+    if !cc.text().trim().is_empty() || !bcc.text().trim().is_empty() {
+        cc_toggle.set_active(true);
+    }
+    let update_from_dot = {
+        let from_dot_holder = from_dot_holder.clone();
+        let accounts = accounts.clone();
+        move |idx: u32| {
+            while let Some(child) = from_dot_holder.first_child() {
+                from_dot_holder.remove(&child);
+            }
+            if let Some(acct) = accounts.get(idx as usize) {
+                from_dot_holder.append(&crate::account_dot(&acct.name));
+            }
+        }
+    };
+    update_from_dot(from.selected());
+    apply_quote_dimming(&text.buffer(), &dim_tag);
     if cursor_at_top {
         let start_iter = text.buffer().start_iter();
         text.buffer().place_cursor(&start_iter);
@@ -638,25 +763,24 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     };
     rebuild_chips();
 
-    let body = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_start(12)
-        .margin_end(12)
-        .margin_bottom(12)
-        .build();
-    body.append(&fields);
-    body.append(&chips);
-    body.append(&text_scroll);
-    let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&body));
-
-    let cancel = gtk::Button::with_label("Cancel");
+    let cancel = gtk::Button::builder().label("Cancel").css_classes(["flat"]).build();
     let send = gtk::Button::builder().label("Send").css_classes(["suggested-action", "pill"]).build();
     let attach = gtk::Button::builder()
-        .icon_name("mail-attachment-symbolic")
+        .label("Attach")
         .tooltip_text("Attach Files")
+        .css_classes(["pill-btn"])
         .build();
+    let format_toggle = gtk::ToggleButton::builder()
+        .label("Format")
+        .tooltip_text("Bold, italic, and underline (Ctrl+B, I, U)")
+        .css_classes(["pill-btn"])
+        .build();
+    let draft_status = gtk::Label::builder()
+        .xalign(1.0)
+        .hexpand(true)
+        .css_classes(["hato-dim"])
+        .build();
+
     let header_title = adw::WindowTitle::new(title, "");
     let header = adw::HeaderBar::builder()
         .show_end_title_buttons(false)
@@ -664,8 +788,16 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .title_widget(&header_title)
         .build();
     header.pack_start(&cancel);
+    header.pack_end(&send);
+
+    let toasts = adw::ToastOverlay::new();
+
     // Bold, italic, underline for the selected text. Also Ctrl+B, I and U.
-    let formats = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).css_classes(["linked"]).build();
+    let formats = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .visible(false)
+        .build();
     let apply_format: Rc<dyn Fn(usize)> = {
         let (text, tags, toasts) = (text.clone(), format_tags.clone(), toasts.clone());
         Rc::new(move |k: usize| {
@@ -683,9 +815,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         })
     };
     for (k, (icon, tip)) in [
-        ("format-text-bold-symbolic", "Bold"),
-        ("format-text-italic-symbolic", "Italic"),
-        ("format-text-underline-symbolic", "Underline"),
+        ("format-text-bold-symbolic", "Bold (Ctrl+B)"),
+        ("format-text-italic-symbolic", "Italic (Ctrl+I)"),
+        ("format-text-underline-symbolic", "Underline (Ctrl+U)"),
     ]
     .into_iter()
     .enumerate()
@@ -695,7 +827,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         button.connect_clicked(move |_| apply_format(k));
         formats.append(&button);
     }
-    header.pack_start(&formats);
+    {
+        let formats = formats.clone();
+        format_toggle.connect_toggled(move |b| formats.set_visible(b.is_active()));
+    }
     {
         let keys = gtk::EventControllerKey::new();
         let apply_format = apply_format.clone();
@@ -714,8 +849,31 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         });
         text.add_controller(keys);
     }
-    header.pack_end(&send);
-    header.pack_end(&attach);
+
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk::Align::Center)
+        .css_classes(["hato-compose-footer"])
+        .build();
+    footer.append(&attach);
+    footer.append(&format_toggle);
+    footer.append(&formats);
+    footer.append(&draft_status);
+
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    body.append(&fields);
+    body.append(&chips);
+    body.append(&text_scroll);
+    body.append(&footer);
+    toasts.set_child(Some(&body));
+
     let view = adw::ToolbarView::builder().content(&toasts).build();
     view.add_top_bar(&header);
 
@@ -730,7 +888,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     window.add_css_class("hato");
 
-    // Swap account signatures cleanly when the user changes the From account.
+    // Swap account signatures and account color dot when changing From.
     {
         let previous_from = Rc::new(Cell::new(from.selected()));
         let ui = ui.clone();
@@ -738,6 +896,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let text = text.clone();
         from.connect_selected_notify(move |drop_down| {
             let next = drop_down.selected();
+            update_from_dot(next);
             let prev = previous_from.replace(next);
             if prev == next {
                 return;
@@ -826,10 +985,14 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         Rc::new(RefCell::new((initial.clone(), initial_attachments.clone())));
     let finished = Rc::new(Cell::new(false));
 
-    // Clear the "Draft saved" subtitle as soon as the user keeps editing.
+    // Keep quote/signature dimming updated and clear "Draft saved" when editing.
     {
-        let header_title = header_title.clone();
-        text.buffer().connect_changed(move |_| header_title.set_subtitle(""));
+        let draft_status = draft_status.clone();
+        let dim_tag = dim_tag.clone();
+        text.buffer().connect_changed(move |buf| {
+            draft_status.set_label("");
+            apply_quote_dimming(buf, &dim_tag);
+        });
     }
 
     // Auto-save drafts every 30 seconds while editing (not for Outbox items or demo mode).
@@ -841,7 +1004,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let draft_id = draft_id.clone();
         let last_saved = last_saved.clone();
         let finished = finished.clone();
-        let header_title = header_title.clone();
+        let draft_status = draft_status.clone();
         let initial_body = initial.body.clone();
         let initial_html = initial.html.clone();
         glib::timeout_add_seconds_local(30, move || {
@@ -874,7 +1037,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     let mut saved_snap = now;
                     saved_snap.id = id;
                     *last_saved.borrow_mut() = (saved_snap, cur_files);
-                    header_title.set_subtitle("Draft saved");
+                    draft_status.set_label("Draft saved");
                     if was_new {
                         ui.rebuild_nav();
                     }
@@ -1366,6 +1529,63 @@ fn dispatch_send_background(
             }
         },
     );
+}
+
+/// Sends a quick inline reply from the reading pane's bottom bar, honouring the
+/// user's signature and Undo Send delay. Returns `true` when accepted for sending.
+pub fn send_quick_reply(ui: &Rc<Ui>, original: &MessageSummary, reply_text: &str) -> bool {
+    if ui.db.is_none() {
+        ui.toast("Sample mail cannot be sent");
+        return false;
+    }
+    let Some(account) = ui.store.account(&original.account).ok().flatten() else {
+        ui.toast("Account not found");
+        return false;
+    };
+    if account.smtp.is_none() {
+        ui.toast("Sending is not set up for this account yet");
+        return false;
+    }
+    let body = ui.body_of(original);
+    let sig = signature_block(ui, &account.name);
+    let quote = quoted(original, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""));
+    let full_body = format!("{reply_text}{sig}{quote}");
+    let out = Outgoing::reply_to(original, &full_body);
+    let out = match &body {
+        Some(b) => out.in_conversation(&b.raw),
+        None => out,
+    };
+    if out.to.is_empty() {
+        ui.toast("Could not determine a reply address");
+        return false;
+    }
+    let as_draft = Draft {
+        id: 0,
+        account: account.name.clone(),
+        to: out.to.join(", "),
+        cc: out.cc.join(", "),
+        bcc: out.bcc.join(", "),
+        remote_id: None,
+        origin_id: None,
+        subject: out.subject.clone(),
+        body: out.body.clone(),
+        html: None,
+        in_reply_to: out.in_reply_to.clone(),
+        references: out.references.clone(),
+        updated: 0,
+    };
+    let ui2 = ui.clone();
+    let acct = account.clone();
+    ui.credential(&account, true, None, move |secret| {
+        let Some(password) = secret else { return };
+        let delay = ui2.settings.borrow().undo_send_seconds;
+        if delay > 0 {
+            schedule_delayed_send(ui2, acct, password, out, as_draft, 0, 0, delay);
+        } else {
+            dispatch_send_background(ui2, acct, password, out, as_draft, 0, 0);
+        }
+    });
+    true
 }
 
 #[cfg(test)]

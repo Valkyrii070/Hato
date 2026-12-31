@@ -86,6 +86,46 @@ fn bulk_undo_label(kind: BulkAction, conversations: usize, permanent: bool) -> S
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListFilter {
+    All,
+    Unread,
+    Flagged,
+    Attachments,
+}
+
+/// Deterministic CSS class giving each account a subtle signature dot colour.
+/// iCloud always gets Hato's sky blue and Gmail gets teal/green.
+pub(crate) fn account_color_class(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("icloud") || lower.contains("apple") || lower.contains("me.com") {
+        return "hato-acct-0";
+    }
+    if lower.contains("gmail") || lower.contains("google") {
+        return "hato-acct-1";
+    }
+    const CLASSES: [&str; 6] = [
+        "hato-acct-0",
+        "hato-acct-1",
+        "hato-acct-2",
+        "hato-acct-3",
+        "hato-acct-4",
+        "hato-acct-5",
+    ];
+    let h = lower
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    CLASSES[h % CLASSES.len()]
+}
+
+pub(crate) fn account_dot(name: &str) -> gtk::Box {
+    gtk::Box::builder()
+        .valign(gtk::Align::Center)
+        .tooltip_text(name)
+        .css_classes(["hato-acct-dot", account_color_class(name)])
+        .build()
+}
+
 pub(crate) struct Ui {
     pub(crate) store: Store,
     /// Where the mail store is on disk. `None` for the sample mail.
@@ -101,6 +141,9 @@ pub(crate) struct Ui {
     sync_button: gtk::Button,
     pub(crate) view: RefCell<View>,
     search: RefCell<String>,
+    filter: Cell<ListFilter>,
+    filter_bar: gtk::Box,
+    filter_all_btn: gtk::ToggleButton,
     /// One entry per row: the newest message of each conversation.
     messages: RefCell<Vec<MessageSummary>>,
     groups: RefCell<Vec<Group>>,
@@ -151,21 +194,23 @@ pub(crate) struct Ui {
     split: adw::NavigationSplitView,
     stack: gtk::Stack,
     subject: gtk::Label,
+    thread_meta: gtk::Label,
+    thread_before_scroll: gtk::ScrolledWindow,
+    thread_before: gtk::Box,
+    thread_after_scroll: gtk::ScrolledWindow,
+    thread_after: gtk::Box,
     avatar: adw::Avatar,
     from: gtk::Label,
+    msg_star: gtk::Image,
     meta: gtk::Label,
-    thread_row: gtk::Box,
-    thread_prev: gtk::Button,
-    thread_next: gtk::Button,
-    thread_pos: gtk::Label,
-    thread_bar: gtk::Box,
+    msg_date: gtk::Label,
     files: gtk::FlowBox,
     pictures_bar: gtk::Box,
     body_stack: gtk::Stack,
     body: gtk::Label,
     web: webkit::WebView,
-    junk_button: gtk::Button,
-    unread_button: gtk::Button,
+    quick_reply: gtk::Entry,
+    read_menu: gio::Menu,
     flag_button: gtk::Button,
     actions: gtk::Box,
 }
@@ -326,7 +371,8 @@ fn safe_page(html: &str, pictures: bool) -> String {
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; {img}\">\
          <meta name=\"color-scheme\" content=\"light\">\
-         <style>body{{font-family:sans-serif;font-size:15px;margin:4px 2px;overflow-wrap:anywhere}}\
+         <style>body{{font-family:sans-serif;font-size:15px;color:#1c1c1e;background:#ffffff;\
+         margin:0;padding:16px 18px;overflow-wrap:anywhere}}\
          img{{max-width:100%;height:auto}}</style></head><body>{cleaned}</body></html>"
     )
 }
@@ -956,7 +1002,26 @@ impl Ui {
                 }
             }
         }
-        (rows, groups)
+        match self.filter.get() {
+            ListFilter::All => (rows, groups),
+            filter => {
+                let mut f_rows = Vec::new();
+                let mut f_groups = Vec::new();
+                for (m, g) in rows.into_iter().zip(groups) {
+                    let keep = match filter {
+                        ListFilter::All => true,
+                        ListFilter::Unread => g.unread,
+                        ListFilter::Flagged => g.flagged,
+                        ListFilter::Attachments => g.has_attachments,
+                    };
+                    if keep {
+                        f_rows.push(m);
+                        f_groups.push(g);
+                    }
+                }
+                (f_rows, f_groups)
+            }
+        }
     }
 
     fn row(
@@ -965,17 +1030,30 @@ impl Ui {
         g: Group,
         now: &glib::DateTime,
         sent_folders: &HashMap<String, String>,
+        show_acct_dot: bool,
     ) -> gtk::Box {
         let dot = gtk::Box::builder()
-            .valign(gtk::Align::Start)
-            .margin_top(6)
+            .valign(gtk::Align::Center)
             .css_classes(["hato-dot"])
             .build();
         dot.set_opacity(if g.unread { 1.0 } else { 0.0 });
 
         let from_me = m.folder != "INBOX" && sent_folders.get(&m.account).map(|s| s.as_str()) == Some(m.folder.as_str());
+        let display_who = if from_me && !m.to.is_empty() {
+            format!("To: {}", m.to)
+        } else {
+            who(m).to_string()
+        };
+        let avatar_label = if from_me && !m.to.is_empty() {
+            m.to.split(',').next().unwrap_or(&m.to).trim()
+        } else {
+            who(m)
+        };
+        let avatar = adw::Avatar::new(36, Some(avatar_label), true);
+        avatar.set_valign(gtk::Align::Center);
+
         let sender = gtk::Label::builder()
-            .label(if from_me && !m.to.is_empty() { format!("To: {}", m.to) } else { who(m).to_string() })
+            .label(&display_who)
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
@@ -1003,6 +1081,9 @@ impl Ui {
             star.set_tooltip_text(Some("Flagged"));
             top.append(&star);
         }
+        if show_acct_dot {
+            top.append(&account_dot(&m.account));
+        }
         top.append(&gtk::Label::builder().label(clock(m.date, now)).css_classes(["hato-time"]).build());
 
         let subject = gtk::Label::builder()
@@ -1021,6 +1102,7 @@ impl Ui {
             .build();
 
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
         text.append(&top);
         text.append(&subject);
         text.append(&preview);
@@ -1046,6 +1128,7 @@ impl Ui {
             row.append(&check);
         }
         row.append(&dot);
+        row.append(&avatar);
         row.append(&text);
         row
     }
@@ -1172,8 +1255,10 @@ impl Ui {
             self.selected.borrow_mut().retain(|k| present.contains(k));
         }
         let sent_folders = self.sent_folders_map();
+        let show_acct_dot = matches!(&*self.view.borrow(), View::AllInboxes | View::Unread | View::Flagged)
+            && self.store.accounts().map(|a| a.len() > 1).unwrap_or(false);
         for (m, g) in messages.iter().zip(&groups) {
-            self.list.append(&self.row(m, *g, &now, &sent_folders));
+            self.list.append(&self.row(m, *g, &now, &sent_folders, show_acct_dot));
         }
         let keep = self.current.borrow().as_ref().and_then(|c| {
             messages
@@ -1644,6 +1729,9 @@ impl Ui {
         self.server_search_button
             .set_visible(searching && self.db.is_some() && is_mail_view);
         self.select_button.set_visible(is_mail_view);
+        self.filter_bar.set_visible(
+            is_mail_view && !matches!(&*self.view.borrow(), View::Unread | View::Flagged),
+        );
         let unread_total = self.store.unread_total().unwrap_or(0) as usize;
         let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
         let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
@@ -1748,6 +1836,7 @@ impl Ui {
         }
         for a in &accounts {
             let (row, count) = nav_row("avatar-default-symbolic", &a.name, 0);
+            row.insert_child_after(&account_dot(&a.name), row.first_child().as_ref());
             self.nav.append(&row);
             views.push(Some(View::Account(a.name.clone())));
             counts.push((View::Account(a.name.clone()), count));
@@ -1785,7 +1874,54 @@ impl Ui {
 
     // ----- the reading pane -----
 
-    /// Fills the reading pane from `current` and `thread`.
+    /// Builds one compact clickable collapsed card for another message in the thread.
+    fn collapsed_thread_card(self: &Rc<Self>, t: &MessageSummary, now: &glib::DateTime) -> gtk::Button {
+        let from_me = self.is_sent_folder(&t.account, &t.folder);
+        let name = if from_me { "You" } else { who(t) };
+        let avatar = adw::Avatar::new(26, Some(name), true);
+        let sender = gtk::Label::builder()
+            .label(name)
+            .css_classes(["hato-sender"])
+            .build();
+        let preview = gtk::Label::builder()
+            .label(&t.preview)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["hato-dim"])
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.set_valign(gtk::Align::Center);
+        row.append(&avatar);
+        row.append(&sender);
+        row.append(&preview);
+        if t.has_attachments {
+            let clip = gtk::Image::from_icon_name("mail-attachment-symbolic");
+            clip.add_css_class("dim-label");
+            row.append(&clip);
+        }
+        if t.flagged {
+            let star = gtk::Image::from_icon_name("starred-symbolic");
+            star.add_css_class("hato-star");
+            row.append(&star);
+        }
+        row.append(&gtk::Label::builder().label(clock(t.date, now)).css_classes(["hato-time"]).build());
+
+        let button = gtk::Button::builder()
+            .child(&row)
+            .tooltip_text(format!("Expand message from {name} ({})", long_date(t.date)))
+            .css_classes(["hato-thread-collapsed"])
+            .build();
+        let ui = self.clone();
+        let t = t.clone();
+        button.connect_clicked(move |_| {
+            *ui.current.borrow_mut() = Some(t.clone());
+            ui.show_current();
+        });
+        button
+    }
+
+    /// Fills the reading pane from `current` and `thread` as stacked collapsible cards.
     fn show_current(self: &Rc<Self>) {
         let current = self.current.borrow().clone();
         self.actions.set_sensitive(current.is_some());
@@ -1795,77 +1931,83 @@ impl Ui {
             return;
         };
 
-        // One pill per message when the conversation has several.
-        while let Some(child) = self.thread_bar.first_child() {
-            self.thread_bar.remove(&child);
+        while let Some(child) = self.thread_before.first_child() {
+            self.thread_before.remove(&child);
+        }
+        while let Some(child) = self.thread_after.first_child() {
+            self.thread_after.remove(&child);
         }
         let thread = self.thread.borrow().clone();
-        let multi = thread.len() > 1;
-        self.thread_row.set_visible(multi);
-        if multi {
-            let now = self.now();
-            let mut first: Option<gtk::ToggleButton> = None;
-            for t in &thread {
-                let name = if self.is_sent_folder(&t.account, &t.folder) {
-                    "You".to_string()
-                } else {
-                    who(t).split_whitespace().next().unwrap_or("").to_string()
-                };
-                let mut badge = String::new();
-                if t.flagged {
-                    badge.push_str(" ★");
-                }
-                if t.has_attachments {
-                    badge.push_str(" 📎");
-                }
-                let pill = gtk::ToggleButton::builder()
-                    .label(format!("{name} · {}{badge}", clock(t.date, &now)))
-                    .tooltip_text(format!("Show the message from {} sent {}", who(t), long_date(t.date)))
-                    .active(t.uid == m.uid && t.folder == m.folder)
-                    .css_classes(["hato-pill"])
-                    .build();
-                match &first {
-                    Some(f) => pill.set_group(Some(f)),
-                    None => first = Some(pill.clone()),
-                }
-                let ui = self.clone();
-                let t = t.clone();
-                pill.connect_toggled(move |p| {
-                    let showing = ui.current.borrow().as_ref().map(|c| (c.uid, c.folder.clone()));
-                    if p.is_active() && showing != Some((t.uid, t.folder.clone())) {
-                        *ui.current.borrow_mut() = Some(t.clone());
-                        ui.show_message();
-                    }
-                });
-                self.thread_bar.append(&pill);
+        let now = self.now();
+        let active_pos = thread
+            .iter()
+            .position(|t| t.uid == m.uid && t.folder == m.folder && t.account == m.account)
+            .unwrap_or_else(|| thread.len().saturating_sub(1));
+
+        let mut before_count = 0usize;
+        let mut after_count = 0usize;
+        for (i, t) in thread.iter().enumerate() {
+            if i == active_pos {
+                continue;
+            }
+            let card = self.collapsed_thread_card(t, &now);
+            if i < active_pos {
+                self.thread_before.append(&card);
+                before_count += 1;
+            } else {
+                self.thread_after.append(&card);
+                after_count += 1;
             }
         }
+        self.thread_before_scroll.set_visible(before_count > 0);
+        self.thread_after_scroll.set_visible(after_count > 0);
+
+        let folder_display = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folders(&a).ok())
+            .and_then(|fs| {
+                let base = self.thread_base.borrow().clone();
+                fs.into_iter().find(|f| f.name == base).map(|f| {
+                    if f.role == Role::Inbox {
+                        "Inbox".to_string()
+                    } else {
+                        folder_label(&f).to_string()
+                    }
+                })
+            })
+            .unwrap_or_else(|| self.thread_base.borrow().clone());
+        let count_label = match thread.len() {
+            0 | 1 => "1 message".to_string(),
+            n => format!("{n} messages"),
+        };
+        self.thread_meta
+            .set_label(&format!("{count_label}  ·  {}  ·  {folder_display}", m.account));
+
         self.show_message();
         self.stack.set_visible_child_name("message");
     }
 
-    /// Shows `current` itself: its header, files and text.
+    /// Shows `current` itself inside the expanded message card.
     fn show_message(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
-        let thread = self.thread.borrow();
-        if thread.len() > 1 {
-            if let Some(pos) = thread.iter().position(|t| t.uid == m.uid && t.folder == m.folder) {
-                self.thread_pos.set_label(&format!("{} of {}", pos + 1, thread.len()));
-                self.thread_prev.set_sensitive(pos > 0);
-                self.thread_next.set_sensitive(pos + 1 < thread.len());
-            }
-        }
-        drop(thread);
         self.subject.set_label(&m.subject);
         self.avatar.set_text(Some(who(&m)));
         self.from.set_label(who(&m));
+        self.msg_star.set_visible(m.flagged);
         self.meta.set_label(&if m.to.is_empty() {
-            format!("{}  ·  {}", m.from_addr, long_date(m.date))
+            m.from_addr.clone()
         } else {
-            format!("{}  ·  {}\nTo: {}", m.from_addr, long_date(m.date), m.to)
+            format!("To: {}", m.to)
         });
+        self.msg_date.set_label(&long_date(m.date));
+        self.quick_reply
+            .set_placeholder_text(Some(&format!("Reply to {}…", who(&m))));
+        self.quick_reply.set_text("");
+
         self.set_flag_icon(m.flagged);
-        self.set_unread_icon(m.seen);
         let in_junk = self
             .store
             .account(&m.account)
@@ -1874,7 +2016,7 @@ impl Ui {
             .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
             .as_deref()
             == Some(self.thread_base.borrow().as_str());
-        self.set_junk_icon(in_junk);
+        self.update_read_menu(m.seen, in_junk);
         self.pictures_allowed.set(self.settings.borrow().remote_images);
 
         let body = self.body_of(&m);
@@ -2065,20 +2207,33 @@ impl Ui {
             .set_icon_name(if flagged { "starred-symbolic" } else { "non-starred-symbolic" });
         self.flag_button
             .set_tooltip_text(Some(if flagged { "Remove Flag" } else { "Flag" }));
+        self.msg_star.set_visible(flagged);
     }
 
-    fn set_unread_icon(&self, seen: bool) {
-        self.unread_button
-            .set_icon_name(if seen { "mail-unread-symbolic" } else { "mail-read-symbolic" });
-        self.unread_button
-            .set_tooltip_text(Some(if seen { "Mark as Unread" } else { "Mark as Read" }));
+    fn update_read_menu(&self, seen: bool, in_junk: bool) {
+        self.read_menu.remove_all();
+        self.read_menu.append(
+            Some(if seen { "Mark as Unread" } else { "Mark as Read" }),
+            Some("win.toggle-unread"),
+        );
+        self.read_menu.append(
+            Some(if in_junk { "Not Junk — Move to Inbox" } else { "Mark as Junk" }),
+            Some("win.junk"),
+        );
+        self.read_menu.append(Some("Print…"), Some("win.print"));
     }
 
-    fn set_junk_icon(&self, in_junk: bool) {
-        self.junk_button
-            .set_icon_name(if in_junk { "mail-read-symbolic" } else { "dialog-warning-symbolic" });
-        self.junk_button
-            .set_tooltip_text(Some(if in_junk { "Not Junk — Move to Inbox" } else { "Mark as Junk" }));
+    /// Sends a quick inline reply from the bottom reading-pane pill, or opens full Compose if empty.
+    fn submit_quick_reply(self: &Rc<Self>) {
+        let Some(m) = self.current.borrow().clone() else { return };
+        let text = self.quick_reply.text().trim().to_string();
+        if text.is_empty() {
+            compose::open(self, compose::Start::Reply(m));
+            return;
+        }
+        if compose::send_quick_reply(self, &m, &text) {
+            self.quick_reply.set_text("");
+        }
     }
 
     // ----- acting on mail -----
@@ -2325,7 +2480,15 @@ impl Ui {
         for t in self.thread.borrow_mut().iter_mut().filter(|t| t.uid == m.uid && t.folder == m.folder) {
             t.seen = seen;
         }
-        self.set_unread_icon(seen);
+        let in_junk = self
+            .store
+            .account(&m.account)
+            .ok()
+            .flatten()
+            .and_then(|a| self.store.folder_with_role(&a, Role::Junk).ok().flatten())
+            .as_deref()
+            == Some(self.thread_base.borrow().as_str());
+        self.update_read_menu(seen, in_junk);
         self.refresh();
     }
 
@@ -2956,6 +3119,38 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .margin_bottom(6)
         .css_classes(["hato-search"])
         .build();
+    let filter_all = gtk::ToggleButton::builder()
+        .label("All")
+        .active(true)
+        .css_classes(["hato-filter-pill"])
+        .build();
+    let filter_unread = gtk::ToggleButton::builder()
+        .label("Unread")
+        .group(&filter_all)
+        .css_classes(["hato-filter-pill"])
+        .build();
+    let filter_flagged = gtk::ToggleButton::builder()
+        .label("Flagged")
+        .group(&filter_all)
+        .css_classes(["hato-filter-pill"])
+        .build();
+    let filter_files = gtk::ToggleButton::builder()
+        .label("Files")
+        .tooltip_text("Messages with attachments")
+        .group(&filter_all)
+        .css_classes(["hato-filter-pill"])
+        .build();
+    let filter_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_start(10)
+        .margin_end(10)
+        .margin_bottom(6)
+        .build();
+    for pill in [&filter_all, &filter_unread, &filter_flagged, &filter_files] {
+        filter_bar.append(pill);
+    }
+
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["hato-list"])
@@ -2994,6 +3189,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .build();
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_box.append(&search);
+    list_box.append(&filter_bar);
     list_box.append(&list_scroll);
     list_box.append(&older_button);
     list_box.append(&server_search_button);
@@ -3022,12 +3218,32 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list_view.add_bottom_bar(&select_bar);
 
     // ----- reading pane -----
+    let archive = icon_button("folder-symbolic", "Archive (Ctrl+E)");
+    let delete = icon_button("user-trash-symbolic", "Move to Trash");
+    let flag_button = icon_button("non-starred-symbolic", "Flag");
+    let organize_pill = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(2)
+        .css_classes(["hato-toolbar-pill"])
+        .build();
+    for b in [&archive, &delete, &flag_button] {
+        b.add_css_class("flat");
+        organize_pill.append(b);
+    }
+
     let reply = icon_button("mail-reply-sender-symbolic", "Reply (Ctrl+R)");
     let reply_all = icon_button("mail-reply-all-symbolic", "Reply to All (Ctrl+Shift+R)");
     let forward = icon_button("mail-forward-symbolic", "Forward (Ctrl+Shift+F)");
-    let archive = icon_button("folder-symbolic", "Archive (Ctrl+E)");
-    let junk_button = icon_button("dialog-warning-symbolic", "Mark as Junk (Ctrl+Shift+J)");
-    let delete = icon_button("user-trash-symbolic", "Move to Trash");
+    let reply_pill = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(2)
+        .css_classes(["hato-toolbar-pill"])
+        .build();
+    for b in [&reply, &reply_all, &forward] {
+        b.add_css_class("flat");
+        reply_pill.append(b);
+    }
+
     let move_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     let move_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -3040,35 +3256,30 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .icon_name("folder-open-symbolic")
         .tooltip_text("Move to Folder")
         .popover(&gtk::Popover::builder().child(&move_scroll).build())
+        .css_classes(["flat"])
         .build();
-    let unread_button = icon_button("mail-unread-symbolic", "Mark as Unread (Ctrl+Shift+U)");
-    let flag_button = icon_button("non-starred-symbolic", "Flag");
     let read_menu = gio::Menu::new();
+    read_menu.append(Some("Mark as Unread"), Some("win.toggle-unread"));
+    read_menu.append(Some("Mark as Junk"), Some("win.junk"));
     read_menu.append(Some("Print…"), Some("win.print"));
     let read_more = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("More Message Actions")
         .menu_model(&read_menu)
+        .css_classes(["flat"])
         .build();
-    let reply_sep = gtk::Separator::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(2)
-        .margin_end(2)
+    let extra_pill = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(2)
+        .css_classes(["hato-toolbar-pill"])
         .build();
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    for b in [&reply, &reply_all, &forward] {
-        actions.append(b);
-    }
-    actions.append(&reply_sep);
-    for b in [&archive, &junk_button, &delete] {
-        actions.append(b);
-    }
-    actions.append(&move_button);
-    actions.append(&unread_button);
-    actions.append(&flag_button);
-    actions.append(&read_more);
+    extra_pill.append(&move_button);
+    extra_pill.append(&read_more);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.append(&organize_pill);
+    actions.append(&reply_pill);
+    actions.append(&extra_pill);
     let read_header = adw::HeaderBar::builder().show_title(false).build();
     read_header.pack_start(&actions);
 
@@ -3077,49 +3288,65 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .wrap(true)
         .css_classes(["hato-subject"])
         .build();
-    let avatar = adw::Avatar::new(40, None, true);
+    let thread_meta = gtk::Label::builder()
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .css_classes(["hato-dim"])
+        .build();
+    let subject_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    subject_box.append(&subject);
+    subject_box.append(&thread_meta);
+
+    let thread_before = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let thread_before_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(190)
+        .visible(false)
+        .child(&thread_before)
+        .build();
+    let thread_after = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let thread_after_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(150)
+        .visible(false)
+        .child(&thread_after)
+        .build();
+
+    let avatar = adw::Avatar::new(38, None, true);
     let from = gtk::Label::builder().xalign(0.0).css_classes(["hato-sender"]).build();
+    let msg_star = gtk::Image::from_icon_name("starred-symbolic");
+    msg_star.add_css_class("hato-star");
+    msg_star.set_visible(false);
+    let from_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    from_line.append(&from);
+    from_line.append(&msg_star);
     let meta = gtk::Label::builder()
         .xalign(0.0)
         .ellipsize(pango::EllipsizeMode::End)
         .css_classes(["hato-dim"])
         .build();
-    let names = gtk::Box::builder().orientation(gtk::Orientation::Vertical).valign(gtk::Align::Center).build();
-    names.append(&from);
+    let names = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    names.append(&from_line);
     names.append(&meta);
+    let msg_date = gtk::Label::builder()
+        .valign(gtk::Align::Center)
+        .css_classes(["hato-time"])
+        .build();
     let sender_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     sender_row.append(&avatar);
     sender_row.append(&names);
+    sender_row.append(&msg_date);
 
-    let thread_prev = icon_button("go-previous-symbolic", "Older message in conversation (Alt+Up)");
-    thread_prev.add_css_class("flat");
-    let thread_next = icon_button("go-next-symbolic", "Newer message in conversation (Alt+Down)");
-    thread_next.add_css_class("flat");
-    let thread_pos = gtk::Label::builder()
-        .css_classes(["hato-dim", "numeric"])
-        .margin_end(4)
-        .build();
-    let thread_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let thread_scroll = gtk::ScrolledWindow::builder()
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .hscrollbar_policy(gtk::PolicyType::External)
-        .hexpand(true)
-        .child(&thread_bar)
-        .build();
-    let thread_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(4)
-        .valign(gtk::Align::Center)
-        .visible(false)
-        .build();
-    thread_row.append(&thread_prev);
-    thread_row.append(&thread_next);
-    thread_row.append(&thread_pos);
-    thread_row.append(&thread_scroll);
     let files = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .max_children_per_line(4)
-        .column_spacing(6)
+        .column_spacing(8)
         .row_spacing(6)
         .visible(false)
         .build();
@@ -3137,8 +3364,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             .wrap(true)
             .build(),
     );
-    let show_pictures = gtk::Button::with_label("Show Pictures");
-    show_pictures.set_valign(gtk::Align::Center);
+    let show_pictures = gtk::Button::builder()
+        .label("Load Images")
+        .valign(gtk::Align::Center)
+        .css_classes(["pill"])
+        .build();
     pictures_bar.append(&show_pictures);
 
     let body = gtk::Label::builder()
@@ -3185,22 +3415,52 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     body_stack.add_named(&body_scroll, Some("text"));
     body_stack.add_named(&web_frame, Some("html"));
 
+    let message_card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .css_classes(["hato-message-card"])
+        .vexpand(true)
+        .build();
+    message_card.append(&pictures_bar);
+    message_card.append(&sender_row);
+    message_card.append(&body_stack);
+    message_card.append(&files);
+
+    let quick_reply = gtk::Entry::builder()
+        .placeholder_text("Reply…")
+        .hexpand(true)
+        .css_classes(["hato-quick-entry"])
+        .build();
+    let quick_reply_expand = icon_button("document-edit-symbolic", "Open Full Reply Composer");
+    quick_reply_expand.add_css_class("flat");
+    let quick_reply_send = gtk::Button::builder()
+        .icon_name("go-up-symbolic")
+        .tooltip_text("Send Quick Reply")
+        .css_classes(["suggested-action", "circular"])
+        .build();
+    let quick_reply_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .css_classes(["hato-quick-reply"])
+        .build();
+    quick_reply_box.append(&quick_reply);
+    quick_reply_box.append(&quick_reply_expand);
+    quick_reply_box.append(&quick_reply_send);
+
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(16)
+        .spacing(12)
         .css_classes(["hato-reader"])
         .margin_start(6)
         .margin_end(12)
         .margin_bottom(12)
         .vexpand(true)
         .build();
-    card.append(&subject);
-    card.append(&sender_row);
-    card.append(&thread_row);
-    card.append(&files);
-    card.append(&pictures_bar);
-    card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    card.append(&body_stack);
+    card.append(&subject_box);
+    card.append(&thread_before_scroll);
+    card.append(&message_card);
+    card.append(&thread_after_scroll);
+    card.append(&quick_reply_box);
     let stack = gtk::Stack::new();
     stack.add_named(
         &adw::StatusPage::builder()
@@ -3293,6 +3553,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         sync_button: sync_button.clone(),
         view: RefCell::new(View::AllInboxes),
         search: RefCell::new(String::new()),
+        filter: Cell::new(ListFilter::All),
+        filter_bar,
+        filter_all_btn: filter_all.clone(),
         messages: RefCell::new(Vec::new()),
         groups: RefCell::new(Vec::new()),
         drafts: RefCell::new(Vec::new()),
@@ -3331,21 +3594,23 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         split: split.clone(),
         stack,
         subject,
+        thread_meta,
+        thread_before_scroll,
+        thread_before,
+        thread_after_scroll,
+        thread_after,
         avatar,
         from,
+        msg_star,
         meta,
-        thread_row,
-        thread_prev: thread_prev.clone(),
-        thread_next: thread_next.clone(),
-        thread_pos,
-        thread_bar,
+        msg_date,
         files,
         pictures_bar,
         body_stack,
         body,
         web: web.clone(),
-        junk_button: junk_button.clone(),
-        unread_button: unread_button.clone(),
+        quick_reply: quick_reply.clone(),
+        read_menu,
         flag_button: flag_button.clone(),
         actions,
     });
@@ -3368,6 +3633,12 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                     ui.list.set_selection_mode(gtk::SelectionMode::Single);
                     ui.select_bar.set_revealed(false);
                 }
+                if ui.filter.get() != ListFilter::All {
+                    ui.filter.set(ListFilter::All);
+                    ui.busy.set(true);
+                    ui.filter_all_btn.set_active(true);
+                    ui.busy.set(false);
+                }
                 let folder = matches!(view, View::Folder(..));
                 *ui.view.borrow_mut() = view;
                 *ui.current.borrow_mut() = None;
@@ -3379,6 +3650,20 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             }
             if outer.is_collapsed() {
                 outer.set_show_sidebar(false);
+            }
+        });
+    }
+    for (pill, kind) in [
+        (&filter_all, ListFilter::All),
+        (&filter_unread, ListFilter::Unread),
+        (&filter_flagged, ListFilter::Flagged),
+        (&filter_files, ListFilter::Attachments),
+    ] {
+        let ui = ui.clone();
+        pill.connect_toggled(move |b| {
+            if !ui.busy.get() && b.is_active() && ui.filter.get() != kind {
+                ui.filter.set(kind);
+                ui.refresh();
             }
         });
     }
@@ -3509,13 +3794,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     starter(&reply, compose::Start::Reply);
     starter(&reply_all, compose::Start::ReplyAll);
     starter(&forward, compose::Start::Forward);
+    starter(&quick_reply_expand, compose::Start::Reply);
     {
         let ui = ui.clone();
-        archive.connect_clicked(move |_| ui.remove_current(true));
+        quick_reply.connect_activate(move |_| ui.submit_quick_reply());
     }
     {
         let ui = ui.clone();
-        junk_button.connect_clicked(move |_| ui.junk_current());
+        quick_reply_send.connect_clicked(move |_| ui.submit_quick_reply());
+    }
+    {
+        let ui = ui.clone();
+        archive.connect_clicked(move |_| ui.remove_current(true));
     }
     {
         let ui = ui.clone();
@@ -3523,19 +3813,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     {
         let ui = ui.clone();
-        unread_button.connect_clicked(move |_| ui.toggle_unread());
-    }
-    {
-        let ui = ui.clone();
         flag_button.connect_clicked(move |_| ui.toggle_flag());
-    }
-    {
-        let ui = ui.clone();
-        thread_prev.connect_clicked(move |_| ui.step_thread(-1));
-    }
-    {
-        let ui = ui.clone();
-        thread_next.connect_clicked(move |_| ui.step_thread(1));
     }
     {
         let ui = ui.clone();
@@ -3974,5 +4252,14 @@ mod tests {
         };
         let plain_doc = printable_page(&summary, Some(&plain_body), false);
         assert!(plain_doc.contains("Line 1 &lt;tag&gt;\nLine 2"), "{plain_doc}");
+    }
+
+    #[test]
+    fn account_color_class_assigns_icloud_blue_and_gmail_green() {
+        use super::account_color_class;
+        assert_eq!(account_color_class("iCloud"), "hato-acct-0");
+        assert_eq!(account_color_class("you@icloud.com"), "hato-acct-0");
+        assert_eq!(account_color_class("Gmail"), "hato-acct-1");
+        assert_eq!(account_color_class("Work"), account_color_class("work"));
     }
 }

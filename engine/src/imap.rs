@@ -2106,7 +2106,7 @@ where
             *html = replace_cid_uri(html, cid, &data_uri);
         }
     }
-    let text = plain_text.unwrap_or_default();
+    let text = plain_text.unwrap_or_else(|| html_text.as_deref().map(html_to_plain).unwrap_or_default());
     store.save_light_body(
         mailbox_id,
         uid,
@@ -2405,12 +2405,109 @@ fn replace_cid_uri(html: &str, cid: &str, data_uri: &str) -> String {
     out
 }
 
+/// Converts HTML to readable plain text for previews and search, inserting
+/// breaks at block boundaries and stripping `<style>` / `<script>` / `<head>`.
+fn html_to_plain(html: &str) -> String {
+    const SKIP_TAGS: &[&str] = &["style", "script", "head", "title"];
+    const BLOCK_TAGS: &[&str] = &[
+        "p", "div", "br", "li", "tr", "blockquote", "hr", "section", "article", "header", "footer",
+        "h1", "h2", "h3", "h4", "h5", "h6", "td", "th",
+    ];
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    let mut skip_until: Option<&str> = None;
+
+    let push_sep = |out: &mut String| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    };
+
+    while i < bytes.len() {
+        if let Some(end_tag) = skip_until {
+            let needle = format!("</{end_tag}");
+            if let Some(rel) = html[i..].to_ascii_lowercase().find(&needle) {
+                let close_start = i + rel;
+                i = html[close_start..].find('>').map(|p| close_start + p + 1).unwrap_or(bytes.len());
+                skip_until = None;
+                continue;
+            }
+            break;
+        }
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                i = html[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+                continue;
+            }
+            let close_gt = html[i + 1..].find('>').map(|p| i + 1 + p);
+            let Some(gt) = close_gt else { break };
+            let raw_tag = html[i + 1..gt].trim();
+            let (closing, name_part) = match raw_tag.strip_prefix('/') {
+                Some(rest) => (true, rest.trim_start()),
+                None => (false, raw_tag),
+            };
+            let tag_name: String = name_part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !closing {
+                if let Some(&skip) = SKIP_TAGS.iter().find(|&&s| s == tag_name) {
+                    skip_until = Some(skip);
+                    i = gt + 1;
+                    continue;
+                }
+            }
+            if BLOCK_TAGS.contains(&tag_name.as_str()) {
+                push_sep(&mut out);
+            }
+            i = gt + 1;
+            continue;
+        }
+        if bytes[i] == b'&' {
+            if let Some(semi) = html[i + 1..].find(';').filter(|&p| p <= 10) {
+                let ent = &html[i + 1..i + 1 + semi];
+                let decoded = match ent {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" => Some(' '),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = i + 1 + semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn parse_body(raw: &[u8]) -> (String, Option<String>) {
     match MessageParser::default().parse(raw) {
-        Some(m) => (
-            m.body_text(0).map(|c| c.into_owned()).unwrap_or_default(),
-            m.body_html(0).map(|c| c.into_owned()),
-        ),
+        Some(m) => {
+            let html = m.body_html(0).map(|c| c.into_owned());
+            let text = if m.text_body_count() > 0 {
+                m.body_text(0).map(|c| c.into_owned()).unwrap_or_default()
+            } else if let Some(h) = html.as_deref() {
+                html_to_plain(h)
+            } else {
+                m.body_text(0).map(|c| c.into_owned()).unwrap_or_default()
+            };
+            (text, html)
+        }
         None => (String::from_utf8_lossy(raw).into_owned(), None),
     }
 }
@@ -2459,7 +2556,7 @@ fn expand_vanished_in(ranges: &[std::ops::RangeInclusive<u32>], local: &HashMap<
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_transfer_encoding, expand_vanished_in, parse_section_nums, replace_cid_uri};
+    use super::{decode_transfer_encoding, expand_vanished_in, html_to_plain, parse_section_nums, replace_cid_uri};
     use std::collections::HashMap;
 
     #[test]
@@ -2503,5 +2600,14 @@ mod tests {
             .collect();
         let vanished = expand_vanished_in(&[2..=2, 4..=u32::MAX], &local);
         assert_eq!(vanished, vec![2, 5, 10]);
+    }
+
+    #[test]
+    fn html_to_plain_separates_block_elements_and_strips_style() {
+        let html = "<html><head><style>h1{color:blue}</style></head><body>\
+            <h1>Winter rides are open</h1><p>Three new <b>Sunday routes</b> start in January.</p>\
+            <a href=\"https://example.test\">See &amp; join</a></body></html>";
+        let preview = html_to_plain(html).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(preview, "Winter rides are open Three new Sunday routes start in January. See & join");
     }
 }
