@@ -11,7 +11,8 @@ use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 use std::collections::HashMap;
 
-const ACCOUNT_PATH: &str = "/org/gnome/OnlineAccounts/Accounts/account_1";
+const GOOGLE_PATH: &str = "/org/gnome/OnlineAccounts/Accounts/account_1";
+const IMAP_PATH: &str = "/org/gnome/OnlineAccounts/Accounts/account_2";
 const XML: &str = r#"<node>
   <interface name="org.freedesktop.DBus.ObjectManager">
     <method name="GetManagedObjects"><arg type="a{oa{sa{sv}}}" direction="out"/></method>
@@ -21,6 +22,9 @@ const XML: &str = r#"<node>
   </interface>
   <interface name="org.gnome.OnlineAccounts.OAuth2Based">
     <method name="GetAccessToken"><arg type="s" direction="out"/><arg type="i" direction="out"/></method>
+  </interface>
+  <interface name="org.gnome.OnlineAccounts.PasswordBased">
+    <method name="GetPassword"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
   </interface>
 </node>"#;
 
@@ -38,11 +42,11 @@ fn main() {
             let (imap, smtp) = (imap.clone(), smtp.clone());
             conn.register_object("/org/gnome/OnlineAccounts", &manager)
                 .method_call(move |_, _, _, _, _, _, invocation| {
-                    let account: HashMap<String, glib::Variant> = HashMap::from([
+                    let google_account: HashMap<String, glib::Variant> = HashMap::from([
                         ("ProviderName".to_string(), "Google".to_variant()),
                         ("MailDisabled".to_string(), false.to_variant()),
                     ]);
-                    let mail: HashMap<String, glib::Variant> = HashMap::from([
+                    let google_mail: HashMap<String, glib::Variant> = HashMap::from([
                         ("EmailAddress".to_string(), "you@example.test".to_variant()),
                         ("Name".to_string(), "You".to_variant()),
                         ("ImapHost".to_string(), format!("127.0.0.1:{imap}").to_variant()),
@@ -51,20 +55,41 @@ fn main() {
                         ("SmtpHost".to_string(), format!("127.0.0.1:{smtp}").to_variant()),
                         ("SmtpUseSsl".to_string(), false.to_variant()),
                     ]);
-                    let interfaces: HashMap<String, HashMap<String, glib::Variant>> = HashMap::from([
-                        ("org.gnome.OnlineAccounts.Account".to_string(), account),
-                        ("org.gnome.OnlineAccounts.Mail".to_string(), mail),
+                    let google_ifaces: HashMap<String, HashMap<String, glib::Variant>> = HashMap::from([
+                        ("org.gnome.OnlineAccounts.Account".to_string(), google_account),
+                        ("org.gnome.OnlineAccounts.Mail".to_string(), google_mail),
                         ("org.gnome.OnlineAccounts.OAuth2Based".to_string(), HashMap::new()),
                     ]);
-                    let path = glib::variant::ObjectPath::try_from(ACCOUNT_PATH.to_string()).unwrap();
-                    let objects = HashMap::from([(path, interfaces)]);
+
+                    let imap_account: HashMap<String, glib::Variant> = HashMap::from([
+                        ("ProviderName".to_string(), "IMAP and SMTP".to_string().to_variant()),
+                        ("MailDisabled".to_string(), false.to_variant()),
+                    ]);
+                    let imap_mail: HashMap<String, glib::Variant> = HashMap::from([
+                        ("EmailAddress".to_string(), "icloud@example.test".to_variant()),
+                        ("Name".to_string(), "You".to_variant()),
+                        ("ImapHost".to_string(), format!("127.0.0.1:{imap}").to_variant()),
+                        ("ImapUserName".to_string(), "icloud".to_variant()),
+                        ("ImapUseSsl".to_string(), false.to_variant()),
+                        ("SmtpHost".to_string(), format!("127.0.0.1:{smtp}").to_variant()),
+                        ("SmtpUseSsl".to_string(), false.to_variant()),
+                    ]);
+                    let imap_ifaces: HashMap<String, HashMap<String, glib::Variant>> = HashMap::from([
+                        ("org.gnome.OnlineAccounts.Account".to_string(), imap_account),
+                        ("org.gnome.OnlineAccounts.Mail".to_string(), imap_mail),
+                        ("org.gnome.OnlineAccounts.PasswordBased".to_string(), HashMap::new()),
+                    ]);
+
+                    let p1 = glib::variant::ObjectPath::try_from(GOOGLE_PATH.to_string()).unwrap();
+                    let p2 = glib::variant::ObjectPath::try_from(IMAP_PATH.to_string()).unwrap();
+                    let objects = HashMap::from([(p1, google_ifaces), (p2, imap_ifaces)]);
                     invocation.return_value(Some(&(objects,).to_variant()));
                 })
                 .build()
                 .expect("the manager object registers");
             for name in ["org.gnome.OnlineAccounts.Account", "org.gnome.OnlineAccounts.OAuth2Based"] {
                 let info = node.lookup_interface(name).unwrap();
-                conn.register_object(ACCOUNT_PATH, &info)
+                conn.register_object(GOOGLE_PATH, &info)
                     .method_call(move |_, _, _, _, method, _, invocation| match method {
                         "GetAccessToken" => {
                             println!("mock_goa: a token was asked for");
@@ -74,6 +99,19 @@ fn main() {
                     })
                     .build()
                     .expect("the account object registers");
+            }
+            for name in ["org.gnome.OnlineAccounts.Account", "org.gnome.OnlineAccounts.PasswordBased"] {
+                let info = node.lookup_interface(name).unwrap();
+                conn.register_object(IMAP_PATH, &info)
+                    .method_call(move |_, _, _, _, method, _, invocation| match method {
+                        "GetPassword" => {
+                            println!("mock_goa: a password was asked for");
+                            invocation.return_value(Some(&("test-password",).to_variant()))
+                        }
+                        _ => invocation.return_value(Some(&(3600i32,).to_variant())),
+                    })
+                    .build()
+                    .expect("the password account object registers");
             }
         },
         |_, _| println!("mock_goa: ready"),

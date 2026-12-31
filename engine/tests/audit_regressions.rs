@@ -1147,6 +1147,24 @@ async fn send_later_waits_until_scheduled_time_and_remind_me_triggers_once() {
     assert_eq!(store.reminder_total().unwrap(), 0);
 }
 
+#[test]
+fn goa_auth_modes_round_trip_without_conflating_oauth_and_password_based() {
+    let store = Store::open_in_memory().unwrap();
+    let manual = store
+        .add_account("Manual", "imap.mail.me.com", 993, "alex@icloud.com", Security::Tls)
+        .unwrap();
+    assert!(!manual.oauth && !manual.goa);
+
+    let goa_pw = store.set_goa_password("Manual", true).unwrap();
+    assert!(!goa_pw.oauth && goa_pw.goa);
+
+    let goa_oauth = store.set_oauth("Manual", true).unwrap();
+    assert!(goa_oauth.oauth && goa_oauth.goa);
+
+    let back_to_manual = store.set_oauth("Manual", false).unwrap();
+    assert!(!back_to_manual.oauth && !back_to_manual.goa);
+}
+
 
 
 

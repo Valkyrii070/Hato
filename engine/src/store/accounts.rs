@@ -98,6 +98,18 @@ impl Store {
             .ok_or_else(|| Error::Other(format!("no account called \"{account_name}\"")))
     }
 
+    /// Marks an account's password as supplied by GNOME Online Accounts
+    /// (`PasswordBased`), using normal IMAP/SMTP password auth without storing
+    /// the password in Hato's own keyring.
+    pub fn set_goa_password(&self, account_name: &str, goa: bool) -> Result<Account> {
+        self.conn.execute(
+            "UPDATE account SET auth=?2 WHERE name=?1",
+            params![account_name, if goa { Some("goa") } else { None }],
+        )?;
+        self.account(account_name)?
+            .ok_or_else(|| Error::Other(format!("no account called \"{account_name}\"")))
+    }
+
     /// Removes an account and its mail from this computer. Nothing on the
     /// server is touched.
     pub fn remove_account(&self, account_name: &str) -> Result<()> {

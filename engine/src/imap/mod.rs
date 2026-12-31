@@ -412,32 +412,57 @@ pub async fn search_server(
     query: &str,
     limit: u32,
 ) -> Result<Vec<crate::store::MessageSummary>> {
-    let Some(criteria) = build_imap_search(query) else {
+    let imap_criteria = build_imap_search(query);
+    let gmail_criteria = build_gmail_search(query);
+    if imap_criteria.is_none() && gmail_criteria.is_none() {
         return Ok(Vec::new());
-    };
+    }
     if limit == 0 {
         return Ok(Vec::new());
     }
     with_session!(account, password, |s| {
+        let has_gmail = s
+            .capabilities()
+            .await
+            .map(|c| c.has_str("X-GM-EXT-1"))
+            .unwrap_or(false);
         s.select(folder).await?;
-        let found = s.uid_search(&criteria).await?;
-        // The IMAP library reports a refused search as "nothing found". Text
-        // beyond plain ASCII is sent as UTF-8, which strict servers refuse,
-        // so an empty result for such text is asked about once more in a
-        // way that shows the refusal, to say so plainly.
-        if found.is_empty() && criteria.starts_with("CHARSET ") {
-            let refused = matches!(
-                s.run_command_and_check_ok(format!("UID SEARCH {criteria}")).await,
-                Err(async_imap::error::Error::Bad(_)) | Err(async_imap::error::Error::No(_))
-            );
-            if refused {
-                return Err(Error::Other(
-                    "this mail server cannot search for accented or non-English text; \
-                     the mail already on this computer can still be searched"
-                        .into(),
-                ));
+
+        let mut found = None;
+        if has_gmail {
+            if let Some(ref raw_criteria) = gmail_criteria {
+                if let Ok(uids) = s.uid_search(raw_criteria).await {
+                    found = Some(uids);
+                }
             }
         }
+        let found = match found {
+            Some(uids) => uids,
+            None => match imap_criteria {
+                Some(ref criteria) => {
+                    let uids = s.uid_search(criteria).await?;
+                    // The IMAP library reports a refused search as "nothing found". Text
+                    // beyond plain ASCII is sent as UTF-8, which strict servers refuse,
+                    // so an empty result for such text is asked about once more in a
+                    // way that shows the refusal, to say so plainly.
+                    if uids.is_empty() && criteria.starts_with("CHARSET ") {
+                        let refused = matches!(
+                            s.run_command_and_check_ok(format!("UID SEARCH {criteria}")).await,
+                            Err(async_imap::error::Error::Bad(_)) | Err(async_imap::error::Error::No(_))
+                        );
+                        if refused {
+                            return Err(Error::Other(
+                                "this mail server cannot search for accented or non-English text; \
+                                 the mail already on this computer can still be searched"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    uids
+                }
+                None => return Ok(Vec::new()),
+            },
+        };
         let mut uids: Vec<u32> = found.into_iter().collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(limit as usize);
@@ -499,6 +524,36 @@ fn imap_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Builds a Gmail `X-GM-RAW` search command when the server advertises `X-GM-EXT-1`.
+/// Strips local-only filters (`in:`, `account:`) and maps `is:flagged` to Gmail's `is:starred`.
+fn build_gmail_search(query: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_non_ascii = false;
+    for term in query.split_whitespace() {
+        if !term.is_ascii() {
+            has_non_ascii = true;
+        }
+        match term.split_once(':') {
+            Some((key, value)) if !value.is_empty() => match key.to_ascii_lowercase().as_str() {
+                "in" | "account" => {}
+                "is" if value.eq_ignore_ascii_case("flagged") => parts.push("is:starred".into()),
+                _ => parts.push(term.to_string()),
+            },
+            _ => parts.push(term.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let raw = parts.join(" ");
+    let quoted = imap_quote(&raw);
+    if has_non_ascii {
+        Some(format!("CHARSET UTF-8 X-GM-RAW {quoted}"))
+    } else {
+        Some(format!("X-GM-RAW {quoted}"))
+    }
+}
+
 fn build_imap_search(query: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut has_non_ascii = false;
@@ -531,6 +586,25 @@ fn build_imap_search(query: &str) -> Option<String> {
         Some(format!("CHARSET UTF-8 {joined}"))
     } else {
         Some(joined)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_gmail_search, build_imap_search};
+
+    #[test]
+    fn gmail_search_maps_flagged_and_preserves_has_attachment() {
+        assert_eq!(
+            build_gmail_search("from:alice is:flagged has:attachment in:inbox invoice"),
+            Some("X-GM-RAW \"from:alice is:starred has:attachment invoice\"".to_string())
+        );
+        assert_eq!(build_gmail_search("in:inbox account:Gmail"), None);
+        assert_eq!(
+            build_gmail_search("café"),
+            Some("CHARSET UTF-8 X-GM-RAW \"café\"".to_string())
+        );
+        assert!(build_imap_search("has:attachment").is_none());
     }
 }
 

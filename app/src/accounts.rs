@@ -19,6 +19,7 @@ struct NewAccount {
     address: String,
     display_name: String,
     oauth: bool,
+    goa: bool,
 }
 
 fn is_local(host: &str) -> bool {
@@ -26,7 +27,7 @@ fn is_local(host: &str) -> bool {
 }
 
 /// Saves the account's settings. Connections are always encrypted, except to
-/// a test server on this computer.
+/// a local bridge or test server on this computer.
 fn save(store: &Store, a: &NewAccount) -> hato_engine::Result<hato_engine::Account> {
     let security = if is_local(&a.imap_host) {
         Security::PlainLocalOnly
@@ -45,7 +46,15 @@ fn save(store: &Store, a: &NewAccount) -> hato_engine::Result<hato_engine::Accou
     store.add_account(&a.name, &a.imap_host, a.imap_port, &a.username, security)?;
     let r = store
         .set_smtp(&a.name, &a.smtp_host, a.smtp_port, smtp_security, &a.address, &a.display_name)
-        .and_then(|_| store.set_oauth(&a.name, a.oauth));
+        .and_then(|_| {
+            if a.oauth {
+                store.set_oauth(&a.name, true)
+            } else if a.goa {
+                store.set_goa_password(&a.name, true)
+            } else {
+                store.set_oauth(&a.name, false)
+            }
+        });
     if r.is_err() {
         let _ = store.remove_account(&a.name);
     }
@@ -55,8 +64,9 @@ fn save(store: &Store, a: &NewAccount) -> hato_engine::Result<hato_engine::Accou
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderPreset {
     ICloud,
-    Microsoft,
     Fastmail,
+    Yahoo,
+    ProtonBridge,
     Other,
 }
 
@@ -64,8 +74,9 @@ impl ProviderPreset {
     fn title(self) -> &'static str {
         match self {
             Self::ICloud => "iCloud",
-            Self::Microsoft => "Microsoft",
             Self::Fastmail => "Fastmail",
+            Self::Yahoo => "Yahoo Mail",
+            Self::ProtonBridge => "Proton Mail Bridge",
             Self::Other => "Other Account",
         }
     }
@@ -73,23 +84,29 @@ impl ProviderPreset {
     fn password_label(self) -> &'static str {
         match self {
             Self::ICloud => "App-specific password",
-            Self::Fastmail => "App password",
-            Self::Microsoft | Self::Other => "Password",
+            Self::Fastmail | Self::Yahoo => "App password",
+            Self::ProtonBridge => "Bridge password",
+            Self::Other => "Password",
         }
     }
 
     fn guidance(self) -> &'static str {
         match self {
             Self::ICloud => {
-                "iCloud needs an app-specific password, created in your Apple Account settings under Sign-In and Security."
-            }
-            Self::Microsoft => {
-                "Uses outlook.office365.com (IMAP) and smtp.office365.com (SMTP). Create an app password if two-step sign-in is on."
+                "iCloud needs an app-specific password, created in your Apple Account settings under Sign-In and Security. You can also add iCloud under GNOME Settings → Online Accounts so Hato never stores the password."
             }
             Self::Fastmail => {
                 "Fastmail needs an app password created under Settings → Privacy & Security → Integrations."
             }
-            Self::Other => "Some providers need an app password when two-step sign-in is on.",
+            Self::Yahoo => {
+                "Yahoo Mail needs an app password created under Yahoo Account Security → Generate app password."
+            }
+            Self::ProtonBridge => {
+                "Uses your local Proton Mail Bridge on 127.0.0.1 (IMAP 1143, SMTP 1025). Paste the Bridge password shown in the Proton Mail Bridge app."
+            }
+            Self::Other => {
+                "Some providers need an app password when two-step sign-in is on. You can also configure IMAP/SMTP in GNOME Settings → Online Accounts."
+            }
         }
     }
 
@@ -97,8 +114,9 @@ impl ProviderPreset {
     fn servers(self) -> Option<(&'static str, u16, bool, &'static str, u16, bool)> {
         match self {
             Self::ICloud => Some(("imap.mail.me.com", 993, false, "smtp.mail.me.com", 587, false)),
-            Self::Microsoft => Some(("outlook.office365.com", 993, false, "smtp.office365.com", 587, false)),
             Self::Fastmail => Some(("imap.fastmail.com", 993, false, "smtp.fastmail.com", 465, true)),
+            Self::Yahoo => Some(("imap.mail.yahoo.com", 993, false, "smtp.mail.yahoo.com", 465, true)),
+            Self::ProtonBridge => Some(("127.0.0.1", 1143, false, "127.0.0.1", 1025, false)),
             Self::Other => None,
         }
     }
@@ -111,6 +129,41 @@ fn provider_badge(letter: &str, color_class: &str) -> gtk::Label {
         .valign(gtk::Align::Center)
         .css_classes(["hato-provider-badge", color_class])
         .build()
+}
+
+fn open_gnome_online_accounts(toasts: &adw::ToastOverlay) {
+    let started = std::process::Command::new("gnome-control-center")
+        .arg("online-accounts")
+        .spawn();
+    if started.is_err() {
+        toasts.add_toast(adw::Toast::new("GNOME Settings could not be opened from here"));
+    }
+}
+
+fn goa_provider_appearance(a: &goa::OnlineAccount) -> (&'static str, &'static str, String) {
+    let prov = a.provider.to_ascii_lowercase();
+    let host = a.imap_host.to_ascii_lowercase();
+    if prov.contains("google") || host.contains("gmail.com") || host.contains("googlemail.com") {
+        ("G", "hato-prov-google", "Google".to_string())
+    } else if prov.contains("microsoft")
+        || prov.contains("exchange")
+        || host.contains("office365.com")
+        || host.contains("outlook.com")
+    {
+        ("M", "hato-prov-microsoft", if a.provider.is_empty() { "Microsoft".into() } else { a.provider.clone() })
+    } else if prov.contains("icloud") || prov.contains("apple") || host.contains("mail.me.com") {
+        ("I", "hato-prov-icloud", "iCloud".to_string())
+    } else if prov.contains("fastmail") || host.contains("fastmail.com") {
+        ("F", "hato-prov-fastmail", "Fastmail".to_string())
+    } else if prov.contains("yahoo") || host.contains("yahoo.com") {
+        ("Y", "hato-prov-yahoo", "Yahoo Mail".to_string())
+    } else {
+        (
+            "A",
+            "hato-prov-other",
+            if a.provider.is_empty() { "Online Account".into() } else { a.provider.clone() },
+        )
+    }
 }
 
 pub fn open_add(ui: &Rc<Ui>) {
@@ -126,7 +179,7 @@ pub fn open_add(ui: &Rc<Ui>) {
     let dialog = adw::Dialog::builder()
         .title("Add an Account")
         .content_width(520)
-        .content_height(640)
+        .content_height(660)
         .child(&toasts)
         .build();
     dialog.add_css_class("hato");
@@ -179,6 +232,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                     from_name: new.display_name.clone(),
                 }),
                 oauth: new.oauth,
+                goa: new.goa,
                 signature: String::new(),
                 save_sent: true,
             };
@@ -189,7 +243,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                 btn.set_label("Checking…");
                 *active_submit.borrow_mut() = Some((btn, prev));
             }
-            let keep = ui.settings.borrow().keyring && !probe.oauth;
+            let keep = ui.settings.borrow().keyring && !probe.goa;
             let (ui, dialog, toasts, checking, active_submit) = (
                 ui.clone(),
                 dialog.clone(),
@@ -203,7 +257,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                 move |_store, rt| {
                     let secret = match typed {
                         Some(p) => p,
-                        None => goa::token(&probe.host, &probe.username)?,
+                        None => goa::secret(&probe.host, &probe.username, probe.oauth)?,
                     };
                     rt.block_on(check_sign_in(&probe, &secret)).map_err(|e| crate::plain(&e))?;
                     let kept = if keep { rt.block_on(secrets::save(&probe, &secret)).is_ok() } else { false };
@@ -221,12 +275,12 @@ pub fn open_add(ui: &Rc<Ui>) {
                         Ok((secret, kept)) => match save(&ui.store, &new) {
                             Ok(_) => {
                                 active_submit.borrow_mut().take();
-                                if !new.oauth {
+                                if !new.goa {
                                     ui.passwords.borrow_mut().insert(name.clone(), secret);
                                 }
                                 dialog.close();
                                 ui.rebuild_nav();
-                                ui.toast(&if new.oauth || kept || !keep {
+                                ui.toast(&if new.goa || kept || !keep {
                                     format!("{name} added")
                                 } else {
                                     format!("{name} added. The password could not be saved in the keyring")
@@ -378,6 +432,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                             address: mail,
                             display_name: display_name.text().trim().to_string(),
                             oauth: false,
+                            goa: false,
                         }
                     } else {
                         let (imap, smtp) = (imap_host.text().trim().to_string(), smtp_host.text().trim().to_string());
@@ -398,6 +453,7 @@ pub fn open_add(ui: &Rc<Ui>) {
                             address: mail,
                             display_name: display_name.text().trim().to_string(),
                             oauth: false,
+                            goa: false,
                         }
                     };
                     finish(new, Some(secret), Some(add.clone()));
@@ -421,7 +477,7 @@ pub fn open_add(ui: &Rc<Ui>) {
         }
     };
 
-    // ----- Page 1: Provider cards (Board 2) -----
+    // ----- Page 1: GNOME Online Accounts first, then direct provider cards -----
     let first_time = ui.store.accounts().map(|a| a.is_empty()).unwrap_or(false);
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -446,7 +502,7 @@ pub fn open_add(ui: &Rc<Ui>) {
     intro.append(
         &gtk::Label::builder()
             .label(if first_time {
-                "Add one account to start. You can add more later, and they all show up together in All Inboxes."
+                "Sign in once through GNOME Online Accounts so Hato never handles your passwords, or pick a provider directly below."
             } else {
                 "Accounts you add appear together in All Inboxes, each with its own folder list."
             })
@@ -457,19 +513,41 @@ pub fn open_add(ui: &Rc<Ui>) {
     );
     content.append(&intro);
 
-    // Dynamic "Found in GNOME Settings" section, populated asynchronously.
+    // Always-visible "GNOME Online Accounts" section with Refresh and Open Settings.
     let goa_section = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
-        .visible(false)
         .build();
-    goa_section.append(
+    let goa_header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    goa_header.append(
         &gtk::Label::builder()
-            .label("Found in GNOME Settings")
+            .label("GNOME Online Accounts")
             .xalign(0.0)
+            .hexpand(true)
             .css_classes(["heading"])
             .build(),
     );
+    let goa_refresh = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh accounts from GNOME Settings")
+        .css_classes(["flat", "circular"])
+        .build();
+    let goa_open_settings = gtk::Button::builder()
+        .label("Open Settings")
+        .css_classes(["flat"])
+        .build();
+    {
+        let toasts = toasts.clone();
+        goa_open_settings.connect_clicked(move |_| open_gnome_online_accounts(&toasts));
+    }
+    goa_header.append(&goa_refresh);
+    goa_header.append(&goa_open_settings);
+    goa_section.append(&goa_header);
+
     let goa_cards = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
@@ -477,13 +555,13 @@ pub fn open_add(ui: &Rc<Ui>) {
     goa_section.append(&goa_cards);
     content.append(&goa_section);
 
-    // "Or sign in" provider card list.
+    // "Or sign in directly" provider card list.
     let sign_in_section = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
         .build();
     let sign_in_heading = gtk::Label::builder()
-        .label("Sign in with a provider")
+        .label("Or sign in directly")
         .xalign(0.0)
         .css_classes(["heading"])
         .build();
@@ -521,43 +599,36 @@ pub fn open_add(ui: &Rc<Ui>) {
     };
 
     {
+        let toasts = toasts.clone();
+        add_provider_row(
+            "G",
+            "hato-prov-google",
+            "Google / Gmail",
+            Some("Opens Settings"),
+            "Sign in through GNOME Online Accounts — no password in Hato",
+            Box::new(move || open_gnome_online_accounts(&toasts)),
+        );
+    }
+    {
+        let toasts = toasts.clone();
+        add_provider_row(
+            "M",
+            "hato-prov-microsoft",
+            "Microsoft / Outlook",
+            Some("Opens Settings"),
+            "Outlook.com and Microsoft 365 via GNOME Online Accounts",
+            Box::new(move || open_gnome_online_accounts(&toasts)),
+        );
+    }
+    {
         let push = push_preset.clone();
         add_provider_row(
             "I",
             "hato-prov-icloud",
             "iCloud",
             None,
-            "Uses an app-specific password from your Apple Account",
+            "App-specific password, or add IMAP in GNOME Settings",
             Box::new(move || push(ProviderPreset::ICloud)),
-        );
-    }
-    {
-        let toasts = toasts.clone();
-        add_provider_row(
-            "G",
-            "hato-prov-google",
-            "Google",
-            Some("Opens Settings"),
-            "Add a Google account in GNOME Settings, then use it here",
-            Box::new(move || {
-                let started = std::process::Command::new("gnome-control-center")
-                    .arg("online-accounts")
-                    .spawn();
-                if started.is_err() {
-                    toasts.add_toast(adw::Toast::new("GNOME Settings could not be opened from here"));
-                }
-            }),
-        );
-    }
-    {
-        let push = push_preset.clone();
-        add_provider_row(
-            "M",
-            "hato-prov-microsoft",
-            "Microsoft",
-            None,
-            "Outlook.com and Microsoft 365",
-            Box::new(move || push(ProviderPreset::Microsoft)),
         );
     }
     {
@@ -567,8 +638,30 @@ pub fn open_add(ui: &Rc<Ui>) {
             "hato-prov-fastmail",
             "Fastmail",
             None,
-            "Uses an app password",
+            "App password, or add IMAP in GNOME Settings",
             Box::new(move || push(ProviderPreset::Fastmail)),
+        );
+    }
+    {
+        let push = push_preset.clone();
+        add_provider_row(
+            "Y",
+            "hato-prov-yahoo",
+            "Yahoo Mail",
+            None,
+            "App password from Yahoo Account Security",
+            Box::new(move || push(ProviderPreset::Yahoo)),
+        );
+    }
+    {
+        let push = push_preset.clone();
+        add_provider_row(
+            "P",
+            "hato-prov-proton",
+            "Proton Mail Bridge",
+            None,
+            "Local Bridge on 127.0.0.1 (IMAP 1143, SMTP 1025)",
+            Box::new(move || push(ProviderPreset::ProtonBridge)),
         );
     }
     {
@@ -578,7 +671,7 @@ pub fn open_add(ui: &Rc<Ui>) {
             "hato-prov-other",
             "Other",
             None,
-            "Any IMAP server",
+            "Any custom IMAP / SMTP server",
             Box::new(move || push(ProviderPreset::Other)),
         );
     }
@@ -588,7 +681,7 @@ pub fn open_add(ui: &Rc<Ui>) {
 
     // Privacy footer note matching Board 2.
     let privacy = gtk::Label::builder()
-        .label("Passwords are kept in your GNOME keyring, never in the app's own files. Google accounts sign in through GNOME Settings, so Hato never sees your Google password.")
+        .label("Accounts from GNOME Online Accounts keep passwords and tokens inside GNOME Settings, away from Hato. Direct sign-ins store passwords in your GNOME keyring, never in Hato's own files.")
         .xalign(0.0)
         .wrap(true)
         .css_classes(["hato-privacy-note"])
@@ -610,117 +703,163 @@ pub fn open_add(ui: &Rc<Ui>) {
         .build();
     nav.add(&root_page);
 
-    // Fill in any GNOME Online Accounts asynchronously.
-    {
-        let existing: Vec<String> = ui
-            .store
-            .accounts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| a.username.to_lowercase())
-            .collect();
-        let goa_section = goa_section.clone();
+    // Populate (and allow refreshing) GNOME Online Accounts asynchronously.
+    let reload_goa: Rc<dyn Fn()> = {
+        let ui = ui.clone();
         let goa_cards = goa_cards.clone();
-        let sign_in_heading = sign_in_heading.clone();
+        let toasts = toasts.clone();
         let finish = finish.clone();
-        worker::run_plain(
-            |_rt| goa::accounts(),
-            move |found| {
-                let accounts = found.unwrap_or_default();
-                if accounts.is_empty() {
-                    return;
-                }
-                goa_section.set_visible(true);
-                sign_in_heading.set_label("Or sign in");
-                for a in accounts {
-                    let card = gtk::Box::builder()
-                        .orientation(gtk::Orientation::Horizontal)
-                        .spacing(12)
-                        .valign(gtk::Align::Center)
-                        .css_classes(["hato-goa-card"])
-                        .build();
-                    let lower_prov = a.provider.to_ascii_lowercase();
-                    let (letter, color) = if lower_prov.contains("google") {
-                        ("G", "hato-prov-google")
-                    } else if lower_prov.contains("microsoft") || lower_prov.contains("exchange") {
-                        ("M", "hato-prov-microsoft")
-                    } else {
-                        ("A", "hato-prov-other")
-                    };
-                    card.append(&provider_badge(letter, color));
-
-                    let labels = gtk::Box::builder()
-                        .orientation(gtk::Orientation::Vertical)
-                        .spacing(1)
-                        .hexpand(true)
-                        .valign(gtk::Align::Center)
-                        .build();
-                    labels.append(
-                        &gtk::Label::builder()
-                            .label(&a.provider)
-                            .xalign(0.0)
-                            .css_classes(["heading"])
-                            .build(),
-                    );
-                    labels.append(
-                        &gtk::Label::builder()
-                            .label(&a.email)
-                            .xalign(0.0)
-                            .ellipsize(gtk::pango::EllipsizeMode::End)
-                            .css_classes(["dim-label"])
-                            .build(),
-                    );
-                    card.append(&labels);
-
-                    if existing.contains(&a.imap_user.to_lowercase()) {
-                        card.append(
+        Rc::new(move || {
+            let existing: Vec<String> = ui
+                .store
+                .accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.username.to_lowercase())
+                .collect();
+            let goa_cards = goa_cards.clone();
+            let toasts = toasts.clone();
+            let finish = finish.clone();
+            worker::run_plain(
+                |_rt| goa::accounts(),
+                move |found| {
+                    while let Some(child) = goa_cards.first_child() {
+                        goa_cards.remove(&child);
+                    }
+                    let accounts = found.unwrap_or_default();
+                    if accounts.is_empty() {
+                        let card = gtk::Box::builder()
+                            .orientation(gtk::Orientation::Horizontal)
+                            .spacing(12)
+                            .valign(gtk::Align::Center)
+                            .css_classes(["hato-goa-card"])
+                            .build();
+                        let labels = gtk::Box::builder()
+                            .orientation(gtk::Orientation::Vertical)
+                            .spacing(2)
+                            .hexpand(true)
+                            .build();
+                        labels.append(
                             &gtk::Label::builder()
-                                .label("Added")
-                                .valign(gtk::Align::Center)
+                                .label("Recommended — Keep passwords out of Hato")
+                                .xalign(0.0)
+                                .css_classes(["heading"])
+                                .build(),
+                        );
+                        labels.append(
+                            &gtk::Label::builder()
+                                .label("Add Google, Microsoft, iCloud, or any IMAP account in GNOME Settings, then press Refresh to connect it in one click.")
+                                .xalign(0.0)
+                                .wrap(true)
                                 .css_classes(["dim-label"])
                                 .build(),
                         );
-                    } else {
-                        let use_btn = gtk::Button::builder()
-                            .label("Use")
+                        let btn = gtk::Button::builder()
+                            .label("Open Settings")
                             .valign(gtk::Align::Center)
-                            .tooltip_text(format!("Use {}", a.email))
                             .css_classes(["suggested-action", "pill"])
                             .build();
-                        let finish = finish.clone();
-                        let btn_clone = use_btn.clone();
-                        use_btn.connect_clicked(move |_| {
-                            let (imap_host, imap_port) = goa::host_and_port(
-                                &a.imap_host,
-                                if a.imap_starttls { 143 } else { 993 },
-                            );
-                            let (smtp_host, smtp_port) =
-                                goa::host_and_port(&a.smtp_host, if a.smtp_tls { 465 } else { 587 });
-                            finish(
-                                NewAccount {
-                                    name: a.email.clone(),
-                                    imap_host,
-                                    imap_port,
-                                    imap_starttls: a.imap_starttls,
-                                    username: a.imap_user.clone(),
-                                    smtp_host,
-                                    smtp_port,
-                                    smtp_tls: a.smtp_tls,
-                                    address: a.email.clone(),
-                                    display_name: a.display_name.clone(),
-                                    oauth: true,
-                                },
-                                None,
-                                Some(btn_clone.clone()),
-                            );
-                        });
-                        card.append(&use_btn);
+                        let toasts = toasts.clone();
+                        btn.connect_clicked(move |_| open_gnome_online_accounts(&toasts));
+                        card.append(&labels);
+                        card.append(&btn);
+                        goa_cards.append(&card);
+                        return;
                     }
-                    goa_cards.append(&card);
-                }
-            },
-        );
+                    for a in accounts {
+                        let card = gtk::Box::builder()
+                            .orientation(gtk::Orientation::Horizontal)
+                            .spacing(12)
+                            .valign(gtk::Align::Center)
+                            .css_classes(["hato-goa-card"])
+                            .build();
+                        let (letter, color, title) = goa_provider_appearance(&a);
+                        card.append(&provider_badge(letter, color));
+
+                        let labels = gtk::Box::builder()
+                            .orientation(gtk::Orientation::Vertical)
+                            .spacing(1)
+                            .hexpand(true)
+                            .valign(gtk::Align::Center)
+                            .build();
+                        labels.append(
+                            &gtk::Label::builder()
+                                .label(&title)
+                                .xalign(0.0)
+                                .css_classes(["heading"])
+                                .build(),
+                        );
+                        let subtitle = if a.oauth {
+                            format!("{}  ·  OAuth2 via GNOME", a.email)
+                        } else {
+                            format!("{}  ·  IMAP via GNOME", a.email)
+                        };
+                        labels.append(
+                            &gtk::Label::builder()
+                                .label(&subtitle)
+                                .xalign(0.0)
+                                .ellipsize(gtk::pango::EllipsizeMode::End)
+                                .css_classes(["dim-label"])
+                                .build(),
+                        );
+                        card.append(&labels);
+
+                        if existing.contains(&a.imap_user.to_lowercase()) {
+                            card.append(
+                                &gtk::Label::builder()
+                                    .label("Added")
+                                    .valign(gtk::Align::Center)
+                                    .css_classes(["dim-label"])
+                                    .build(),
+                            );
+                        } else {
+                            let use_btn = gtk::Button::builder()
+                                .label("Use")
+                                .valign(gtk::Align::Center)
+                                .tooltip_text(format!("Use {}", a.email))
+                                .css_classes(["suggested-action", "pill"])
+                                .build();
+                            let finish = finish.clone();
+                            let btn_clone = use_btn.clone();
+                            use_btn.connect_clicked(move |_| {
+                                let (imap_host, imap_port) = goa::host_and_port(
+                                    &a.imap_host,
+                                    if a.imap_starttls { 143 } else { 993 },
+                                );
+                                let (smtp_host, smtp_port) =
+                                    goa::host_and_port(&a.smtp_host, if a.smtp_tls { 465 } else { 587 });
+                                finish(
+                                    NewAccount {
+                                        name: a.email.clone(),
+                                        imap_host,
+                                        imap_port,
+                                        imap_starttls: a.imap_starttls,
+                                        username: a.imap_user.clone(),
+                                        smtp_host,
+                                        smtp_port,
+                                        smtp_tls: a.smtp_tls,
+                                        address: a.email.clone(),
+                                        display_name: a.display_name.clone(),
+                                        oauth: a.oauth,
+                                        goa: true,
+                                    },
+                                    None,
+                                    Some(btn_clone.clone()),
+                                );
+                            });
+                            card.append(&use_btn);
+                        }
+                        goa_cards.append(&card);
+                    }
+                },
+            );
+        })
+    };
+    {
+        let reload_goa = reload_goa.clone();
+        goa_refresh.connect_clicked(move |_| reload_goa());
     }
+    reload_goa();
 
     dialog.present(Some(&ui.window));
 }
@@ -736,12 +875,16 @@ mod tests {
             Some(("imap.mail.me.com", 993, false, "smtp.mail.me.com", 587, false))
         );
         assert_eq!(
-            ProviderPreset::Microsoft.servers(),
-            Some(("outlook.office365.com", 993, false, "smtp.office365.com", 587, false))
-        );
-        assert_eq!(
             ProviderPreset::Fastmail.servers(),
             Some(("imap.fastmail.com", 993, false, "smtp.fastmail.com", 465, true))
+        );
+        assert_eq!(
+            ProviderPreset::Yahoo.servers(),
+            Some(("imap.mail.yahoo.com", 993, false, "smtp.mail.yahoo.com", 465, true))
+        );
+        assert_eq!(
+            ProviderPreset::ProtonBridge.servers(),
+            Some(("127.0.0.1", 1143, false, "127.0.0.1", 1025, false))
         );
         assert_eq!(ProviderPreset::Other.servers(), None);
     }

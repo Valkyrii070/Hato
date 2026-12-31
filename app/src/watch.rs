@@ -59,10 +59,11 @@ pub fn start(account: Account, password: String, changed: async_channel::Sender<
     rt.spawn(async move {
         let mut retry = INITIAL_RETRY;
         while !*stop_rx.borrow() {
-            let secret = if account.oauth {
+            let secret = if account.goa {
                 let host = account.host.clone();
                 let user = account.username.clone();
-                let fetched = tokio::task::spawn_blocking(move || goa::token(&host, &user)).await;
+                let oauth = account.oauth;
+                let fetched = tokio::task::spawn_blocking(move || goa::secret(&host, &user, oauth)).await;
                 match fetched {
                     Ok(Ok(t)) => t,
                     _ => {

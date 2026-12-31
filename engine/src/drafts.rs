@@ -330,6 +330,7 @@ mod tests {
                 from_name: "You".into(),
             }),
             oauth: false,
+            goa: false,
             signature: String::new(),
             save_sent: true,
         }

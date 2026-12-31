@@ -54,8 +54,12 @@ pub struct Account {
     /// Sending settings, once they have been set.
     pub smtp: Option<Smtp>,
     /// True when the account signs in with a short-lived OAuth2 access token
-    /// (as Google accounts do) and not with a password.
+    /// (as Google and Microsoft accounts do) and not with a password.
     pub oauth: bool,
+    /// True when credentials are supplied by GNOME Online Accounts (either
+    /// OAuth2 tokens or GOA-managed IMAP/SMTP passwords), so Hato never stores
+    /// or prompts for a password itself.
+    pub goa: bool,
     /// Text added to the end of new messages. Empty for none.
     pub signature: String,
     /// Whether a copy of sent mail is put in the Sent folder. Off for
@@ -611,6 +615,9 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         }
         None => None,
     };
+    let auth = r.get::<_, Option<String>>(11)?;
+    let oauth = auth.as_deref() == Some("oauth2");
+    let goa = oauth || auth.as_deref() == Some("goa");
     Ok(Account {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -623,7 +630,8 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             _ => Security::Tls,
         },
         smtp,
-        oauth: r.get::<_, Option<String>>(11)?.as_deref() == Some("oauth2"),
+        oauth,
+        goa,
         signature: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
         save_sent: match r.get::<_, Option<bool>>(13)? {
             Some(chosen) => chosen,
