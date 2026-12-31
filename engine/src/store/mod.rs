@@ -404,6 +404,9 @@ CREATE TABLE IF NOT EXISTS alias (
   reply_to TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account, address)
 );
+CREATE TABLE IF NOT EXISTS trusted_sender (
+  address TEXT PRIMARY KEY
+);
 CREATE INDEX IF NOT EXISTS message_by_id ON message(message_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,

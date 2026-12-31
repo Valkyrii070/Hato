@@ -751,11 +751,17 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             .wrap(true)
             .build(),
     );
+    let trust_sender_pictures = gtk::Button::builder()
+        .label("Always for Sender")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
     let show_pictures = gtk::Button::builder()
         .label("Load Images")
         .valign(gtk::Align::Center)
         .css_classes(["pill"])
         .build();
+    pictures_bar.append(&trust_sender_pictures);
     pictures_bar.append(&show_pictures);
 
     let body = gtk::Label::builder()
@@ -1274,6 +1280,10 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     }
     {
         let ui = ui.clone();
+        trust_sender_pictures.connect_clicked(move |_| ui.trust_current_sender_images());
+    }
+    {
+        let ui = ui.clone();
         show_pictures.connect_clicked(move |_| {
             ui.pictures_allowed.set(true);
             let body = ui.current.borrow().as_ref().and_then(|m| ui.body_of(m));
@@ -1347,6 +1357,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     add_action("shortcuts", |ui| ui.show_shortcuts());
     add_action("about", |ui| ui.about());
     add_action("print", |ui| ui.print_current());
+    add_action("view-source", |ui| ui.view_source());
     add_action("search", |ui| ui.focus_search());
     add_action("mark-all-read", |ui| ui.mark_all_read());
     add_action("empty-folder", |ui| ui.empty_folder());
@@ -1376,6 +1387,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             ui.remove_current(true);
         }
     });
+    add_action("delete", |ui| {
+        if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+            ui.bulk_act(list::BulkAction::Delete, false);
+        } else {
+            ui.remove_current(false);
+        }
+    });
     add_action("junk", |ui| {
         if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
             ui.bulk_act(list::BulkAction::Junk, false);
@@ -1401,6 +1419,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             ui.toggle_unread();
         }
     });
+    add_action("toggle-flag", |ui| ui.toggle_flag());
     add_action("toggle-vip", |ui| ui.toggle_vip());
     add_action("remind-me", |ui| ui.open_remind_me());
     add_action("prev-in-thread", |ui| ui.step_thread(-1));
@@ -1425,11 +1444,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     app.set_accels_for_action("win.prev-in-thread", &["<Alt>Up"]);
     app.set_accels_for_action("win.next-in-thread", &["<Alt>Down"]);
 
-    // Escape exits multi-select mode, clears an active quick-reply, or clears an active search query.
+    // Escape + guarded power-user single-key navigation (J/K, S, A, Delete, R, F) when not typing.
     {
         let keys = gtk::EventControllerKey::new();
         let ui = ui.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
+        keys.connect_key_pressed(move |_, key, _, state| {
             if key == gdk::Key::Escape {
                 if ui.select_mode.get() {
                     ui.set_select_mode(false);
@@ -1444,8 +1463,79 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                     ui.list.grab_focus();
                     return glib::Propagation::Stop;
                 }
+                return glib::Propagation::Proceed;
             }
-            glib::Propagation::Proceed
+            let has_mod = state.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK,
+            );
+            if has_mod {
+                return glib::Propagation::Proceed;
+            }
+            let typing = gtk::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|w| {
+                w.is::<gtk::Editable>()
+                    || w.is::<gtk::TextView>()
+                    || w.ancestor(gtk::Editable::static_type()).is_some()
+                    || w.ancestor(gtk::TextView::static_type()).is_some()
+            });
+            if typing {
+                return glib::Propagation::Proceed;
+            }
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+            match key {
+                gdk::Key::j if !shift => {
+                    ui.step_list(1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::k if !shift => {
+                    ui.step_list(-1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::s if !shift => {
+                    ui.toggle_flag();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::a if !shift => {
+                    if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+                        ui.bulk_act(list::BulkAction::Archive, false);
+                    } else {
+                        ui.remove_current(true);
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Delete | gdk::Key::KP_Delete if !shift => {
+                    if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
+                        ui.bulk_act(list::BulkAction::Delete, false);
+                    } else {
+                        ui.remove_current(false);
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::r if !shift => {
+                    if let Some(m) = ui.current.borrow().clone() {
+                        compose::open(&ui, compose::Start::Reply(m));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                gdk::Key::R if shift => {
+                    if let Some(m) = ui.current.borrow().clone() {
+                        compose::open(&ui, compose::Start::ReplyAll(m));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                gdk::Key::f if !shift => {
+                    if let Some(m) = ui.current.borrow().clone() {
+                        compose::open(&ui, compose::Start::Forward(m));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                _ => glib::Propagation::Proceed,
+            }
         });
         window.add_controller(keys);
     }

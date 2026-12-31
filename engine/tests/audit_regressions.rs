@@ -1209,6 +1209,18 @@ async fn alias_and_reply_to_send_and_outbox_round_trip() {
     assert!(store.aliases("test").unwrap().is_empty());
 }
 
+#[test]
+fn trusted_image_senders_round_trip_case_insensitively() {
+    let store = Store::open_in_memory().unwrap();
+    assert!(!store.sender_images_trusted("News@Example.Test").unwrap());
+    store.trust_sender_images("News@Example.Test").unwrap();
+    assert!(store.sender_images_trusted("news@example.test").unwrap());
+    assert_eq!(store.trusted_image_senders().unwrap(), vec!["news@example.test"]);
+    store.untrust_sender_images("NEWS@EXAMPLE.TEST").unwrap();
+    assert!(!store.sender_images_trusted("news@example.test").unwrap());
+    assert!(store.trusted_image_senders().unwrap().is_empty());
+}
+
 
 
 
