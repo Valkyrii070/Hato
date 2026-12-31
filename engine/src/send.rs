@@ -136,6 +136,43 @@ impl Outgoing {
             ..Outgoing::default()
         }
     }
+
+    /// An RFC 6047 iTIP `METHOD:REPLY` calendar RSVP addressed to the event's
+    /// organizer (falling back to the message sender if ORGANIZER is omitted).
+    pub fn calendar_reply(
+        original: &MessageSummary,
+        invite: &crate::calendar::CalendarInvite,
+        my_addr: &str,
+        my_name: &str,
+        status: crate::calendar::RsvpStatus,
+        now_unix: i64,
+    ) -> Outgoing {
+        let recipient = invite
+            .organizer_email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&original.from_addr)
+            .to_string();
+        let ics = crate::calendar::build_rsvp_ics(invite, my_addr, my_name, status, now_unix);
+        let label = status.label();
+        let subject = format!("{label}: {}", invite.summary);
+        let body = format!("{label}: {}\n", invite.summary);
+        Outgoing {
+            to: if recipient.is_empty() { Vec::new() } else { vec![recipient] },
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject,
+            body,
+            html: None,
+            in_reply_to: original.message_id.clone(),
+            references: original.message_id.iter().cloned().collect(),
+            attachments: vec![Attachment {
+                name: "reply.ics".into(),
+                mime: "text/calendar; charset=utf-8; method=REPLY".into(),
+                data: ics.into_bytes(),
+            }],
+        }
+    }
 }
 
 /// What happened when a message was sent.
@@ -201,6 +238,9 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         b = b.in_reply_to(bracket(id)).references(chain);
     }
     let formatted = out.html.as_ref().filter(|h| !h.trim().is_empty());
+    let single_calendar = formatted.is_none()
+        && out.attachments.len() == 1
+        && out.attachments[0].mime.to_ascii_lowercase().starts_with("text/calendar");
     let message = if out.attachments.is_empty() {
         match formatted {
             // Formatted mail always carries the plain text too, for
@@ -208,6 +248,15 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
             Some(html) => b.multipart(MultiPart::alternative_plain_html(out.body.clone(), html.clone())),
             None => b.header(ContentType::TEXT_PLAIN).body(out.body.clone()),
         }
+    } else if single_calendar {
+        // RFC 6047 iTIP messages (e.g. calendar RSVPs) travel as an inline
+        // text/calendar alternative alongside a plain-text summary so iCloud,
+        // Apple Mail, Gmail, and Outlook process them automatically.
+        let a = &out.attachments[0];
+        let kind = ContentType::parse(&a.mime)
+            .unwrap_or_else(|_| ContentType::parse("text/calendar; charset=utf-8").expect("valid type"));
+        let cal_part = SinglePart::builder().header(kind).body(a.data.clone());
+        b.multipart(MultiPart::alternative().singlepart(SinglePart::plain(out.body.clone())).singlepart(cal_part))
     } else {
         let mut parts = match formatted {
             Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(out.body.clone(), html.clone())),

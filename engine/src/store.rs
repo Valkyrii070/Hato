@@ -2273,7 +2273,7 @@ impl Store {
             (b, 1, "Your hold is ready for pickup", "City Library", "library@example.test", base + 7 * 3600, true, false, None,
              "The book you asked for is waiting at the front desk. We will keep it for you until next Friday."),
             (a, 4, "Lunch next week?", "Jonas Weber", "jonas@example.test", base - 4 * day + 16 * 3600, true, false, None,
-             "I am in town Wednesday through Friday. Does Thursday at noon work for you?"),
+             "Hi,\n\nI am in town Wednesday through Friday. I sent an invite for lunch on Wednesday, but any of those days work for me if another is better.\n\nJonas"),
             (b, 2, "Minutes from Tuesday", "Harbour Cycling Club", "club@example.test", base - 3 * day + 19 * 3600, true, false, None,
              "Thanks to everyone who came. The spring ride calendar is attached, and we still need two volunteers for the March repair day."),
             (b, 3, "Receipt for your order", "Corner Bookshop", "orders@example.test", base - 5 * day + 11 * 3600, true, false, None,
@@ -2285,7 +2285,39 @@ impl Store {
             let id = format!("m{uid}@{}", if mailbox == a { "example.test" } else { "example.org" });
             let thread = reply_to.map(|s| s.to_string()).unwrap_or_else(|| id.clone());
             self.insert_message(mailbox, uid, subject, name, addr, date, seen, flagged, body.len() as u32, Some(&id), &thread, "you@example.test")?;
-            self.save_body(mailbox, uid, body, None, body.as_bytes())?;
+            if mailbox == a && uid == 4 {
+                let raw = format!(
+                    "From: {name} <{addr}>\r\n\
+                     To: you@example.test\r\n\
+                     Subject: {subject}\r\n\
+                     Message-ID: <{id}>\r\n\
+                     MIME-Version: 1.0\r\n\
+                     Content-Type: multipart/mixed; boundary=\"hato-demo-cal\"\r\n\r\n\
+                     --hato-demo-cal\r\n\
+                     Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                     {body}\r\n\
+                     --hato-demo-cal\r\n\
+                     Content-Type: text/calendar; charset=utf-8; method=REQUEST; name=\"invite.ics\"\r\n\
+                     Content-Disposition: attachment; filename=\"invite.ics\"\r\n\r\n\
+                     BEGIN:VCALENDAR\r\n\
+                     VERSION:2.0\r\n\
+                     PRODID:-//Hato//Demo//EN\r\n\
+                     METHOD:REQUEST\r\n\
+                     BEGIN:VEVENT\r\n\
+                     UID:lunch-jonas@example.test\r\n\
+                     DTSTART:20261223T123000\r\n\
+                     DTEND:20261223T133000\r\n\
+                     SUMMARY:Lunch with Jonas\r\n\
+                     LOCATION:Café Nord\r\n\
+                     ORGANIZER;CN=\"Jonas Weber\":mailto:jonas@example.test\r\n\
+                     END:VEVENT\r\n\
+                     END:VCALENDAR\r\n\
+                     --hato-demo-cal--\r\n"
+                );
+                self.save_body(mailbox, uid, body, None, raw.as_bytes())?;
+            } else {
+                self.save_body(mailbox, uid, body, None, body.as_bytes())?;
+            }
             self.mark_synced(mailbox, base + 10 * 3600)?;
         }
         Ok(())
