@@ -1,5 +1,5 @@
-/* Hato: a tinted window, white cards, pills. Colours follow the system
-   accent and light or dark style. */
+/* Hato: Apple Mail clarity + Material You tinted surfaces and pills + native
+   GNOME widgets. Colours follow the system accent and light or dark style. */
 
 window.hato {
   background-color: mix(@window_bg_color, @accent_bg_color, 0.10);
@@ -23,7 +23,7 @@ window.hato viewport {
 
 /* Sidebar */
 .hato-sidebar {
-  background-color: alpha(@view_bg_color, 0.55);
+  background-color: alpha(@view_bg_color, 0.58);
 }
 .hato-brand {
   font-weight: 800;
@@ -34,6 +34,13 @@ button.hato-new {
   padding: 10px 16px;
   font-weight: 700;
   background-color: mix(@view_bg_color, @accent_bg_color, 0.22);
+  transition: background-color 140ms ease;
+}
+button.hato-new:hover {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.30);
+}
+button.hato-new:active {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.36);
 }
 .hato-nav {
   background: none;
@@ -44,14 +51,14 @@ button.hato-new {
   padding: 6px 10px;
 }
 .hato-nav row:selected {
-  background-color: mix(@view_bg_color, @accent_bg_color, 0.26);
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.24);
   color: @window_fg_color;
   font-weight: 700;
 }
 .hato-section {
-  font-size: 0.85em;
+  font-size: 0.84em;
   font-weight: 700;
-  opacity: 0.7;
+  opacity: 0.68;
   margin: 12px 18px 4px 18px;
 }
 .hato-count {
@@ -59,11 +66,41 @@ button.hato-new {
   opacity: 0.75;
 }
 
+/* Deterministic per-account colour indicators */
+.hato-acct-dot {
+  border-radius: 99px;
+  min-width: 8px;
+  min-height: 8px;
+}
+.hato-acct-0 { background-color: #1c71d8; }
+.hato-acct-1 { background-color: #26a269; }
+.hato-acct-2 { background-color: #813d9c; }
+.hato-acct-3 { background-color: #e66100; }
+.hato-acct-4 { background-color: #3584e4; }
+.hato-acct-5 { background-color: #c01c28; }
+
 /* Message list */
 .hato-search {
   border-radius: 20px;
-  min-height: 38px;
+  min-height: 36px;
   background-color: @view_bg_color;
+}
+.hato-filter-pill {
+  border-radius: 99px;
+  padding: 4px 12px;
+  min-height: 28px;
+  font-size: 0.88em;
+  font-weight: 600;
+  background-color: alpha(@view_bg_color, 0.72);
+  border: none;
+  box-shadow: none;
+}
+.hato-filter-pill:hover {
+  background-color: @view_bg_color;
+}
+.hato-filter-pill:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
 }
 .hato-list {
   background: none;
@@ -71,12 +108,37 @@ button.hato-new {
 .hato-list row {
   border-radius: 18px;
   margin: 2px 8px;
-  padding: 12px 14px 12px 10px;
+  padding: 10px 14px 10px 8px;
+  transition: background-color 120ms ease;
+}
+.hato-list row:hover:not(:selected) {
+  background-color: alpha(@view_bg_color, 0.65);
 }
 .hato-list row:selected {
-  background-color: @view_bg_color;
-  color: @window_fg_color;
-  box-shadow: 0 1px 3px alpha(black, 0.08);
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+  box-shadow: 0 2px 6px alpha(@accent_bg_color, 0.25);
+}
+.hato-list row:selected .hato-dim,
+.hato-list row:selected .hato-time {
+  color: @accent_fg_color;
+  opacity: 0.88;
+}
+.hato-list row:selected .hato-dot {
+  background-color: @accent_fg_color;
+}
+.hato-list row:selected .hato-thread-count {
+  background-color: alpha(@accent_fg_color, 0.22);
+  color: @accent_fg_color;
+}
+.hato-list row:selected .hato-star {
+  color: #ffd080;
+}
+.hato-list row:selected .hato-acct-dot {
+  box-shadow: 0 0 0 1.5px alpha(@accent_fg_color, 0.85);
+}
+.hato-list row:selected avatar {
+  box-shadow: 0 0 0 2px alpha(@accent_fg_color, 0.75);
 }
 .hato-sender {
   font-weight: 700;
@@ -85,40 +147,121 @@ button.hato-new {
   font-weight: 500;
 }
 .hato-dim {
-  opacity: 0.7;
+  opacity: 0.72;
 }
 .hato-time {
-  font-size: 0.9em;
-  opacity: 0.7;
+  font-size: 0.88em;
+  opacity: 0.72;
 }
 .hato-dot {
   background-color: @accent_bg_color;
   border-radius: 99px;
-  min-width: 9px;
-  min-height: 9px;
+  min-width: 8px;
+  min-height: 8px;
 }
 .hato-star {
   color: #e66100;
+}
+
+/* Reading pane toolbar pill clusters */
+.hato-toolbar-pill {
+  background-color: @view_bg_color;
+  border-radius: 99px;
+  padding: 2px 4px;
+  box-shadow: 0 1px 2px alpha(black, 0.06);
+}
+.hato-toolbar-pill button {
+  border-radius: 99px;
+  min-width: 34px;
+  min-height: 32px;
+  padding: 0 8px;
 }
 
 /* Reading pane */
 .hato-reader {
   background-color: @view_bg_color;
   border-radius: 24px;
-  padding: 28px 32px;
+  padding: 22px 26px 18px 26px;
 }
 .hato-subject {
-  font-size: 1.7em;
+  font-size: 1.55em;
   font-weight: 800;
 }
 .hato-body {
-  font-size: 1.05em;
+  font-size: 1.03em;
 }
 .hato-web {
-  border-radius: 12px;
+  border-radius: 14px;
+}
+
+/* Stacked collapsible conversation cards */
+button.hato-thread-collapsed {
+  background-color: alpha(@window_fg_color, 0.045);
+  border-radius: 14px;
+  padding: 8px 14px;
+  border: none;
+  box-shadow: none;
+  transition: background-color 120ms ease;
+}
+button.hato-thread-collapsed:hover {
+  background-color: alpha(@window_fg_color, 0.085);
+}
+.hato-message-card {
+  background-color: @view_bg_color;
+  border: 1px solid alpha(@window_fg_color, 0.09);
+  border-radius: 18px;
+  padding: 16px 18px;
+}
+
+/* Pinned quick-reply bar */
+.hato-quick-reply {
+  background-color: alpha(@window_fg_color, 0.055);
+  border-radius: 99px;
+  padding: 4px 5px 4px 14px;
+}
+entry.hato-quick-entry {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 32px;
+}
+entry.hato-quick-entry:focus-within {
+  outline: none;
+  box-shadow: none;
 }
 
 /* Compose window */
+.hato-compose-fields {
+  background-color: @view_bg_color;
+  border-radius: 18px;
+  padding: 4px 14px;
+}
+.hato-field-label {
+  opacity: 0.65;
+  font-weight: 500;
+  min-width: 58px;
+}
+entry.hato-flat-entry {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 36px;
+}
+entry.hato-flat-entry:focus-within {
+  outline: none;
+  box-shadow: none;
+}
+dropdown.hato-flat-dropdown > button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 4px 8px;
+  min-height: 34px;
+}
+dropdown.hato-flat-dropdown > button:hover {
+  background-color: alpha(@window_fg_color, 0.06);
+  border-radius: 10px;
+}
 window.hato scrolledwindow.hato-compose-card {
   background-color: @view_bg_color;
   border-radius: 18px;
@@ -127,13 +270,34 @@ window.hato scrolledwindow.hato-compose-card {
 .hato-compose-text text {
   background: none;
 }
+.hato-compose-footer button.pill-btn {
+  background-color: @view_bg_color;
+  border-radius: 99px;
+  padding: 5px 14px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px alpha(black, 0.05);
+}
+.hato-compose-footer button.pill-btn:hover {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
+}
+.hato-compose-footer togglebutton.pill-btn {
+  background-color: @view_bg_color;
+  border-radius: 99px;
+  padding: 5px 14px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px alpha(black, 0.05);
+}
+.hato-compose-footer togglebutton.pill-btn:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
 
-/* Conversations, attachments and notes in the reading pane */
+/* Badges, attachments and notes in the reading pane */
 .hato-thread-count {
   background-color: alpha(@window_fg_color, 0.12);
   border-radius: 99px;
   padding: 0 7px;
-  font-size: 0.85em;
+  font-size: 0.84em;
   font-weight: 700;
 }
 .hato-pill {
@@ -142,9 +306,9 @@ window.hato scrolledwindow.hato-compose-card {
   font-weight: 500;
 }
 .hato-chip {
-  background-color: alpha(@window_fg_color, 0.07);
+  background-color: alpha(@window_fg_color, 0.065);
   border-radius: 12px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   font-weight: 500;
 }
 .hato-note {
