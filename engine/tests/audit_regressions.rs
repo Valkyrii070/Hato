@@ -983,3 +983,65 @@ async fn html_draft_persists_and_syncs_as_multipart_alternative() {
     assert_eq!(reopened.html.as_deref().map(str::trim), Some(html));
 }
 
+#[tokio::test]
+async fn calendar_rsvp_sends_itip_reply_as_multipart_alternative() {
+    let (imap, _server) = start().await;
+    let (smtp, sent) = start_smtp().await;
+    let store = Store::open_in_memory().unwrap();
+    account(&store, imap);
+    let a = store
+        .set_smtp("test", "127.0.0.1", smtp, SmtpSecurity::PlainLocalOnly, "you@icloud.com", "Alex")
+        .unwrap();
+
+    let invite = hato_engine::parse_ics(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+         BEGIN:VEVENT\r\nUID:evt-99@example.test\r\nDTSTART:20261223T123000Z\r\nDTEND:20261223T133000Z\r\n\
+         SUMMARY:Lunch with Jonas\r\nLOCATION:Café Nord\r\n\
+         ORGANIZER;CN=\"Jonas Weber\":mailto:jonas@example.test\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n",
+        None,
+    )
+    .expect("invite parses");
+
+    let summary = hato_engine::MessageSummary {
+        uid: 1,
+        subject: "Lunch next week?".into(),
+        from_name: "Jonas Weber".into(),
+        from_addr: "jonas@example.test".into(),
+        to: "you@icloud.com".into(),
+        date: 1_798_000_000,
+        seen: true,
+        flagged: false,
+        size: 100,
+        has_body: true,
+        message_id: Some("invite-1@example.test".into()),
+        account: "test".into(),
+        thread_key: "invite-1@example.test".into(),
+        preview: String::new(),
+        folder: "INBOX".into(),
+        has_attachments: true,
+    };
+
+    let out = Outgoing::calendar_reply(
+        &summary,
+        &invite,
+        "you@icloud.com",
+        "Alex",
+        hato_engine::RsvpStatus::Accepted,
+        1_798_720_000,
+    );
+    send_message(&a, TEST_PASSWORD, &out).await.unwrap();
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].recipients.iter().any(|r| r.contains("jonas@example.test")));
+    let raw_str = &messages[0].data;
+    assert!(raw_str.contains("Content-Type: multipart/alternative;"), "{raw_str}");
+    assert!(raw_str.to_ascii_lowercase().contains("text/calendar"), "{raw_str}");
+    let roundtrip = hato_engine::calendar_invite(raw_str.as_bytes()).expect("sent reply parses back");
+    assert_eq!(roundtrip.method, hato_engine::CalendarMethod::Reply);
+    assert_eq!(roundtrip.uid, "evt-99@example.test");
+    assert_eq!(roundtrip.attendee_status.as_deref(), Some("ACCEPTED"));
+}
+
+

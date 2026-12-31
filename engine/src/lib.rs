@@ -9,6 +9,7 @@
 //! attachments, drafts, token sign-in. Stage 5: every folder, moving mail,
 //! an outbox for sending offline, instant delivery, signatures, contacts.
 
+pub mod calendar;
 pub mod error;
 pub mod drafts;
 pub mod imap;
@@ -17,6 +18,9 @@ pub mod parts;
 pub mod send;
 pub mod store;
 
+pub use calendar::{
+    build_rsvp_ics, calendar_invite, parse_ics, CalendarDateTime, CalendarInvite, CalendarMethod, RsvpStatus,
+};
 pub use error::{Error, Result};
 pub use drafts::draft_from_message;
 pub use imap::{
