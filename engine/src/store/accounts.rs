@@ -1,0 +1,518 @@
+//! Accounts, folders/mailboxes, signatures, and contact autocomplete queries.
+
+use super::{
+    is_loopback, row_to_account, row_to_summary, Account, Action, Contact, Folder, MessageSummary, Role, Security,
+    SmtpSecurity, Store, SUMMARY,
+};
+use crate::error::{Error, Result};
+use rusqlite::{params, OptionalExtension};
+
+impl Store {
+    // ----- accounts -----
+
+    /// Adds an account. The password is never stored here.
+    pub fn add_account(
+        &self,
+        name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        security: Security,
+    ) -> Result<Account> {
+        if security == Security::PlainLocalOnly && !is_loopback(host) {
+            return Err(Error::Other(
+                "an unencrypted connection is only allowed to a server on this computer".into(),
+            ));
+        }
+        let sec = match security {
+            Security::Tls => "tls",
+            Security::StartTls => "starttls",
+            Security::PlainLocalOnly => "plain-local",
+        };
+        self.in_transaction(|| {
+            self.conn.execute(
+                "INSERT INTO account(name, host, port, username, security) VALUES (?1,?2,?3,?4,?5)",
+                params![name, host, port, username, sec],
+            )?;
+            let account_id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, 'INBOX')",
+                params![account_id],
+            )?;
+            Ok(())
+        })?;
+        self.account(name)?
+            .ok_or_else(|| Error::Other("account was not saved".into()))
+    }
+
+    pub fn account(&self, name: &str) -> Result<Option<Account>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature, save_sent FROM account WHERE name=?1",
+                params![name],
+                row_to_account,
+            )
+            .optional()?)
+    }
+
+    /// Sets where and as whom the account sends mail.
+    pub fn set_smtp(
+        &self,
+        account_name: &str,
+        host: &str,
+        port: u16,
+        security: SmtpSecurity,
+        from_addr: &str,
+        from_name: &str,
+    ) -> Result<Account> {
+        if security == SmtpSecurity::PlainLocalOnly && !is_loopback(host) {
+            return Err(Error::Other(
+                "an unencrypted connection is only allowed to a server on this computer".into(),
+            ));
+        }
+        let sec = match security {
+            SmtpSecurity::StartTls => "starttls",
+            SmtpSecurity::Tls => "tls",
+            SmtpSecurity::PlainLocalOnly => "plain-local",
+        };
+        let changed = self.conn.execute(
+            "UPDATE account SET smtp_host=?2, smtp_port=?3, smtp_security=?4, from_addr=?5, from_name=?6
+             WHERE name=?1",
+            params![account_name, host, port, sec, from_addr, from_name],
+        )?;
+        if changed == 0 {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        }
+        self.account(account_name)?
+            .ok_or_else(|| Error::Other("account was not saved".into()))
+    }
+
+    /// Sets whether the account signs in with an OAuth2 access token.
+    pub fn set_oauth(&self, account_name: &str, oauth: bool) -> Result<Account> {
+        self.conn.execute(
+            "UPDATE account SET auth=?2 WHERE name=?1",
+            params![account_name, if oauth { Some("oauth2") } else { None }],
+        )?;
+        self.account(account_name)?
+            .ok_or_else(|| Error::Other(format!("no account called \"{account_name}\"")))
+    }
+
+    /// Removes an account and its mail from this computer. Nothing on the
+    /// server is touched.
+    pub fn remove_account(&self, account_name: &str) -> Result<()> {
+        let Some(account) = self.account(account_name)? else {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        };
+        self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1))",
+                params![account.id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message_part WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM undo_stash WHERE pending_id IN (SELECT id FROM pending WHERE account_id=?1)",
+                params![account.id],
+            )?;
+            self.conn.execute("DELETE FROM pending WHERE account_id=?1", params![account.id])?;
+            self.conn.execute("DELETE FROM mailbox WHERE account_id=?1", params![account.id])?;
+            self.conn.execute(
+                "DELETE FROM draft_file WHERE draft_id IN (SELECT id FROM draft WHERE account=?1)",
+                params![account_name],
+            )?;
+            self.conn.execute("DELETE FROM draft WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM draft_gone WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
+            Ok(())
+        })
+    }
+
+
+    pub(crate) fn set_folder_counts(&self, account_id: i64, folder: &str, total: u32, unread: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailbox SET server_total=?3, server_unread=?4 WHERE account_id=?1 AND name=?2",
+            params![account_id, folder, total, unread],
+        )?;
+        Ok(())
+    }
+
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, name, host, port, username, security, smtp_host, smtp_port, smtp_security, from_addr, from_name, auth, signature, save_sent FROM account ORDER BY name")?;
+        let rows = st.query_map([], row_to_account)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ----- mailboxes -----
+
+    pub(crate) fn find_mailbox_id(&self, account_id: i64, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM mailbox WHERE account_id=?1 AND name=?2",
+                params![account_id, name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn mailbox_id(&self, account_id: i64, name: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, ?2)",
+            params![account_id, name],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM mailbox WHERE account_id=?1 AND name=?2",
+            params![account_id, name],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn uid_validity(&self, mailbox_id: i64) -> Result<Option<u32>> {
+        Ok(self.conn.query_row(
+            "SELECT uid_validity FROM mailbox WHERE id=?1",
+            params![mailbox_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn set_uid_validity(&self, mailbox_id: i64, v: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailbox SET uid_validity=?2 WHERE id=?1",
+            params![mailbox_id, v],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_synced(&self, mailbox_id: i64, when: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailbox SET last_sync=?2 WHERE id=?1",
+            params![mailbox_id, when],
+        )?;
+        Ok(())
+    }
+
+    /// When the inbox was last brought in step with the server, if ever.
+    pub fn last_sync(&self, account: &Account) -> Result<Option<i64>> {
+        let Some(id) = self.find_mailbox_id(account.id, "INBOX")? else {
+            return Ok(None);
+        };
+        Ok(self.conn.query_row(
+            "SELECT last_sync FROM mailbox WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn clear_mailbox(&self, mailbox_id: i64) -> Result<()> {
+        self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id=?1)",
+                params![mailbox_id],
+            )?;
+            self.conn
+                .execute("DELETE FROM message_part WHERE mailbox_id=?1", params![mailbox_id])?;
+            self.conn
+                .execute("DELETE FROM message WHERE mailbox_id=?1", params![mailbox_id])?;
+            Ok(())
+        })
+    }
+
+
+    // ----- folders -----
+
+    /// The lowest message number the local copy of a folder reaches down
+    /// to. 1 means all of it.
+    pub(crate) fn floor_uid(&self, mailbox_id: i64) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("SELECT floor_uid FROM mailbox WHERE id=?1", params![mailbox_id], |r| {
+                r.get::<_, Option<u32>>(0)
+            })?
+            .unwrap_or(1)
+            .max(1))
+    }
+
+    pub(crate) fn set_floor_uid(&self, mailbox_id: i64, floor: u32) -> Result<()> {
+        self.conn
+            .execute("UPDATE mailbox SET floor_uid=?2, seen_state=NULL WHERE id=?1", params![mailbox_id, floor])?;
+        Ok(())
+    }
+
+    /// The conversation a message with this Message-ID belongs to, if the
+    /// account has that message.
+    pub(crate) fn thread_of(&self, account_id: i64, message_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT m.thread_key FROM message m JOIN mailbox b ON b.id=m.mailbox_id
+                 WHERE b.account_id=?1 AND m.message_id=?2 LIMIT 1",
+                params![account_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Replies that arrived before the message they answer were filed under
+    /// that message's own id. Now that it is here, they join its conversation.
+    pub(crate) fn adopt_thread(&self, account_id: i64, message_id: &str, thread_key: &str) -> Result<()> {
+        if message_id != thread_key {
+            self.conn.execute(
+                "UPDATE message SET thread_key=?3 WHERE thread_key=?2
+                 AND mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1)",
+                params![account_id, message_id, thread_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a folder's local copy under its new name after a rename.
+    pub(crate) fn rename_mailbox(&self, account_id: i64, from: &str, to: &str) -> Result<()> {
+        self.in_transaction(|| {
+            self.conn.execute(
+                "UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2",
+                params![account_id, from, to],
+            )?;
+            self.conn.execute(
+                "UPDATE pending SET mailbox=?3 WHERE account_id=?1 AND mailbox=?2",
+                params![account_id, from, to],
+            )?;
+            self.conn.execute(
+                "UPDATE pending SET target=?3 WHERE account_id=?1 AND target=?2",
+                params![account_id, from, to],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Queues the removal of everything in the Trash or Junk folder. From
+    /// the Trash that is for good; from Junk it goes to the Trash. Returns
+    /// how many messages were queued.
+    pub fn queue_empty(&self, account: &Account, folder: &str) -> Result<u32> {
+        let role = self.folders(account)?.into_iter().find(|f| f.name == folder).map(|f| f.role);
+        if !matches!(role, Some(Role::Trash) | Some(Role::Junk)) {
+            return Err(Error::Other("only the Trash and Junk folders can be emptied".into()));
+        }
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            let uids = self.uids(mailbox_id)?;
+            for (uid, _, _) in &uids {
+                self.queue_in(account, folder, Action::Delete { uid: *uid })?;
+            }
+            Ok(uids.len() as u32)
+        })
+    }
+
+    /// Marks everything in a folder read. Returns how many were unread.
+    pub fn queue_all_seen(&self, account: &Account, folder: &str) -> Result<u32> {
+        self.in_transaction(|| {
+            let mailbox_id = self.mailbox_id(account.id, folder)?;
+            let mut n = 0;
+            for (uid, seen, _) in self.uids(mailbox_id)? {
+                if !seen {
+                    self.queue_in(account, folder, Action::SetSeen { uid, seen: true })?;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    /// Records the folders the server has. Folders that are gone from the
+    /// server are dropped here with their local copies.
+    pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<()> {
+        self.in_transaction(|| {
+            for (name, role) in folders {
+                let id = self.mailbox_id(account_id, name)?;
+                self.conn.execute(
+                    "UPDATE mailbox SET role=?2 WHERE id=?1",
+                    params![id, role.as_str()],
+                )?;
+            }
+            let mut st = self.conn.prepare("SELECT id, name FROM mailbox WHERE account_id=?1")?;
+            let have: Vec<(i64, String)> = st
+                .query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            for (id, name) in have {
+                if name != "INBOX" && !folders.iter().any(|f| f.0 == name) {
+                    self.clear_mailbox(id)?;
+                    self.conn.execute("DELETE FROM mailbox WHERE id=?1", params![id])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The account's folders as last seen on the server: the inbox first,
+    /// then Drafts, Sent, Archive, Junk and Trash, then the rest by name.
+    pub fn folders(&self, account: &Account) -> Result<Vec<Folder>> {
+        let mut st = self.conn.prepare(
+            "SELECT b.name, b.role, b.last_sync, COALESCE(b.floor_uid, 1), b.server_total, b.server_unread,
+                    (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id),
+                    (SELECT COUNT(*) FROM message m WHERE m.mailbox_id=b.id AND m.seen=0)
+             FROM mailbox b WHERE b.account_id=?1",
+        )?;
+        let mut out = st
+            .query_map(params![account.id], |r| {
+                let name: String = r.get(0)?;
+                let role = if name == "INBOX" {
+                    Role::Inbox
+                } else {
+                    Role::parse(r.get::<_, Option<String>>(1)?.as_deref())
+                };
+                Ok(Folder {
+                    display: crate::names::decode(&name),
+                    name,
+                    role,
+                    last_sync: r.get(2)?,
+                    partial: r.get::<_, u32>(3)? > 1,
+                    // A folder never opened has no local copy to count:
+                    // show what the server says is in it.
+                    total: match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<u32>>(4)?) {
+                        (None, Some(n)) => n,
+                        _ => r.get(6)?,
+                    },
+                    unread: match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<u32>>(5)?) {
+                        (None, Some(n)) => n,
+                        _ => r.get(7)?,
+                    },
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !out.iter().any(|f| f.name == "INBOX") {
+            out.push(Folder {
+                name: "INBOX".into(),
+                display: "INBOX".into(),
+                role: Role::Inbox,
+                total: 0,
+                unread: 0,
+                last_sync: None,
+                partial: false,
+            });
+        }
+        out.sort_by(|a, b| {
+            (a.role.rank(), a.name.to_lowercase()).cmp(&(b.role.rank(), b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// The name of the account's folder with this role, if it has one.
+    pub fn folder_with_role(&self, account: &Account, role: Role) -> Result<Option<String>> {
+        Ok(self.folders(account)?.into_iter().find(|f| f.role == role).map(|f| f.name))
+    }
+
+    /// The local copy of one folder, newest first.
+    pub fn folder_messages(&self, account: &Account, folder: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        let Some(mailbox_id) = self.find_mailbox_id(account.id, folder)? else {
+            return Ok(Vec::new());
+        };
+        let mut st = self.conn.prepare(&format!(
+            "{SUMMARY} WHERE m.mailbox_id=?1 ORDER BY m.date DESC, m.uid DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![mailbox_id, limit], row_to_summary)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ----- signatures and contacts -----
+
+    /// Chooses whether sent mail is copied to the Sent folder, overriding
+    /// what the engine would pick for the mail service.
+    pub fn set_save_sent(&self, account_name: &str, save: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE account SET save_sent=?2 WHERE name=?1", params![account_name, save])?;
+        Ok(())
+    }
+
+    /// Sets the text added to the end of the account's new messages.
+    pub fn set_signature(&self, account_name: &str, signature: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE account SET signature=?2 WHERE name=?1",
+            params![account_name, signature.trim_end()],
+        )?;
+        if changed == 0 {
+            return Err(Error::Other(format!("no account called \"{account_name}\"")));
+        }
+        Ok(())
+    }
+
+    /// People whose name or address starts with what was typed, taken from
+    /// mail received and sent. The ones written to come first, then the
+    /// ones heard from most.
+    pub fn contacts(&self, typed: &str, limit: usize) -> Result<Vec<Contact>> {
+        let typed = typed.trim().to_lowercase();
+        if typed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mine: Vec<String> = self
+            .accounts()?
+            .iter()
+            .filter_map(|a| a.smtp.as_ref().map(|s| s.from_addr.to_lowercase()))
+            .collect();
+        let matches = |name: &str, address: &str| {
+            let address = address.to_lowercase();
+            let name_lower = name.to_lowercase();
+            address.starts_with(&typed)
+                || name_lower.split_whitespace().any(|w| w.starts_with(&typed))
+                || name_lower.starts_with(&typed)
+        };
+        // Collect all Sent recipients first (without prematurely filtering by name)
+        // so display-name searches still receive the Sent +1000 ranking boost.
+        let mut sent_scores: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut st = self.conn.prepare(
+            "SELECT m.recipients FROM message m JOIN mailbox b ON b.id=m.mailbox_id
+             WHERE b.role='sent' AND m.recipients IS NOT NULL ORDER BY m.date DESC LIMIT 3000",
+        )?;
+        let sent: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for list in sent {
+            for address in list.split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                *sent_scores.entry(address.to_lowercase()).or_insert(0) += 1000;
+            }
+        }
+        // Address -> (name, score).
+        let mut found: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
+        let mut st = self.conn.prepare(
+            "SELECT from_name, from_addr, COUNT(*) FROM message WHERE from_addr != ''
+             GROUP BY lower(from_addr) ORDER BY MAX(date) DESC LIMIT 5000",
+        )?;
+        let senders: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (name, address, count) in senders {
+            let key = address.to_lowercase();
+            let boost = sent_scores.remove(&key).unwrap_or(0);
+            if matches(&name, &address) {
+                found.insert(key, (name, count + boost));
+            }
+        }
+        for (address, boost) in sent_scores {
+            if matches("", &address) {
+                found.insert(address, (String::new(), boost));
+            }
+        }
+        let mut out: Vec<(String, String, i64)> = found
+            .into_iter()
+            .filter(|(address, _)| !mine.contains(address))
+            .map(|(address, (name, score))| (name, address, score))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        Ok(out
+            .into_iter()
+            .take(limit)
+            .map(|(name, address, _)| Contact { name, address })
+            .collect())
+    }
+
+}
