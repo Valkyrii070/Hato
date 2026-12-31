@@ -211,8 +211,8 @@ impl Store {
     ) -> Result<i64> {
         self.in_transaction(|| {
             self.conn.execute(
-                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at, from_addr, from_name, reply_to)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     account_name,
                     out.to.join("\n"),
@@ -225,6 +225,9 @@ impl Store {
                     out.bcc.join("\n"),
                     out.html,
                     send_at,
+                    out.from_addr,
+                    out.from_name,
+                    out.reply_to,
                 ],
             )?;
             let id = self.conn.last_insert_rowid();
@@ -273,7 +276,7 @@ impl Store {
         };
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error,
-                    COALESCE(refs, ''), COALESCE(bcc, ''), html, send_at
+                    COALESCE(refs, ''), COALESCE(bcc, ''), html, send_at, from_addr, from_name, reply_to
              FROM outbox ORDER BY id",
         )?;
         let mut items = st
@@ -291,6 +294,9 @@ impl Store {
                         bcc: lines(r.get(10)?),
                         html: r.get(11)?,
                         attachments: Vec::new(),
+                        from_addr: r.get(13)?,
+                        from_name: r.get(14)?,
+                        reply_to: r.get(15)?,
                     },
                     created: r.get(7)?,
                     send_at: r.get(12)?,

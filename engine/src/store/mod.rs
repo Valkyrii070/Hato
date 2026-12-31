@@ -148,6 +148,15 @@ pub struct Vip {
     pub name: String,
 }
 
+/// An alternate From identity (e.g. iCloud alias / Hide My Email, or Gmail "Send mail as").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alias {
+    pub account: String,
+    pub address: String,
+    pub name: String,
+    pub reply_to: String,
+}
+
 /// A message waiting in the outbox to be sent.
 #[derive(Debug, Clone)]
 pub struct OutboxItem {
@@ -388,6 +397,13 @@ CREATE TABLE IF NOT EXISTS reminder (
   notified INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, folder, uid)
 );
+CREATE TABLE IF NOT EXISTS alias (
+  account TEXT NOT NULL,
+  address TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  reply_to TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account, address)
+);
 CREATE INDEX IF NOT EXISTS message_by_id ON message(message_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   subject, sender, body, mailbox_id UNINDEXED, uid UNINDEXED,
@@ -504,6 +520,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("outbox", "bcc", "TEXT"),
         ("outbox", "html", "TEXT"),
         ("outbox", "send_at", "INTEGER"),
+        ("outbox", "from_addr", "TEXT"),
+        ("outbox", "from_name", "TEXT"),
+        ("outbox", "reply_to", "TEXT"),
         ("draft", "remote_id", "TEXT"),
         ("draft", "origin_id", "TEXT"),
         ("draft", "dirty", "INTEGER NOT NULL DEFAULT 1"),

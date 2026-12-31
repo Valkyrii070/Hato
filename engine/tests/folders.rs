@@ -111,6 +111,7 @@ async fn the_outbox_holds_mail_until_the_server_can_be_reached() {
         bcc: vec![],
         html: None,
         attachments: vec![Attachment { name: "a.bin".into(), mime: "application/octet-stream".into(), data: vec![0, 1, 2, 255] }],
+        ..Outgoing::default()
     };
     let id = store.queue_outgoing("test", &out, 100).unwrap();
     store.queue_outgoing("test", &Outgoing { to: vec!["sam@example.test".into()], subject: "Second".into(), ..Outgoing::default() }, 101).unwrap();

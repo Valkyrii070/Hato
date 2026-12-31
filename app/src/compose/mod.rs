@@ -10,8 +10,8 @@ mod send;
 pub use send::send_quick_reply;
 
 use format::{
-    apply_quote_dimming, buffer_to_html, forwarded, load_html_into_buffer, quoted, signature_block,
-    signature_replacement,
+    apply_quote_dimming, buffer_to_html, forwarded, is_safe_link_url, load_html_into_buffer, quoted, signature_block,
+    signature_replacement, toggle_bullet_list, LinkMark,
 };
 use send::{finish_sent, queue_offline_outbox, queue_scheduled_outbox, schedule_delayed_send};
 
@@ -140,6 +140,15 @@ fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
 
 
 
+#[derive(Clone)]
+struct SenderIdentity {
+    account: hato_engine::Account,
+    from_addr: String,
+    from_name: String,
+    reply_to: String,
+    is_alias: bool,
+}
+
 pub fn open(ui: &Rc<Ui>, start: Start) {
     let accounts = ui.store.accounts().unwrap_or_default();
     if accounts.is_empty() {
@@ -147,11 +156,45 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         return;
     }
 
-    let names: Vec<String> = accounts
+    let mut identities: Vec<SenderIdentity> = Vec::new();
+    for a in &accounts {
+        let primary_addr = a.smtp.as_ref().map(|s| s.from_addr.clone()).unwrap_or_default();
+        let primary_name = a.smtp.as_ref().map(|s| s.from_name.clone()).unwrap_or_default();
+        identities.push(SenderIdentity {
+            account: a.clone(),
+            from_addr: primary_addr.clone(),
+            from_name: primary_name.clone(),
+            reply_to: String::new(),
+            is_alias: false,
+        });
+        for alias in ui.store.aliases(&a.name).unwrap_or_default() {
+            if alias.address.eq_ignore_ascii_case(&primary_addr) {
+                continue;
+            }
+            identities.push(SenderIdentity {
+                account: a.clone(),
+                from_addr: alias.address,
+                from_name: if alias.name.is_empty() {
+                    primary_name.clone()
+                } else {
+                    alias.name
+                },
+                reply_to: alias.reply_to,
+                is_alias: true,
+            });
+        }
+    }
+
+    let names: Vec<String> = identities
         .iter()
-        .map(|a| match &a.smtp {
-            Some(s) if !s.from_addr.is_empty() => format!("{}  ·  {}", a.name, s.from_addr),
-            _ => a.name.clone(),
+        .map(|id| {
+            if id.is_alias {
+                format!("{}  ·  {} (Alias)", id.account.name, id.from_addr)
+            } else if !id.from_addr.is_empty() {
+                format!("{}  ·  {}", id.account.name, id.from_addr)
+            } else {
+                id.account.name.clone()
+            }
         })
         .collect();
     let from = gtk::DropDown::builder()
@@ -251,6 +294,17 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         text.buffer().create_tag(Some("italic"), &[("style", &gtk::pango::Style::Italic)]).expect("a new tag"),
         text.buffer().create_tag(Some("underline"), &[("underline", &gtk::pango::Underline::Single)]).expect("a new tag"),
     ];
+    let link_tag = text
+        .buffer()
+        .create_tag(
+            Some("link"),
+            &[
+                ("foreground", &"#1c71d8"),
+                ("underline", &gtk::pango::Underline::Single),
+            ],
+        )
+        .expect("a new tag");
+    let link_marks: Rc<RefCell<Vec<LinkMark>>> = Rc::new(RefCell::new(Vec::new()));
     let dim_tag = text
         .buffer()
         .create_tag(Some("dim-quote"), &[("foreground", &"#77767b")])
@@ -264,16 +318,35 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
     // ----- how it starts -----
     let pick_account = |name: &str| {
-        if let Some(i) = accounts.iter().position(|a| a.name == name) {
+        if let Some(i) = identities.iter().position(|id| id.account.name == name && !id.is_alias) {
             from.set_selected(i as u32);
         }
     };
+    let pick_identity = |account_name: &str, addr: Option<&str>| {
+        if let Some(target) = addr.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = identities
+                .iter()
+                .position(|id| id.account.name == account_name && id.from_addr.eq_ignore_ascii_case(target))
+            {
+                from.set_selected(i as u32);
+                return;
+            }
+        }
+        pick_account(account_name);
+    };
     let my_address = |name: &str| -> String {
-        accounts
+        identities
             .iter()
-            .find(|a| a.name == name)
-            .and_then(|a| a.smtp.as_ref().map(|s| s.from_addr.clone()))
+            .find(|id| id.account.name == name && !id.is_alias)
+            .map(|id| id.from_addr.clone())
             .unwrap_or_default()
+    };
+    let my_all_addresses = |name: &str| -> Vec<String> {
+        identities
+            .iter()
+            .filter(|id| id.account.name == name && !id.from_addr.is_empty())
+            .map(|id| id.from_addr.clone())
+            .collect()
     };
     let attached: Rc<RefCell<Vec<Attachment>>> = Rc::new(RefCell::new(Vec::new()));
     let draft_id = Rc::new(Cell::new(0i64));
@@ -291,7 +364,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if let View::Account(name) | View::Folder(name, _) = &*ui.view.borrow() {
                 pick_account(name);
             }
-            let name = accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default();
+            let name = identities
+                .get(from.selected() as usize)
+                .map(|id| id.account.name.clone())
+                .unwrap_or_default();
             text.buffer().set_text(&signature_block(ui, &name));
             cursor_at_top = true;
             "New Message"
@@ -307,9 +383,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 signature_block(ui, &m.account),
                 quoted(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
             );
+            let sent_to = body.as_ref().map(|b| hato_engine::recipients(&b.raw)).unwrap_or_default();
             let out = if matches!(start, Start::ReplyAll(_)) {
-                let sent_to = body.as_ref().map(|b| hato_engine::recipients(&b.raw)).unwrap_or_default();
                 Outgoing::reply_all(m, &sent_to, &my_address(&m.account), "")
+                    .exclude_addresses(&my_all_addresses(&m.account))
             } else {
                 Outgoing::reply_to(m, "")
             };
@@ -322,7 +399,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             subject.set_text(&out.subject);
             references = out.references;
             in_reply_to = out.in_reply_to;
-            pick_account(&m.account);
+            // If the message was sent to one of our aliases, reply from that alias automatically.
+            let matched_alias = sent_to
+                .to
+                .iter()
+                .chain(sent_to.cc.iter())
+                .find(|rcpt| {
+                    identities
+                        .iter()
+                        .any(|id| id.account.name == m.account && id.from_addr.eq_ignore_ascii_case(rcpt))
+                })
+                .map(|s| s.as_str());
+            pick_identity(&m.account, matched_alias);
             text.buffer().set_text(&quote);
             if prefill.is_empty() {
                 cursor_at_top = true;
@@ -390,7 +478,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         }
         Start::Outbox(item) => {
             outbox_id.set(item.id);
-            pick_account(&item.account);
+            pick_identity(&item.account, item.message.from_addr.as_deref());
             to.set_text(&item.message.to.join(", "));
             cc.set_text(&item.message.cc.join(", "));
             subject.set_text(&item.message.subject);
@@ -408,7 +496,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if let View::Account(name) | View::Folder(name, _) = &*ui.view.borrow() {
                 pick_account(name);
             }
-            let name = accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default();
+            let name = identities
+                .get(from.selected() as usize)
+                .map(|id| id.account.name.clone())
+                .unwrap_or_default();
             to.set_text(m_to);
             cc.set_text(m_cc);
             bcc.set_text(m_bcc);
@@ -424,13 +515,13 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     }
     let update_from_dot = {
         let from_dot_holder = from_dot_holder.clone();
-        let accounts = accounts.clone();
+        let identities = identities.clone();
         move |idx: u32| {
             while let Some(child) = from_dot_holder.first_child() {
                 from_dot_holder.remove(&child);
             }
-            if let Some(acct) = accounts.get(idx as usize) {
-                from_dot_holder.append(&crate::account_dot(&acct.name));
+            if let Some(id) = identities.get(idx as usize) {
+                from_dot_holder.append(&crate::account_dot(&id.account.name));
             }
         }
     };
@@ -538,7 +629,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
     let toasts = adw::ToastOverlay::new();
 
-    // Bold, italic, underline for the selected text. Also Ctrl+B, I and U.
+    // Bold, italic, underline, bullet list, and links for Compose.
     let formats = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .css_classes(["linked"])
@@ -573,27 +664,25 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         button.connect_clicked(move |_| apply_format(k));
         formats.append(&button);
     }
+    let bullet_btn = gtk::Button::builder()
+        .icon_name("view-list-bullet-symbolic")
+        .tooltip_text("Bulleted List (Ctrl+Shift+L)")
+        .build();
+    {
+        let text = text.clone();
+        bullet_btn.connect_clicked(move |_| toggle_bullet_list(&text.buffer()));
+    }
+    formats.append(&bullet_btn);
+
+    let link_btn = gtk::Button::builder()
+        .icon_name("insert-link-symbolic")
+        .tooltip_text("Insert Link (Ctrl+K)")
+        .build();
+    formats.append(&link_btn);
+
     {
         let formats = formats.clone();
         format_toggle.connect_toggled(move |b| formats.set_visible(b.is_active()));
-    }
-    {
-        let keys = gtk::EventControllerKey::new();
-        let apply_format = apply_format.clone();
-        keys.connect_key_pressed(move |_, key, _, state| {
-            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-                return glib::Propagation::Proceed;
-            }
-            let k = match key {
-                gtk::gdk::Key::b | gtk::gdk::Key::B => 0,
-                gtk::gdk::Key::i | gtk::gdk::Key::I => 1,
-                gtk::gdk::Key::u | gtk::gdk::Key::U => 2,
-                _ => return glib::Propagation::Proceed,
-            };
-            apply_format(k);
-            glib::Propagation::Stop
-        });
-        text.add_controller(keys);
     }
 
     let footer = gtk::Box::builder()
@@ -635,11 +724,176 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     window.add_css_class("hato");
 
+    let open_insert_link: Rc<dyn Fn()> = {
+        let text = text.clone();
+        let window = window.clone();
+        let toasts = toasts.clone();
+        let link_tag = link_tag.clone();
+        let link_marks = link_marks.clone();
+        Rc::new(move || {
+            let buffer = text.buffer();
+            let selected = buffer
+                .selection_bounds()
+                .map(|(s, e)| buffer.text(&s, &e, false).to_string())
+                .unwrap_or_default();
+            let fields_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(8)
+                .margin_top(6)
+                .build();
+            let label_entry = gtk::Entry::builder()
+                .placeholder_text("Link text (optional)")
+                .text(&selected)
+                .build();
+            let url_entry = gtk::Entry::builder()
+                .placeholder_text("https://example.com")
+                .activates_default(true)
+                .build();
+            fields_box.append(&url_entry);
+            fields_box.append(&label_entry);
+
+            let ask = adw::AlertDialog::builder()
+                .heading("Insert Link")
+                .body("Add a web (https://) or email (mailto:) link to your message.")
+                .extra_child(&fields_box)
+                .default_response("insert")
+                .close_response("cancel")
+                .build();
+            ask.add_response("cancel", "Cancel");
+            ask.add_response("insert", "Insert");
+            ask.set_response_appearance("insert", adw::ResponseAppearance::Suggested);
+            ask.set_focus(Some(&url_entry));
+
+            let buffer = buffer.clone();
+            let toasts = toasts.clone();
+            let link_tag = link_tag.clone();
+            let link_marks = link_marks.clone();
+            ask.connect_response(None, move |_, response| {
+                if response != "insert" {
+                    return;
+                }
+                let raw_url = url_entry.text().trim().to_string();
+                let url = if !raw_url.contains("://") && !raw_url.to_ascii_lowercase().starts_with("mailto:") {
+                    format!("https://{raw_url}")
+                } else {
+                    raw_url
+                };
+                if !is_safe_link_url(&url) {
+                    toasts.add_toast(adw::Toast::new("Enter a valid https://, http://, or mailto: link"));
+                    return;
+                }
+                let display = {
+                    let t = label_entry.text().trim().to_string();
+                    if t.is_empty() { url.clone() } else { t }
+                };
+                buffer.begin_user_action();
+                let mut at = match buffer.selection_bounds() {
+                    Some((mut s, mut e)) => {
+                        buffer.delete(&mut s, &mut e);
+                        s
+                    }
+                    None => buffer.iter_at_offset(buffer.cursor_position()),
+                };
+                let start_off = at.offset();
+                buffer.insert(&mut at, &display);
+                let start_iter = buffer.iter_at_offset(start_off);
+                let end_iter = buffer.iter_at_offset(start_off + display.chars().count() as i32);
+                buffer.apply_tag(&link_tag, &start_iter, &end_iter);
+                let start_mark = buffer.create_mark(None, &start_iter, true);
+                let end_mark = buffer.create_mark(None, &end_iter, false);
+                link_marks.borrow_mut().push(LinkMark {
+                    start: start_mark,
+                    end: end_mark,
+                    url,
+                });
+                buffer.end_user_action();
+            });
+            ask.present(Some(&window));
+        })
+    };
+    {
+        let open_insert_link = open_insert_link.clone();
+        link_btn.connect_clicked(move |_| open_insert_link());
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        let apply_format = apply_format.clone();
+        let open_insert_link = open_insert_link.clone();
+        let text_ref = text.clone();
+        let attached = attached.clone();
+        let rebuild_chips = rebuild_chips.clone();
+        let toasts = toasts.clone();
+        let paste_count = Rc::new(Cell::new(0u32));
+        keys.connect_key_pressed(move |_, key, _, state| {
+            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            match key {
+                gtk::gdk::Key::b | gtk::gdk::Key::B if !shift => {
+                    apply_format(0);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::i | gtk::gdk::Key::I if !shift => {
+                    apply_format(1);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::u | gtk::gdk::Key::U if !shift => {
+                    apply_format(2);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::k | gtk::gdk::Key::K if !shift => {
+                    open_insert_link();
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::l | gtk::gdk::Key::L if shift => {
+                    toggle_bullet_list(&text_ref.buffer());
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::v | gtk::gdk::Key::V if !shift => {
+                    let clipboard = text_ref.clipboard();
+                    let formats = clipboard.formats();
+                    if formats.contains_type(gtk::gdk::Texture::static_type())
+                        && !formats.contains_type(glib::Type::STRING)
+                    {
+                        let attached = attached.clone();
+                        let rebuild_chips = rebuild_chips.clone();
+                        let toasts = toasts.clone();
+                        let paste_count = paste_count.clone();
+                        clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
+                            let Ok(Some(texture)) = res else { return };
+                            let bytes = texture.save_to_png_bytes();
+                            let data = bytes.as_ref().to_vec();
+                            let total: usize = attached.borrow().iter().map(|a| a.data.len()).sum();
+                            if total.saturating_add(data.len()) > MAX_ATTACHED_BYTES {
+                                toasts.add_toast(adw::Toast::new("Image was not attached: files can add up to 25 MB"));
+                                return;
+                            }
+                            let n = paste_count.get() + 1;
+                            paste_count.set(n);
+                            attached.borrow_mut().push(Attachment {
+                                name: format!("pasted-image-{n}.png"),
+                                mime: "image/png".into(),
+                                data,
+                            });
+                            rebuild_chips();
+                            toasts.add_toast(adw::Toast::new("Pasted image attached"));
+                        });
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        text.add_controller(keys);
+    }
+
     // Swap account signatures and account color dot when changing From.
     {
         let previous_from = Rc::new(Cell::new(from.selected()));
         let ui = ui.clone();
-        let accounts = accounts.clone();
+        let identities = identities.clone();
         let text = text.clone();
         from.connect_selected_notify(move |drop_down| {
             let next = drop_down.selected();
@@ -648,8 +902,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if prev == next {
                 return;
             }
-            let old_name = accounts.get(prev as usize).map(|a| a.name.as_str()).unwrap_or("");
-            let new_name = accounts.get(next as usize).map(|a| a.name.as_str()).unwrap_or("");
+            let old_name = identities.get(prev as usize).map(|id| id.account.name.as_str()).unwrap_or("");
+            let new_name = identities.get(next as usize).map(|id| id.account.name.as_str()).unwrap_or("");
+            if old_name == new_name {
+                return;
+            }
             let old_sig = signature_block(&ui, old_name);
             let new_sig = signature_block(&ui, new_name);
             let buf = text.buffer();
@@ -679,8 +936,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let (from, to, cc, subject, text) = (from.clone(), to.clone(), cc.clone(), subject.clone(), text.clone());
         let bcc = bcc.clone();
         let format_tags = format_tags.clone();
+        let link_marks = link_marks.clone();
         let origin = origin.clone();
-        let accounts = accounts.clone();
+        let identities = identities.clone();
         let draft_id = draft_id.clone();
         let in_reply_to = in_reply_to.clone();
         let references = references.clone();
@@ -688,7 +946,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let b = text.buffer();
             Draft {
                 id: draft_id.get(),
-                account: accounts.get(from.selected() as usize).map(|a| a.name.clone()).unwrap_or_default(),
+                account: identities
+                    .get(from.selected() as usize)
+                    .map(|id| id.account.name.clone())
+                    .unwrap_or_default(),
                 to: to.text().to_string(),
                 cc: cc.text().to_string(),
                 bcc: bcc.text().to_string(),
@@ -696,7 +957,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 origin_id: origin.clone(),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
-                html: buffer_to_html(&b, &format_tags),
+                html: buffer_to_html(&b, &format_tags, &link_marks.borrow()),
                 in_reply_to: in_reply_to.clone(),
                 references: references.clone(),
                 updated: 0,
@@ -704,23 +965,40 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         })
     };
     let build_outgoing: Rc<dyn Fn() -> Outgoing> = {
-        let (to, cc, bcc, subject, text) = (to.clone(), cc.clone(), bcc.clone(), subject.clone(), text.clone());
+        let (from, to, cc, bcc, subject, text) = (
+            from.clone(),
+            to.clone(),
+            cc.clone(),
+            bcc.clone(),
+            subject.clone(),
+            text.clone(),
+        );
         let format_tags = format_tags.clone();
+        let link_marks = link_marks.clone();
+        let identities = identities.clone();
         let in_reply_to = in_reply_to.clone();
         let references = references.clone();
         let attached = attached.clone();
         Rc::new(move || {
             let b = text.buffer();
+            let ident = identities.get(from.selected() as usize);
             Outgoing {
                 to: hato_engine::split_addresses(&to.text()),
                 cc: hato_engine::split_addresses(&cc.text()),
                 bcc: hato_engine::split_addresses(&bcc.text()),
-                html: buffer_to_html(&b, &format_tags),
+                html: buffer_to_html(&b, &format_tags, &link_marks.borrow()),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
                 in_reply_to: in_reply_to.clone(),
                 references: references.clone(),
                 attachments: attached.borrow().clone(),
+                from_addr: ident.filter(|id| id.is_alias).map(|id| id.from_addr.clone()),
+                from_name: ident
+                    .filter(|id| id.is_alias && !id.from_name.is_empty())
+                    .map(|id| id.from_name.clone()),
+                reply_to: ident
+                    .filter(|id| !id.reply_to.is_empty())
+                    .map(|id| id.reply_to.clone()),
             }
         })
     };
@@ -1019,7 +1297,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let ui = ui.clone();
         let window = window.clone();
         let toasts = toasts.clone();
-        let accounts = accounts.clone();
+        let identities = identities.clone();
         let from = from.clone();
         let build_outgoing = build_outgoing.clone();
         let snapshot = snapshot.clone();
@@ -1040,7 +1318,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let ui = ui.clone();
                 let window = window.clone();
                 let toasts = toasts.clone();
-                let accounts = accounts.clone();
+                let identities = identities.clone();
                 let from = from.clone();
                 let build_outgoing = build_outgoing.clone();
                 let snapshot = snapshot.clone();
@@ -1056,7 +1334,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         note("Add at least one recipient");
                         return;
                     }
-                    let Some(account) = accounts.get(from.selected() as usize).cloned() else { return };
+                    let Some(account) = identities.get(from.selected() as usize).map(|id| id.account.clone()) else {
+                        return;
+                    };
                     if account.smtp.is_none() {
                         note("Sending is not set up for this account yet");
                         return;
@@ -1102,7 +1382,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 note("Add at least one recipient");
                 return;
             }
-            let Some(account) = accounts.get(from.selected() as usize).cloned() else { return };
+            let Some(account) = identities.get(from.selected() as usize).map(|id| id.account.clone()) else {
+                return;
+            };
             if account.smtp.is_none() {
                 note("Sending is not set up for this account yet");
                 return;

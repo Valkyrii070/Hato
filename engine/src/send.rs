@@ -29,6 +29,12 @@ pub struct Outgoing {
     /// together in every mail program. Fill it with `in_conversation`.
     pub references: Vec<String>,
     pub attachments: Vec<Attachment>,
+    /// Optional sender address override (for iCloud aliases, Hide My Email, or Gmail "Send mail as").
+    pub from_addr: Option<String>,
+    /// Optional sender display-name override paired with `from_addr`.
+    pub from_name: Option<String>,
+    /// Optional `Reply-To` address header.
+    pub reply_to: Option<String>,
 }
 
 /// A file to send with a message.
@@ -64,6 +70,7 @@ impl Outgoing {
             in_reply_to: original.message_id.clone(),
             references: original.message_id.iter().cloned().collect(),
             attachments: Vec::new(),
+            ..Outgoing::default()
         }
     }
 
@@ -102,6 +109,25 @@ impl Outgoing {
         ids.retain(|id| id != &parent);
         ids.push(parent);
         self.references = ids;
+        self
+    }
+
+    /// Removes any of the user's own alias addresses from `to`/`cc` (for Reply-All)
+    /// unless doing so would leave `to` empty.
+    pub fn exclude_addresses(mut self, mine: &[String]) -> Outgoing {
+        let lower: Vec<String> = mine.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+        self.cc.retain(|a| !lower.contains(&a.trim().to_ascii_lowercase()));
+        if self.to.len() > 1 {
+            let kept: Vec<String> = self
+                .to
+                .iter()
+                .filter(|a| !lower.contains(&a.trim().to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                self.to = kept;
+            }
+        }
         self
     }
 
@@ -171,6 +197,7 @@ impl Outgoing {
                 mime: "text/calendar; charset=utf-8; method=REPLY".into(),
                 data: ics.into_bytes(),
             }],
+            ..Outgoing::default()
         }
     }
 }
@@ -207,7 +234,20 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         return Err(Error::Other("the message has no recipient".into()));
     }
 
-    let domain = smtp.from_addr.rsplit('@').next().unwrap_or("localhost");
+    let effective_from_addr = out
+        .from_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&smtp.from_addr);
+    let effective_from_name = out
+        .from_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&smtp.from_name);
+
+    let domain = effective_from_addr.rsplit('@').next().unwrap_or("localhost");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -215,9 +255,12 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     let message_id = format!("{nanos:x}.{:x}@{domain}", std::process::id());
 
     let mut b = Message::builder()
-        .from(mailbox(&smtp.from_addr, &smtp.from_name)?)
+        .from(mailbox(effective_from_addr, effective_from_name)?)
         .subject(out.subject.clone())
         .message_id(Some(format!("<{message_id}>")));
+    if let Some(reply_to) = out.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        b = b.reply_to(mailbox(reply_to, "")?);
+    }
     for to in &out.to {
         b = b.to(mailbox(to, "")?);
     }
