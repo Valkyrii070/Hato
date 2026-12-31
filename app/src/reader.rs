@@ -12,6 +12,25 @@ use std::cell::Cell;
 use std::rc::Rc;
 use webkit::prelude::*;
 
+fn attachment_content(name: &str, size: usize) -> gtk::Box {
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let icon = if name.to_ascii_lowercase().ends_with(".pdf") {
+        "x-office-document-symbolic"
+    } else {
+        "mail-attachment-symbolic"
+    };
+    let image = gtk::Image::from_icon_name(icon);
+    image.add_css_class("accent");
+    inner.append(&image);
+    inner.append(&gtk::Label::builder()
+        .label(name)
+        .ellipsize(pango::EllipsizeMode::Middle)
+        .max_width_chars(25)
+        .build());
+    inner.append(&gtk::Label::builder().label(human_size(size)).css_classes(["caption", "hato-dim"]).build());
+    inner
+}
+
 impl Ui {
     // ----- the reading pane -----
 
@@ -22,6 +41,8 @@ impl Ui {
         let avatar = adw::Avatar::new(26, Some(name), true);
         let sender = gtk::Label::builder()
             .label(name)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(24)
             .css_classes(["hato-sender"])
             .build();
         let preview = gtk::Label::builder()
@@ -134,7 +155,7 @@ impl Ui {
     /// Shows `current` itself inside the expanded message card.
     pub(crate) fn show_message(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
-        self.subject.set_label(&m.subject);
+        self.subject.set_label(if m.subject.trim().is_empty() { "No subject" } else { &m.subject });
         self.avatar.set_text(Some(who(&m)));
         self.from.set_label(who(&m));
         self.msg_star.set_visible(m.flagged);
@@ -143,10 +164,22 @@ impl Ui {
         } else {
             format!("To: {}", m.to)
         });
-        self.msg_date.set_label(&long_date(m.date));
-        self.quick_reply
-            .set_placeholder_text(Some(&format!("Reply to {}…", who(&m))));
-        self.quick_reply.set_text("");
+        let now = self.now();
+        let stamp = glib::DateTime::from_unix_local(m.date)
+            .and_then(|t| {
+                let format = if t.year() != now.year() {
+                    "%b %-e, %Y"
+                } else if t.day_of_year() == now.day_of_year() {
+                    "Today at %H:%M"
+                } else {
+                    "%b %-e, %H:%M"
+                };
+                t.format(format)
+            })
+            .unwrap_or_default();
+        self.msg_date.set_label(&stamp);
+        self.msg_date.set_tooltip_text(Some(&long_date(m.date)));
+        self.meta.set_tooltip_text(Some(&self.meta.text()));
 
         self.set_flag_icon(m.flagged);
         self.refresh_read_menu(&m);
@@ -155,6 +188,20 @@ impl Ui {
             .set(self.settings.borrow().remote_images || trusted_sender);
 
         let body = self.body_of(&m);
+        // Show the same Reply-To override used by Outgoing::in_conversation.
+        // A downloaded body may re-render this card while the user types.
+        let target = body.as_ref().and_then(|b| hato_engine::reply_address(&b.raw));
+        let address = target.as_deref().unwrap_or(&m.from_addr);
+        let display = target.as_deref().unwrap_or_else(|| who(&m));
+        self.quick_reply.set_placeholder_text(Some(&format!("Reply to {display}…")));
+        self.quick_recipient.set_label(&format!("Reply to {address}"));
+        self.quick_recipient.set_tooltip_text(Some(address));
+        self.quick_reply.update_property(&[gtk::accessible::Property::Label(&format!("Reply to {address}"))]);
+        let key = crate::msg_key(&m);
+        if self.quick_message.borrow().as_ref() != Some(&key) {
+            self.quick_reply.set_text("");
+            self.quick_message.replace(Some(key));
+        }
         let unsub = body.as_ref().and_then(|b| hato_engine::unsubscribe_info(&b.raw));
         self.show_unsubscribe_bar(&m, unsub);
         let remind_at = self.store.reminder_for(&m.account, &m.folder, m.uid).ok().flatten();
@@ -185,9 +232,7 @@ impl Ui {
         let total_files = infos.len() + remote_parts.len();
         self.files.set_visible(total_files > 0);
         for info in infos {
-            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
-            inner.append(&gtk::Label::new(Some(&format!("{}  ·  {}", info.name, human_size(info.size)))));
+            let inner = attachment_content(&info.name, info.size);
             let button = gtk::Button::builder()
                 .child(&inner)
                 .tooltip_text(format!("Save {}", info.name))
@@ -199,13 +244,7 @@ impl Ui {
             self.files.insert(&button, -1);
         }
         for part in remote_parts {
-            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            inner.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
-            inner.append(&gtk::Label::new(Some(&format!(
-                "{}  ·  {}",
-                part.name,
-                human_size(part.size as usize)
-            ))));
+            let inner = attachment_content(&part.name, part.size as usize);
             let button = gtk::Button::builder()
                 .child(&inner)
                 .tooltip_text(format!("Download and save {}", part.name))

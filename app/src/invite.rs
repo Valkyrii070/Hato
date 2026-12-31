@@ -4,48 +4,42 @@
 use crate::{msg_key, plain, unix_now, who, worker, Ui};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
-use hato_engine::MessageSummary;
+use hato_engine::{CalendarDateTime, MessageSummary};
 use std::rc::Rc;
 
-pub(crate) fn kotori_installed() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        if glib::find_program_in_path("kotori").is_some() {
-            return true;
+/// Resolve an invitation's wall clock before converting it to the user's zone.
+/// Keep calendar dates and floating times independent of time zone transitions.
+fn event_datetime(dt: &CalendarDateTime) -> Option<glib::DateTime> {
+    let zone = if let Some(id) = dt.tzid.as_deref() {
+        // GLib accepts filesystem paths too. Only pass zone names from mail.
+        if !id.split('/').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        }) {
+            return None;
         }
-        let mut dirs = vec![glib::user_data_dir().join("applications")];
-        for dir in glib::system_data_dirs() {
-            dirs.push(dir.join("applications"));
+        // GTK's GLib 2.66 bindings return UTC for unknown zone identifiers.
+        #[allow(deprecated)]
+        let tz = glib::TimeZone::new(Some(id));
+        if tz.identifier().as_str() != id {
+            return None;
         }
-        dirs.into_iter().any(|dir| {
-            std::fs::read_dir(dir)
-                .ok()
-                .map(|entries| {
-                    entries.flatten().any(|e| {
-                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                        name.ends_with(".desktop") && name.contains("kotori")
-                    })
-                })
-                .unwrap_or(false)
-        })
-    })
+        tz
+    } else {
+        glib::TimeZone::utc()
+    };
+    glib::DateTime::new(
+        &zone, dt.year, dt.month as i32, dt.day as i32,
+        dt.hour as i32, dt.minute as i32, dt.second as f64,
+    )
+    .ok()
 }
 
-pub(crate) fn calendar_datetime_glib(dt: &hato_engine::CalendarDateTime) -> Option<glib::DateTime> {
-    if dt.utc && !dt.all_day {
-        glib::DateTime::from_unix_utc(dt.to_unix_utc())
-            .ok()
-            .and_then(|t| t.to_local().ok())
+fn calendar_datetime_glib(dt: &CalendarDateTime) -> Option<glib::DateTime> {
+    let time = event_datetime(dt)?;
+    if dt.utc || dt.tzid.is_some() {
+        time.to_local().ok()
     } else {
-        glib::DateTime::from_local(
-            dt.year,
-            dt.month as i32,
-            dt.day as i32,
-            dt.hour as i32,
-            dt.minute as i32,
-            dt.second as f64,
-        )
-        .ok()
+        Some(time)
     }
 }
 
@@ -61,16 +55,43 @@ pub(crate) fn calendar_tile_parts(dt: &hato_engine::CalendarDateTime) -> (String
     (month.to_string(), dt.day.to_string(), String::new())
 }
 
-pub(crate) fn format_invite_when(
-    start: &hato_engine::CalendarDateTime,
-    end: Option<&hato_engine::CalendarDateTime>,
-) -> String {
-    let Some(s) = calendar_datetime_glib(start) else {
-        return format!("{:04}-{:02}-{:02}", start.year, start.month, start.day);
+fn format_invite_when(start: &CalendarDateTime, end: Option<&CalendarDateTime>) -> (String, Option<String>) {
+    let local = calendar_datetime_glib(start);
+    let local_end = end.and_then(calendar_datetime_glib);
+    let Some(s) = local.filter(|_| end.is_none() || local_end.is_some()) else {
+        // A private VTIMEZONE may be unknown to GLib. Preserve its stated time.
+        let original = |d: &CalendarDateTime| {
+            let date = format!("{:04}-{:02}-{:02}", d.year, d.month, d.day);
+            if d.all_day {
+                return date;
+            }
+            let zone = d.tzid.as_deref().unwrap_or(if d.utc { "UTC" } else { "" });
+            format!("{date} {:02}:{:02} {zone}", d.hour, d.minute).trim_end().to_string()
+        };
+        let mut range = original(start);
+        if let Some(e) = end {
+            range.push_str(&format!(" – {}", original(e)));
+        }
+        return (range, Some("Original time · Check the time zone in Calendar".into()));
     };
+    let zoned = start.utc || start.tzid.is_some();
+    let primary = format_range(&s, local_end.as_ref(), start.all_day, zoned);
+    let source = event_datetime(start).filter(|t| zoned && t.utc_offset() != s.utc_offset()).map(|t| {
+        let original_end = local_end.as_ref().and_then(|e| e.to_timezone(&t.timezone()).ok());
+        let mut line = format_range(&t, original_end.as_ref(), false, true);
+        if let Some((_, city)) = start.tzid.as_deref().and_then(|id| id.rsplit_once('/')) {
+            line.push_str(" · ");
+            line.push_str(&city.replace('_', " "));
+        }
+        line
+    });
+    (primary, source)
+}
+
+fn format_range(s: &glib::DateTime, end: Option<&glib::DateTime>, all_day: bool, zoned: bool) -> String {
     let date_part = s.format("%a, %b %-e").map(|v| v.to_string()).unwrap_or_default();
-    if start.all_day {
-        if let Some(e) = end.and_then(calendar_datetime_glib) {
+    if all_day {
+        if let Some(e) = end {
             // RFC 5545 all-day DTEND is exclusive (e.g. 25..27 is Dec 25 – Dec 26).
             if let Ok(last) = e.add_days(-1) {
                 if last.year() != s.year() || last.day_of_year() != s.day_of_year() {
@@ -81,22 +102,23 @@ pub(crate) fn format_invite_when(
         }
         return format!("{date_part}  ·  All day");
     }
-    let start_time = s.format("%-I:%M %p").map(|v| v.to_string()).unwrap_or_default();
-    let Some(e) = end.and_then(calendar_datetime_glib) else {
+    let clock = if zoned { "%-I:%M %p %Z" } else { "%-I:%M %p" };
+    let start_time = s.format(clock).map(|v| v.to_string()).unwrap_or_default();
+    let Some(e) = end else {
         return format!("{date_part}  ·  {start_time}");
     };
     let same_day = s.year() == e.year() && s.day_of_year() == e.day_of_year();
     if same_day {
         let same_half = (s.hour() < 12) == (e.hour() < 12);
-        let s_str = if same_half {
+        let s_str = if same_half && s.utc_offset() == e.utc_offset() {
             s.format("%-I:%M").map(|v| v.to_string()).unwrap_or(start_time)
         } else {
             start_time
         };
-        let e_str = e.format("%-I:%M %p").map(|v| v.to_string()).unwrap_or_default();
-        format!("{date_part}  ·  {s_str} – {e_str}")
+        let e_str = e.format(clock).map(|v| v.to_string()).unwrap_or_default();
+        format!("{date_part} · {s_str}–{e_str}")
     } else {
-        let e_full = e.format("%a, %b %-e, %-I:%M %p").map(|v| v.to_string()).unwrap_or_default();
+        let e_full = e.format(&format!("%a, %b %-e, {clock}")).map(|v| v.to_string()).unwrap_or_default();
         format!("{date_part}, {start_time} – {e_full}")
     }
 }
@@ -130,7 +152,7 @@ impl Ui {
         // Top row: calendar date tile + event metadata + Open in Calendar/Kotori pill.
         let top = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(14)
+            .spacing(12)
             .valign(gtk::Align::Center)
             .build();
 
@@ -183,30 +205,77 @@ impl Ui {
             .hexpand(true)
             .valign(gtk::Align::Center)
             .build();
-        info_col.append(
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        heading.append(
             &gtk::Label::builder()
                 .label(&eyebrow_text)
+                .tooltip_text(&eyebrow_text)
+                .hexpand(true)
                 .xalign(0.0)
                 .ellipsize(pango::EllipsizeMode::End)
                 .css_classes(["hato-invite-eyebrow"])
                 .build(),
         );
+        // FileLauncher opens the default handler, even if another app is installed.
+        let open_label = if gio::AppInfo::default_for_type("text/calendar", false)
+            .is_some_and(|app| app.name().eq_ignore_ascii_case("Kotori"))
+        {
+            "Open in Kotori"
+        } else {
+            "Open in Calendar"
+        };
+        let open_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        open_inner.append(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
+        let open_text = gtk::Label::new(Some(open_label));
+        self.reader_bin
+            .bind_property("current-breakpoint", &open_text, "visible")
+            .transform_to(|_, current: Option<adw::Breakpoint>| Some(current.is_none()))
+            .sync_create()
+            .build();
+        open_inner.append(&open_text);
+        let open_btn = gtk::Button::builder()
+            .child(&open_inner)
+            .tooltip_text(open_label)
+            .css_classes(["hato-invite-open", "flat"])
+            .build();
+        {
+            let ui = self.clone();
+            let inv = invite.clone();
+            open_btn.connect_clicked(move |_| ui.open_invite_in_calendar(&inv));
+        }
+        open_btn.update_property(&[gtk::accessible::Property::Label(open_label)]);
+        heading.append(&open_btn);
+        info_col.append(&heading);
         info_col.append(
             &gtk::Label::builder()
                 .label(&invite.summary)
                 .xalign(0.0)
                 .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
                 .css_classes(["hato-invite-title"])
                 .build(),
         );
+        let (when, source) = format_invite_when(&invite.start, invite.end.as_ref());
         info_col.append(
             &gtk::Label::builder()
-                .label(format_invite_when(&invite.start, invite.end.as_ref()))
+                .label(&when)
                 .xalign(0.0)
                 .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
                 .css_classes(["hato-invite-when"])
                 .build(),
         );
+        if let Some(source) = source {
+            info_col.append(
+                &gtk::Label::builder()
+                    .label(source)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .css_classes(["hato-invite-source"])
+                    .build(),
+            );
+        }
         if let Some(loc) = &invite.location {
             let loc_row = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
@@ -219,6 +288,7 @@ impl Ui {
             loc_row.append(
                 &gtk::Label::builder()
                     .label(loc)
+                    .tooltip_text(loc)
                     .xalign(0.0)
                     .ellipsize(pango::EllipsizeMode::End)
                     .css_classes(["hato-invite-loc"])
@@ -228,22 +298,6 @@ impl Ui {
         }
         top.append(&info_col);
 
-        let open_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        open_inner.append(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
-        let open_label = if kotori_installed() { "Open in Kotori" } else { "Open in Calendar" };
-        open_inner.append(&gtk::Label::new(Some(open_label)));
-        let open_btn = gtk::Button::builder()
-            .child(&open_inner)
-            .valign(gtk::Align::Start)
-            .tooltip_text("Open this invitation in your calendar app")
-            .css_classes(["hato-invite-open", "flat"])
-            .build();
-        {
-            let ui = self.clone();
-            let inv = invite.clone();
-            open_btn.connect_clicked(move |_| ui.open_invite_in_calendar(&inv));
-        }
-        top.append(&open_btn);
         card.append(&top);
 
         // Status strip when cancelled, when a reply arrived, or after responding in this session.
@@ -282,6 +336,7 @@ impl Ui {
                     .label(&msg)
                     .xalign(0.0)
                     .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
                     .hexpand(true)
                     .build(),
             );
@@ -293,9 +348,14 @@ impl Ui {
             invite.method,
             hato_engine::CalendarMethod::Request | hato_engine::CalendarMethod::Publish
         ) {
-            let buttons = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .spacing(8)
+            let buttons = gtk::FlowBox::builder()
+                .halign(gtk::Align::Start)
+                .selection_mode(gtk::SelectionMode::None)
+                .min_children_per_line(1)
+                .max_children_per_line(3)
+                .column_spacing(8)
+                .row_spacing(6)
+                .css_classes(["hato-invite-actions"])
                 .build();
             for (label, status) in [
                 ("Accept", hato_engine::RsvpStatus::Accepted),
@@ -306,7 +366,10 @@ impl Ui {
                     Some(st) => st == status,
                     None => status == hato_engine::RsvpStatus::Accepted,
                 };
-                let btn = gtk::Button::builder().label(label).build();
+                let btn = gtk::Button::builder()
+                    .label(label)
+                    .tooltip_text(format!("Reply to {organizer_label} by email"))
+                    .build();
                 if highlighted {
                     btn.add_css_class("suggested-action");
                     btn.add_css_class("pill");
@@ -443,7 +506,34 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use super::{calendar_tile_parts, format_invite_when};
+    use super::{calendar_tile_parts, event_datetime, format_invite_when};
+    use hato_engine::CalendarDateTime;
+
+    #[test]
+    fn named_times_preserve_the_event_zone_before_local_display() {
+        let zone = "America/Los_Angeles";
+        let start = CalendarDateTime::parse("20261223T123000", Some(zone.into()), false).unwrap();
+        let source = event_datetime(&start).unwrap();
+        let utc = source.to_utc().unwrap();
+        assert_eq!((utc.hour(), utc.minute()), (20, 30));
+        let (when, original) = format_invite_when(&start, None);
+        let local = source.to_local().unwrap();
+        assert!(when.contains(local.timezone_abbreviation().as_str()));
+        if source.utc_offset() != local.utc_offset() {
+            let original = original.unwrap();
+            assert!(original.contains("12:30") && original.contains("Los Angeles"));
+        } else {
+            assert!(original.is_none());
+        }
+    }
+
+    #[test]
+    fn unknown_zones_show_the_supplied_time_without_a_guessed_conversion() {
+        let start = CalendarDateTime::parse("20261223T123000", Some("Custom/Unknown".into()), false).unwrap();
+        let (when, note) = format_invite_when(&start, None);
+        assert_eq!(when, "2026-12-23 12:30 Custom/Unknown");
+        assert!(note.is_some());
+    }
 
     #[test]
     fn calendar_invite_formatting_handles_timed_and_all_day_events() {
@@ -451,12 +541,14 @@ mod tests {
         let end = hato_engine::CalendarDateTime::parse("20261223T133000", None, false).unwrap();
         let (month, day, wday) = calendar_tile_parts(&start);
         assert_eq!((month.as_str(), day.as_str(), wday.as_str()), ("DEC", "23", "Wed"));
-        let when = format_invite_when(&start, Some(&end));
+        let (when, source) = format_invite_when(&start, Some(&end));
+        assert!(source.is_none());
         assert!(when.contains("Dec 23") && when.contains("12:30") && when.contains("1:30"), "{when}");
 
         let all_start = hato_engine::CalendarDateTime::parse("20261225", None, true).unwrap();
         let all_end = hato_engine::CalendarDateTime::parse("20261227", None, true).unwrap();
-        let all_when = format_invite_when(&all_start, Some(&all_end));
+        let (all_when, source) = format_invite_when(&all_start, Some(&all_end));
+        assert!(source.is_none());
         assert!(all_when.contains("Dec 25") && all_when.contains("Dec 26") && all_when.contains("All day"), "{all_when}");
     }
 }
