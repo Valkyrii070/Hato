@@ -53,6 +53,39 @@ struct Group {
     has_attachments: bool,
 }
 
+/// Unique key for a message row in the list (`account`, `folder`, `uid`).
+type MsgKey = (String, String, u32);
+
+fn msg_key(m: &MessageSummary) -> MsgKey {
+    (m.account.clone(), m.folder.clone(), m.uid)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    MarkRead,
+    MarkUnread,
+    Archive,
+    Junk,
+    Delete,
+}
+
+fn bulk_undo_label(kind: BulkAction, conversations: usize, permanent: bool) -> String {
+    match (kind, conversations) {
+        (BulkAction::MarkRead, 1) => "Marked read".into(),
+        (BulkAction::MarkRead, n) => format!("Marked {n} conversations read"),
+        (BulkAction::MarkUnread, 1) => "Marked unread".into(),
+        (BulkAction::MarkUnread, n) => format!("Marked {n} conversations unread"),
+        (BulkAction::Archive, 1) => "Archived".into(),
+        (BulkAction::Archive, n) => format!("Archived {n} conversations"),
+        (BulkAction::Junk, 1) => "Updated Junk".into(),
+        (BulkAction::Junk, n) => format!("Updated {n} conversations"),
+        (BulkAction::Delete, 1) if permanent => "Deleted for good at the next check".into(),
+        (BulkAction::Delete, n) if permanent => format!("Deleted {n} conversations for good at the next check"),
+        (BulkAction::Delete, 1) => "Moved to Trash".into(),
+        (BulkAction::Delete, n) => format!("Moved {n} conversations to Trash"),
+    }
+}
+
 pub(crate) struct Ui {
     pub(crate) store: Store,
     /// Where the mail store is on disk. `None` for the sample mail.
@@ -97,6 +130,13 @@ pub(crate) struct Ui {
     last_check: Cell<i64>,
     /// Remote pictures were allowed for the message being shown.
     pictures_allowed: Cell<bool>,
+    /// Multi-select mode for bulk conversation actions.
+    select_mode: Cell<bool>,
+    selected: RefCell<HashSet<MsgKey>>,
+    select_button: gtk::ToggleButton,
+    select_bar: gtk::ActionBar,
+    select_count: gtk::Label,
+    select_actions: gtk::Box,
 
     nav: gtk::ListBox,
     nav_views: RefCell<Vec<Option<View>>>,
@@ -841,7 +881,13 @@ impl Ui {
         (rows, groups)
     }
 
-    fn row(&self, m: &MessageSummary, g: Group, now: &glib::DateTime, sent_folders: &HashMap<String, String>) -> gtk::Box {
+    fn row(
+        self: &Rc<Self>,
+        m: &MessageSummary,
+        g: Group,
+        now: &glib::DateTime,
+        sent_folders: &HashMap<String, String>,
+    ) -> gtk::Box {
         let dot = gtk::Box::builder()
             .valign(gtk::Align::Start)
             .margin_top(6)
@@ -901,6 +947,26 @@ impl Ui {
         text.append(&subject);
         text.append(&preview);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        if self.select_mode.get() {
+            let key = msg_key(m);
+            let check = gtk::CheckButton::builder()
+                .active(self.selected.borrow().contains(&key))
+                .valign(gtk::Align::Center)
+                .build();
+            let ui = self.clone();
+            check.connect_toggled(move |c| {
+                if ui.busy.get() {
+                    return;
+                }
+                if c.is_active() {
+                    ui.selected.borrow_mut().insert(key.clone());
+                } else {
+                    ui.selected.borrow_mut().remove(&key);
+                }
+                ui.update_select_bar();
+            });
+            row.append(&check);
+        }
         row.append(&dot);
         row.append(&text);
         row
@@ -1023,6 +1089,10 @@ impl Ui {
             return;
         }
         let (messages, groups) = self.load();
+        if self.select_mode.get() {
+            let present: HashSet<MsgKey> = messages.iter().map(msg_key).collect();
+            self.selected.borrow_mut().retain(|k| present.contains(k));
+        }
         let sent_folders = self.sent_folders_map();
         for (m, g) in messages.iter().zip(&groups) {
             self.list.append(&self.row(m, *g, &now, &sent_folders));
@@ -1034,15 +1104,18 @@ impl Ui {
         });
         *self.messages.borrow_mut() = messages;
         *self.groups.borrow_mut() = groups;
-        match keep {
-            Some(i) => self.list.select_row(self.list.row_at_index(i as i32).as_ref()),
-            None => {
-                *self.current.borrow_mut() = None;
-                self.thread.borrow_mut().clear();
-                self.show_current();
+        if !self.select_mode.get() {
+            match keep {
+                Some(i) => self.list.select_row(self.list.row_at_index(i as i32).as_ref()),
+                None => {
+                    *self.current.borrow_mut() = None;
+                    self.thread.borrow_mut().clear();
+                    self.show_current();
+                }
             }
         }
         self.busy.set(false);
+        self.update_select_bar();
         self.update_titles();
     }
 
@@ -1489,11 +1562,10 @@ impl Ui {
         let searching = !self.search.borrow().trim().is_empty();
         self.older_button
             .set_visible(!searching && !self.partial_folders().is_empty());
-        self.server_search_button.set_visible(
-            searching
-                && self.db.is_some()
-                && !matches!(&*self.view.borrow(), View::Drafts | View::Outbox),
-        );
+        let is_mail_view = !matches!(&*self.view.borrow(), View::Drafts | View::Outbox);
+        self.server_search_button
+            .set_visible(searching && self.db.is_some() && is_mail_view);
+        self.select_button.set_visible(is_mail_view);
         let unread_total = self.store.unread_total().unwrap_or(0) as usize;
         let flagged_total = self.store.flagged_total().unwrap_or(0) as usize;
         let unread_by_account = self.store.account_unread_counts().unwrap_or_default();
@@ -1537,7 +1609,14 @@ impl Ui {
         };
         let shown = self.messages.borrow().len();
         let unread_shown = self.groups.borrow().iter().filter(|g| g.unread).count();
-        let sub = if view == View::Outbox {
+        let sub = if self.select_mode.get() && is_mail_view {
+            let n = self.selected.borrow().len();
+            if n == 0 {
+                "Select conversations".to_string()
+            } else {
+                format!("{n} selected")
+            }
+        } else if view == View::Outbox {
             match waiting {
                 0 => "Nothing waiting".to_string(),
                 1 => "1 message waiting to be sent".to_string(),
@@ -2230,6 +2309,267 @@ impl Ui {
         self.show_current();
     }
 
+    /// Turns multi-select mode on or off for the message list.
+    fn set_select_mode(self: &Rc<Self>, on: bool) {
+        if on && matches!(*self.view.borrow(), View::Drafts | View::Outbox) {
+            self.select_button.set_active(false);
+            return;
+        }
+        if self.select_mode.get() == on {
+            return;
+        }
+        self.select_mode.set(on);
+        if !on {
+            self.selected.borrow_mut().clear();
+        }
+        self.select_button.set_active(on);
+        self.list.set_selection_mode(if on {
+            gtk::SelectionMode::None
+        } else {
+            gtk::SelectionMode::Single
+        });
+        self.select_bar.set_revealed(on);
+        self.refresh();
+    }
+
+    /// Syncs the bottom bulk-action bar count, button sensitivity, and header subtitle.
+    fn update_select_bar(&self) {
+        let n = self.selected.borrow().len();
+        self.select_actions.set_sensitive(n > 0);
+        self.select_count
+            .set_label(&if n > 0 { n.to_string() } else { String::new() });
+        if self.select_mode.get() {
+            let sub = if n == 0 {
+                "Select conversations".to_string()
+            } else {
+                format!("{n} selected")
+            };
+            self.list_title.set_subtitle(&sub);
+        }
+    }
+
+    /// Selects every visible conversation, or clears the selection when all are already selected.
+    fn toggle_select_all(self: &Rc<Self>) {
+        if !self.select_mode.get() {
+            return;
+        }
+        let all: Vec<MsgKey> = self.messages.borrow().iter().map(msg_key).collect();
+        let all_selected = !all.is_empty() && all.iter().all(|k| self.selected.borrow().contains(k));
+        {
+            let mut sel = self.selected.borrow_mut();
+            sel.clear();
+            if !all_selected {
+                sel.extend(all);
+            }
+        }
+        // Sync row checkboxes in place so the scroll position stays put.
+        self.busy.set(true);
+        let sel = self.selected.borrow();
+        let msgs = self.messages.borrow();
+        for (i, m) in msgs.iter().enumerate() {
+            if let Some(row) = self.list.row_at_index(i as i32) {
+                if let Some(hbox) = row.child().and_downcast::<gtk::Box>() {
+                    if let Some(check) = hbox.first_child().and_downcast::<gtk::CheckButton>() {
+                        check.set_active(sel.contains(&msg_key(m)));
+                    }
+                }
+            }
+        }
+        drop(msgs);
+        drop(sel);
+        self.busy.set(false);
+        self.update_select_bar();
+    }
+
+    /// Expands selected list rows into all unique messages in those conversations
+    /// within each row's current folder (keeping Sent replies intact).
+    fn expand_selected(&self, rows: &[MessageSummary]) -> Vec<MessageSummary> {
+        let together = self.settings.borrow().conversations;
+        let mut accounts: HashMap<String, Option<Account>> = HashMap::new();
+        let mut seen: HashSet<MsgKey> = HashSet::new();
+        let mut out = Vec::new();
+        for m in rows {
+            let group = if together {
+                let acct = accounts
+                    .entry(m.account.clone())
+                    .or_insert_with(|| self.store.account(&m.account).ok().flatten());
+                match acct.as_ref() {
+                    Some(acct) => self
+                        .store
+                        .conversation_in(acct, &m.folder, &m.thread_key)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.folder == m.folder)
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let items = if group.is_empty() { vec![m.clone()] } else { group };
+            for item in items {
+                if seen.insert(msg_key(&item)) {
+                    out.push(item);
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs a bulk action on all selected conversations, offering a single Undo toast.
+    fn bulk_act(self: &Rc<Self>, kind: BulkAction, confirmed_forever: bool) {
+        let sel = self.selected.borrow().clone();
+        if sel.is_empty() {
+            return;
+        }
+        let rows: Vec<MessageSummary> = self
+            .messages
+            .borrow()
+            .iter()
+            .filter(|m| sel.contains(&msg_key(m)))
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let conv_count = rows.len();
+        let targets = self.expand_selected(&rows);
+
+        // Cache account roles needed by Archive / Junk / Delete.
+        let mut accounts: HashMap<String, Option<Account>> = HashMap::new();
+        let mut role_folders: HashMap<(String, u8), Option<String>> = HashMap::new();
+        let mut role_folder = |account_name: &str, role: Role| -> Option<String> {
+            let key = (account_name.to_string(), role as u8);
+            if let Some(cached) = role_folders.get(&key) {
+                return cached.clone();
+            }
+            let acct = accounts
+                .entry(account_name.to_string())
+                .or_insert_with(|| self.store.account(account_name).ok().flatten());
+            let found = acct
+                .as_ref()
+                .and_then(|a| self.store.folder_with_role(a, role).ok().flatten());
+            role_folders.insert(key, found.clone());
+            found
+        };
+
+        let any_permanent = kind == BulkAction::Delete
+            && targets
+                .iter()
+                .any(|t| role_folder(&t.account, Role::Trash).as_deref() == Some(t.folder.as_str()));
+        if any_permanent && !confirmed_forever {
+            let ask = adw::AlertDialog::builder()
+                .heading("Delete Selected for Good?")
+                .body("Selected mail in the Trash will be removed from the mail server permanently.")
+                .default_response("cancel")
+                .close_response("cancel")
+                .build();
+            ask.add_response("cancel", "Cancel");
+            ask.add_response("delete", "Delete");
+            ask.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            let ui = self.clone();
+            ask.connect_response(None, move |_, response| {
+                if response == "delete" {
+                    ui.bulk_act(BulkAction::Delete, true);
+                }
+            });
+            ask.present(Some(&self.window));
+            return;
+        }
+
+        let mut tickets = Vec::new();
+        let mut affected: HashSet<MsgKey> = HashSet::new();
+        for t in &targets {
+            let ticket = match kind {
+                BulkAction::MarkRead => {
+                    if t.seen {
+                        None
+                    } else {
+                        self.act_on(t, Action::SetSeen { uid: t.uid, seen: true })
+                    }
+                }
+                BulkAction::MarkUnread => {
+                    if !t.seen {
+                        None
+                    } else {
+                        self.act_on(t, Action::SetSeen { uid: t.uid, seen: false })
+                    }
+                }
+                BulkAction::Archive => {
+                    if role_folder(&t.account, Role::Archive).as_deref() == Some(t.folder.as_str()) {
+                        None
+                    } else {
+                        self.act_on(t, Action::Archive { uid: t.uid })
+                    }
+                }
+                BulkAction::Junk => match role_folder(&t.account, Role::Junk) {
+                    Some(jf) if jf == t.folder => self
+                        .store
+                        .account(&t.account)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| self.store.queue_move(&a, &t.folder, t.uid, "INBOX").ok()),
+                    Some(_) => self.act_on(t, Action::Junk { uid: t.uid }),
+                    None => None,
+                },
+                BulkAction::Delete => self.act_on(t, Action::Delete { uid: t.uid }),
+            };
+            if let Some(ticket) = ticket {
+                tickets.push(ticket);
+                affected.insert(msg_key(t));
+            }
+        }
+
+        if tickets.is_empty() {
+            let msg = match kind {
+                BulkAction::MarkRead => "Selected mail is already read",
+                BulkAction::MarkUnread => "Selected mail is already unread",
+                BulkAction::Archive => "Selected mail is already in the Archive",
+                BulkAction::Junk => "No Junk folder is available for the selected accounts",
+                BulkAction::Delete => "Nothing could be deleted",
+            };
+            self.toast(msg);
+            return;
+        }
+
+        // Keep the reading pane consistent when the open conversation was affected.
+        let cur_affected = self
+            .current
+            .borrow()
+            .as_ref()
+            .map(|c| affected.contains(&msg_key(c)))
+            .unwrap_or(false);
+        match kind {
+            BulkAction::MarkRead | BulkAction::MarkUnread => {
+                let seen = kind == BulkAction::MarkRead;
+                if let Some(c) = self.current.borrow_mut().as_mut() {
+                    if affected.contains(&msg_key(c)) {
+                        c.seen = seen;
+                    }
+                }
+                for t in self.thread.borrow_mut().iter_mut() {
+                    if affected.contains(&msg_key(t)) {
+                        t.seen = seen;
+                    }
+                }
+                if cur_affected {
+                    self.show_current();
+                }
+            }
+            BulkAction::Archive | BulkAction::Junk | BulkAction::Delete => {
+                if cur_affected {
+                    *self.current.borrow_mut() = None;
+                    self.thread.borrow_mut().clear();
+                    self.show_current();
+                }
+            }
+        }
+
+        let label = bulk_undo_label(kind, conv_count, any_permanent);
+        self.offer_undo(&label, tickets);
+        self.set_select_mode(false);
+    }
+
     fn about(&self) {
         let about = adw::AboutDialog::builder()
             .application_name("Hato")
@@ -2377,6 +2717,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         .active(true)
         .build();
     list_header.pack_start(&sidebar_toggle);
+    let select_button = gtk::ToggleButton::builder()
+        .icon_name("object-select-symbolic")
+        .tooltip_text("Select Conversations")
+        .build();
+    list_header.pack_start(&select_button);
     let sync_button = icon_button("view-refresh-symbolic", "Check for Mail");
     list_header.pack_end(&sync_button);
     let list_menu = gio::Menu::new();
@@ -2445,8 +2790,29 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     list_box.append(&list_scroll);
     list_box.append(&older_button);
     list_box.append(&server_search_button);
+
+    let select_all_button = icon_button("edit-select-all-symbolic", "Select All or Clear Selection");
+    select_all_button.add_css_class("flat");
+    let select_count = gtk::Label::builder().css_classes(["hato-dim", "numeric"]).build();
+    let bulk_read = icon_button("mail-read-symbolic", "Mark Selected as Read");
+    let bulk_unread = icon_button("mail-unread-symbolic", "Mark Selected as Unread");
+    let bulk_archive = icon_button("folder-symbolic", "Archive Selected");
+    let bulk_junk = icon_button("dialog-warning-symbolic", "Mark Selected as Junk");
+    let bulk_delete = icon_button("user-trash-symbolic", "Delete Selected");
+    let select_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    for b in [&bulk_read, &bulk_unread, &bulk_archive, &bulk_junk, &bulk_delete] {
+        b.add_css_class("flat");
+        select_actions.append(b);
+    }
+    select_actions.set_sensitive(false);
+    let select_bar = gtk::ActionBar::builder().revealed(false).build();
+    select_bar.pack_start(&select_all_button);
+    select_bar.pack_start(&select_count);
+    select_bar.pack_end(&select_actions);
+
     let list_view = adw::ToolbarView::builder().content(&list_box).build();
     list_view.add_top_bar(&list_header);
+    list_view.add_bottom_bar(&select_bar);
 
     // ----- reading pane -----
     let reply = icon_button("mail-reply-sender-symbolic", "Reply");
@@ -2713,6 +3079,12 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
         list_limit: Cell::new(1000),
         last_check: Cell::new(0),
         pictures_allowed: Cell::new(false),
+        select_mode: Cell::new(false),
+        selected: RefCell::new(HashSet::new()),
+        select_button: select_button.clone(),
+        select_bar,
+        select_count,
+        select_actions,
         nav: nav.clone(),
         nav_views: RefCell::new(Vec::new()),
         nav_counts: RefCell::new(Vec::new()),
@@ -2751,6 +3123,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
             let Some(row) = row else { return };
             let Some(Some(view)) = ui.nav_views.borrow().get(row.index() as usize).cloned() else { return };
             if *ui.view.borrow() != view {
+                if ui.select_mode.get() {
+                    ui.select_mode.set(false);
+                    ui.selected.borrow_mut().clear();
+                    ui.select_button.set_active(false);
+                    ui.list.set_selection_mode(gtk::SelectionMode::Single);
+                    ui.select_bar.set_revealed(false);
+                }
                 let folder = matches!(view, View::Folder(..));
                 *ui.view.borrow_mut() = view;
                 *ui.current.borrow_mut() = None;
@@ -2768,7 +3147,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         list.connect_row_selected(move |_, row| {
-            if ui.busy.get() || matches!(*ui.view.borrow(), View::Drafts | View::Outbox) {
+            if ui.busy.get() || ui.select_mode.get() || matches!(*ui.view.borrow(), View::Drafts | View::Outbox) {
                 return;
             }
             if let Some(row) = row {
@@ -2779,6 +3158,14 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
     {
         let ui = ui.clone();
         list.connect_row_activated(move |list, row| {
+            if ui.select_mode.get() {
+                if let Some(hbox) = row.child().and_downcast::<gtk::Box>() {
+                    if let Some(check) = hbox.first_child().and_downcast::<gtk::CheckButton>() {
+                        check.set_active(!check.is_active());
+                    }
+                }
+                return;
+            }
             if *ui.view.borrow() == View::Outbox {
                 // Open the waiting message for editing without deleting it
                 // until the user sends, saves changes, or explicitly removes it.
@@ -2831,6 +3218,24 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) {
                 ui.split.set_show_content(true);
             }
         });
+    }
+    {
+        let ui = ui.clone();
+        select_button.connect_toggled(move |b| ui.set_select_mode(b.is_active()));
+    }
+    {
+        let ui = ui.clone();
+        select_all_button.connect_clicked(move |_| ui.toggle_select_all());
+    }
+    for (button, kind) in [
+        (&bulk_read, BulkAction::MarkRead),
+        (&bulk_unread, BulkAction::MarkUnread),
+        (&bulk_archive, BulkAction::Archive),
+        (&bulk_junk, BulkAction::Junk),
+        (&bulk_delete, BulkAction::Delete),
+    ] {
+        let ui = ui.clone();
+        button.connect_clicked(move |_| ui.bulk_act(kind, false));
     }
     {
         let ui = ui.clone();
@@ -3240,5 +3645,18 @@ mod tests {
         assert_eq!(goa::host_and_port("[2001:db8::1]", 993), ("2001:db8::1".to_string(), 993));
         assert_eq!(goa::host_and_port("imap.gmail.com:993", 143), ("imap.gmail.com".to_string(), 993));
         assert_eq!(goa::host_and_port("imap.gmail.com", 993), ("imap.gmail.com".to_string(), 993));
+    }
+
+    #[test]
+    fn bulk_undo_labels_handle_single_and_plural_actions() {
+        use super::{bulk_undo_label, BulkAction};
+        assert_eq!(bulk_undo_label(BulkAction::MarkRead, 1, false), "Marked read");
+        assert_eq!(bulk_undo_label(BulkAction::MarkRead, 3, false), "Marked 3 conversations read");
+        assert_eq!(bulk_undo_label(BulkAction::Archive, 2, false), "Archived 2 conversations");
+        assert_eq!(bulk_undo_label(BulkAction::Delete, 1, false), "Moved to Trash");
+        assert_eq!(
+            bulk_undo_label(BulkAction::Delete, 4, true),
+            "Deleted 4 conversations for good at the next check"
+        );
     }
 }

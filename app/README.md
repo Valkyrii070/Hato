@@ -110,6 +110,13 @@ and are queued for the server, so they work offline.
   first; individual attachments download on demand when clicked.
 - Mark as Junk / Not Junk and Mark as Unread / Read toolbar actions with
   Undo support.
+- Multi-select conversation mode with Select All and bulk Mark Read/Unread,
+  Archive, Junk, and Delete actions backed by a single Undo toast.
+- Draft and Outbox bold/italic/underline formatting is preserved locally,
+  synced as `multipart/alternative` to the server's Drafts folder, and
+  restored when reopened.
+- Compose automatically saves edited drafts every 30 seconds and swaps
+  account signatures cleanly when changing the From account.
 - Conversation thread bar with Previous/Next navigation, position counter,
   and flag/attachment indicators on thread pills.
 - Keyboard shortcuts for Compose (`Ctrl+N`), Reply (`Ctrl+R`), Reply All
@@ -122,13 +129,8 @@ and are queued for the server, so they work offline.
 
 ## What is not built yet
 
-- More formatting when writing: lists, links, colours, pictures. Formatting
-  is not kept when a message is saved as a draft, or taken back out of the
-  Outbox to be changed. A message left to wait in the Outbox keeps it.
+- More formatting when writing: lists, links, colours, pictures.
 - Undo for sending.
-- Selecting several conversations at once.
-- Changing the signature when you switch the From account in a message
-  already open.
 - Printing.
 
 ## What has and has not been tested

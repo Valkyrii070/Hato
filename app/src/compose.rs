@@ -54,6 +54,180 @@ fn buffer_to_html(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3]) -> Option<
     any.then_some(out)
 }
 
+/// Parses simple formatting HTML (`<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<br>`,
+/// `</p>`/`</div>`, and common entities) into plain text plus `(char_start, char_end, tag_idx)`
+/// ranges where `0 = bold`, `1 = italic`, `2 = underline`.
+fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
+    let mut text = String::new();
+    let mut char_pos: usize = 0;
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut depth = [0usize; 3];
+    let mut span_start = [0usize; 3];
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut skip_style_or_script: Option<&str> = None;
+
+    let push_char = |text: &mut String, char_pos: &mut usize, c: char| {
+        text.push(c);
+        *char_pos += 1;
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = html[i..].find('>') else {
+                break;
+            };
+            let raw_tag = &html[i + 1..i + rel_end];
+            i += rel_end + 1;
+            let trimmed = raw_tag.trim();
+            let closing = trimmed.starts_with('/');
+            let name = trimmed
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if let Some(end_tag) = skip_style_or_script {
+                if closing && name == end_tag {
+                    skip_style_or_script = None;
+                }
+                continue;
+            }
+            if !closing && (name == "style" || name == "script") {
+                skip_style_or_script = Some(if name == "style" { "style" } else { "script" });
+                continue;
+            }
+
+            let tag_idx = match name.as_str() {
+                "b" | "strong" => Some(0),
+                "i" | "em" => Some(1),
+                "u" => Some(2),
+                _ => None,
+            };
+            if let Some(k) = tag_idx {
+                if closing {
+                    if depth[k] > 0 {
+                        depth[k] -= 1;
+                        if depth[k] == 0 && char_pos > span_start[k] {
+                            spans.push((span_start[k], char_pos, k));
+                        }
+                    }
+                } else {
+                    if depth[k] == 0 {
+                        span_start[k] = char_pos;
+                    }
+                    depth[k] += 1;
+                }
+            } else if name == "br" {
+                push_char(&mut text, &mut char_pos, '\n');
+                // `buffer_to_html` emits `<br>\n`; skip one trailing newline so round-trips match.
+                if i < bytes.len() && bytes[i] == b'\r' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+            } else if closing && matches!(name.as_str(), "p" | "div" | "li") && !text.is_empty() && !text.ends_with('\n')
+            {
+                push_char(&mut text, &mut char_pos, '\n');
+            }
+            continue;
+        }
+        if skip_style_or_script.is_some() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'&' {
+            if let Some(semi) = html[i..].find(';') {
+                if semi <= 10 {
+                    let entity = &html[i + 1..i + semi];
+                    let decoded = match entity {
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "#39" | "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        _ => None,
+                    };
+                    if let Some(c) = decoded {
+                        push_char(&mut text, &mut char_pos, c);
+                        i += semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch != '\r' {
+            push_char(&mut text, &mut char_pos, ch);
+        }
+    }
+    for k in 0..3 {
+        if depth[k] > 0 && char_pos > span_start[k] {
+            spans.push((span_start[k], char_pos, k));
+        }
+    }
+    // Trim a single trailing newline produced by a closing root `</div>`.
+    if text.ends_with('\n') && !html.trim_end().ends_with("<br>") && !html.trim_end().ends_with("<br/>") {
+        let new_len = text.len() - 1;
+        text.truncate(new_len);
+        let max_chars = char_pos.saturating_sub(1);
+        for s in &mut spans {
+            s.1 = s.1.min(max_chars);
+        }
+        spans.retain(|s| s.0 < s.1);
+    }
+    (text, spans)
+}
+
+fn load_html_into_buffer(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3], html: &str, fallback_plain: &str) {
+    let (plain, spans) = parse_simple_html(html);
+    if plain.is_empty() && !fallback_plain.is_empty() {
+        buffer.set_text(fallback_plain);
+        return;
+    }
+    buffer.set_text(&plain);
+    for (start, end, k) in spans {
+        let s = buffer.iter_at_offset(start as i32);
+        let e = buffer.iter_at_offset(end as i32);
+        buffer.apply_tag(&tags[k], &s, &e);
+    }
+}
+
+/// Computes `(char_start, char_end)` in `text` to replace `old_sig` with `new_sig`
+/// when switching the `From` account, without clobbering user-edited text.
+fn signature_replacement(text: &str, old_sig: &str, new_sig: &str) -> Option<(usize, usize)> {
+    if old_sig == new_sig {
+        return None;
+    }
+    let byte_to_char = |idx: usize| text[..idx].chars().count();
+    let total_chars = text.chars().count();
+    if !old_sig.is_empty() {
+        if let Some(pos) = text.rfind(old_sig) {
+            let after = &text[pos + old_sig.len()..];
+            let at_end = after.is_empty();
+            let before_quote =
+                after.starts_with("\n\nOn ") || after.starts_with("\n\n---------- Forwarded message ----------");
+            if at_end || before_quote {
+                return Some((byte_to_char(pos), byte_to_char(pos + old_sig.len())));
+            }
+        }
+        // User edited or deleted their old signature manually: leave their text untouched.
+        return None;
+    }
+    // No previous signature: insert the new signature before any quoted/forwarded block, or at the end.
+    for marker in ["\n\nOn ", "\n\n---------- Forwarded message ----------"] {
+        if let Some(pos) = text.find(marker) {
+            let c = byte_to_char(pos);
+            return Some((c, c));
+        }
+    }
+    Some((total_chars, total_chars))
+}
+
 /// How a compose window starts out.
 pub enum Start {
     New,
@@ -367,7 +541,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             to.set_text(&d.to);
             cc.set_text(&d.cc);
             subject.set_text(&d.subject);
-            text.buffer().set_text(&d.body);
+            match d.html.as_deref().filter(|h| !h.trim().is_empty()) {
+                Some(html) => load_html_into_buffer(&text.buffer(), &format_tags, html, &d.body),
+                None => text.buffer().set_text(&d.body),
+            }
             in_reply_to = d.in_reply_to.clone();
             references = d.references.clone();
             "Draft"
@@ -378,7 +555,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             to.set_text(&item.message.to.join(", "));
             cc.set_text(&item.message.cc.join(", "));
             subject.set_text(&item.message.subject);
-            text.buffer().set_text(&item.message.body);
+            match item.message.html.as_deref().filter(|h| !h.trim().is_empty()) {
+                Some(html) => load_html_into_buffer(&text.buffer(), &format_tags, html, &item.message.body),
+                None => text.buffer().set_text(&item.message.body),
+            }
             in_reply_to = item.message.in_reply_to.clone();
             references = item.message.references.clone();
             bcc.set_text(&item.message.bcc.join(", "));
@@ -477,10 +657,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .icon_name("mail-attachment-symbolic")
         .tooltip_text("Attach Files")
         .build();
+    let header_title = adw::WindowTitle::new(title, "");
     let header = adw::HeaderBar::builder()
         .show_end_title_buttons(false)
         .show_start_title_buttons(false)
-        .title_widget(&adw::WindowTitle::new(title, ""))
+        .title_widget(&header_title)
         .build();
     header.pack_start(&cancel);
     // Bold, italic, underline for the selected text. Also Ctrl+B, I and U.
@@ -549,6 +730,40 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     window.add_css_class("hato");
 
+    // Swap account signatures cleanly when the user changes the From account.
+    {
+        let previous_from = Rc::new(Cell::new(from.selected()));
+        let ui = ui.clone();
+        let accounts = accounts.clone();
+        let text = text.clone();
+        from.connect_selected_notify(move |drop_down| {
+            let next = drop_down.selected();
+            let prev = previous_from.replace(next);
+            if prev == next {
+                return;
+            }
+            let old_name = accounts.get(prev as usize).map(|a| a.name.as_str()).unwrap_or("");
+            let new_name = accounts.get(next as usize).map(|a| a.name.as_str()).unwrap_or("");
+            let old_sig = signature_block(&ui, old_name);
+            let new_sig = signature_block(&ui, new_name);
+            let buf = text.buffer();
+            let full = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
+            if let Some((start_c, end_c)) = signature_replacement(&full, &old_sig, &new_sig) {
+                buf.begin_user_action();
+                let mut start = buf.iter_at_offset(start_c as i32);
+                let mut end = buf.iter_at_offset(end_c as i32);
+                if start_c < end_c {
+                    buf.delete(&mut start, &mut end);
+                }
+                if !new_sig.is_empty() {
+                    let mut at = buf.iter_at_offset(start_c as i32);
+                    buf.insert(&mut at, &new_sig);
+                }
+                buf.end_user_action();
+            }
+        });
+    }
+
     suggest_addresses(ui, &to);
     suggest_addresses(ui, &cc);
     suggest_addresses(ui, &bcc);
@@ -557,6 +772,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let snapshot: Rc<dyn Fn() -> Draft> = {
         let (from, to, cc, subject, text) = (from.clone(), to.clone(), cc.clone(), subject.clone(), text.clone());
         let bcc = bcc.clone();
+        let format_tags = format_tags.clone();
         let origin = origin.clone();
         let accounts = accounts.clone();
         let draft_id = draft_id.clone();
@@ -574,6 +790,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 origin_id: origin.clone(),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
+                html: buffer_to_html(&b, &format_tags),
                 in_reply_to: in_reply_to.clone(),
                 references: references.clone(),
                 updated: 0,
@@ -601,10 +818,71 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             }
         })
     };
+    type DraftSnapshot = (Draft, Vec<(String, usize)>);
     let initial = snapshot();
     let initial_attachments: Vec<(String, usize)> =
         attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
+    let last_saved: Rc<RefCell<DraftSnapshot>> =
+        Rc::new(RefCell::new((initial.clone(), initial_attachments.clone())));
     let finished = Rc::new(Cell::new(false));
+
+    // Clear the "Draft saved" subtitle as soon as the user keeps editing.
+    {
+        let header_title = header_title.clone();
+        text.buffer().connect_changed(move |_| header_title.set_subtitle(""));
+    }
+
+    // Auto-save drafts every 30 seconds while editing (not for Outbox items or demo mode).
+    if ui.db.is_some() && outbox_id.get() == 0 {
+        let ui = ui.clone();
+        let weak_window = window.downgrade();
+        let snapshot = snapshot.clone();
+        let attached = attached.clone();
+        let draft_id = draft_id.clone();
+        let last_saved = last_saved.clone();
+        let finished = finished.clone();
+        let header_title = header_title.clone();
+        let initial_body = initial.body.clone();
+        let initial_html = initial.html.clone();
+        glib::timeout_add_seconds_local(30, move || {
+            let Some(win) = weak_window.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if finished.get() || !win.is_visible() {
+                return glib::ControlFlow::Break;
+            }
+            let now = snapshot();
+            let cur_files: Vec<(String, usize)> =
+                attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
+            let has_content = !now.to.trim().is_empty()
+                || !now.cc.trim().is_empty()
+                || !now.bcc.trim().is_empty()
+                || !now.subject.trim().is_empty()
+                || !cur_files.is_empty()
+                || now.body != initial_body
+                || now.html != initial_html;
+            let changed = {
+                let prev = last_saved.borrow();
+                prev.0 != now || prev.1 != cur_files
+            };
+            if has_content && changed {
+                let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
+                let files = attached.borrow().clone();
+                if let Ok(id) = ui.store.save_draft_with_attachments(&now, &files, unix) {
+                    let was_new = draft_id.get() == 0;
+                    draft_id.set(id);
+                    let mut saved_snap = now;
+                    saved_snap.id = id;
+                    *last_saved.borrow_mut() = (saved_snap, cur_files);
+                    header_title.set_subtitle("Draft saved");
+                    if was_new {
+                        ui.rebuild_nav();
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     {
         let window = window.clone();
@@ -618,18 +896,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let finished = finished.clone();
         let attached = attached.clone();
         let outbox_id = outbox_id.clone();
+        let draft_id = draft_id.clone();
+        let last_saved = last_saved.clone();
         window.connect_close_request(move |window| {
-            if finished.get() {
+            if finished.get() || ui.db.is_none() {
                 return glib::Propagation::Proceed;
             }
             let now = snapshot();
-            let attachments_changed = attached
-                .borrow()
-                .iter()
-                .map(|a| (a.name.clone(), a.data.len()))
-                .ne(initial_attachments.iter().cloned());
+            let cur_files: Vec<(String, usize)> =
+                attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
             let oid = outbox_id.get();
             if oid != 0 {
+                let attachments_changed = cur_files != initial_attachments;
                 if now == initial && !attachments_changed {
                     return glib::Propagation::Proceed;
                 }
@@ -671,7 +949,15 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 dialog.present(Some(window));
                 return glib::Propagation::Stop;
             }
-            if now == initial && !attachments_changed && !unsaved {
+            let unchanged = {
+                let prev = last_saved.borrow();
+                prev.0 == now && prev.1 == cur_files
+            };
+            if unchanged && !(unsaved && draft_id.get() == 0) {
+                if draft_id.get() != 0 {
+                    ui.rebuild_nav();
+                    ui.refresh();
+                }
                 return glib::Propagation::Proceed;
             }
             let dialog = adw::AlertDialog::builder()
@@ -903,3 +1189,50 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         to.grab_focus();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_simple_html_restores_tags_lines_and_entities() {
+        let html = "<!doctype html><html><head><style>body{color:red;}</style></head><body>\
+            <div>Hello <b>bold &amp; <i>both</i></b><br><u>under</u> line</div>\
+            <div>Second</div></body></html>";
+        let (text, spans) = parse_simple_html(html);
+        assert_eq!(text, "Hello bold & both\nunder line\nSecond");
+        assert!(spans.contains(&(6, 17, 0)), "bold span missing: {spans:?}");
+        assert!(spans.contains(&(13, 17, 1)), "italic span missing: {spans:?}");
+        assert!(spans.contains(&(18, 23, 2)), "underline span missing: {spans:?}");
+    }
+
+    #[test]
+    fn signature_replacement_swaps_trailing_and_pre_quote_signatures() {
+        let old_sig = "\n\n-- \nWork Sig";
+        let new_sig = "\n\n-- \nPersonal Sig";
+
+        // 1. Trailing signature at end of message.
+        let body = format!("Hello there{old_sig}");
+        let (s, e) = signature_replacement(&body, old_sig, new_sig).expect("trailing replace");
+        let replaced = format!("{}{new_sig}{}", &body[..s], &body[e..]);
+        assert_eq!(replaced, "Hello there\n\n-- \nPersonal Sig");
+
+        // 2. Signature placed before a reply quote block.
+        let reply = format!("Sounds good!{old_sig}\n\nOn Mon, Alice wrote:\n> Hi");
+        let (s, e) = signature_replacement(&reply, old_sig, new_sig).expect("pre-quote replace");
+        let replaced = format!("{}{new_sig}{}", &reply[..s], &reply[e..]);
+        assert_eq!(replaced, "Sounds good!\n\n-- \nPersonal Sig\n\nOn Mon, Alice wrote:\n> Hi");
+
+        // 3. No prior signature: inserts before reply quote block.
+        let bare_reply = "Sure!\n\nOn Mon, Alice wrote:\n> Hi";
+        let (s, e) = signature_replacement(bare_reply, "", new_sig).expect("insert before quote");
+        assert_eq!(s, e);
+        let replaced = format!("{}{new_sig}{}", &bare_reply[..s], &bare_reply[e..]);
+        assert_eq!(replaced, "Sure!\n\n-- \nPersonal Sig\n\nOn Mon, Alice wrote:\n> Hi");
+
+        // 4. User manually edited old signature: leave body untouched.
+        let edited = "Hello there\n\n-- \nEdited Work Sig";
+        assert_eq!(signature_replacement(edited, old_sig, new_sig), None);
+    }
+}
+

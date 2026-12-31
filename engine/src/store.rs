@@ -159,6 +159,8 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// Optional HTML version when the draft carries formatting (bold, italic, underline).
+    pub html: Option<String>,
     pub in_reply_to: Option<String>,
     /// The Message-IDs of the conversation being replied in, oldest first.
     pub references: Vec<String>,
@@ -559,16 +561,16 @@ impl Store {
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
         if d.id == 0 {
             self.conn.execute(
-                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty, bcc)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10)",
-                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc],
+                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty, bcc, html)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11)",
+                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc, d.html],
             )?;
             Ok(self.conn.last_insert_rowid())
         } else {
             self.conn.execute(
-                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, bcc=?10
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, bcc=?10, html=?11
                  WHERE id=?1",
-                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc],
+                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc, d.html],
             )?;
             Ok(d.id)
         }
@@ -714,7 +716,7 @@ impl Store {
     fn drafts_where(&self, only_changed_of: &str) -> Result<Vec<Draft>> {
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated, COALESCE(refs, ''),
-                    remote_id, origin_id, COALESCE(bcc, '')
+                    remote_id, origin_id, COALESCE(bcc, ''), html
              FROM draft WHERE ?1 = '' OR (account = ?1 AND dirty = 1) ORDER BY updated DESC, id DESC",
         )?;
         let rows = st.query_map(params![only_changed_of], |r| {
@@ -725,6 +727,7 @@ impl Store {
                 cc: r.get(3)?,
                 subject: r.get(4)?,
                 body: r.get(5)?,
+                html: r.get(12)?,
                 in_reply_to: r.get(6)?,
                 updated: r.get(7)?,
                 references: r
@@ -2099,6 +2102,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("outbox", "refs", "TEXT"),
         ("draft", "refs", "TEXT"),
         ("draft", "bcc", "TEXT"),
+        ("draft", "html", "TEXT"),
         ("outbox", "bcc", "TEXT"),
         ("outbox", "html", "TEXT"),
         ("draft", "remote_id", "TEXT"),
