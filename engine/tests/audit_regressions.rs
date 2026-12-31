@@ -1165,6 +1165,50 @@ fn goa_auth_modes_round_trip_without_conflating_oauth_and_password_based() {
     assert!(!back_to_manual.oauth && !back_to_manual.goa);
 }
 
+#[tokio::test]
+async fn alias_and_reply_to_send_and_outbox_round_trip() {
+    let (imap, _server) = start().await;
+    let (smtp, sent) = start_smtp().await;
+    let store = Store::open_in_memory().unwrap();
+    account(&store, imap);
+    let a = store
+        .set_smtp("test", "127.0.0.1", smtp, SmtpSecurity::PlainLocalOnly, "primary@icloud.com", "Alex")
+        .unwrap();
+
+    store
+        .add_alias("test", "shop-alias@icloud.com", "Alex Shop", "replies@example.test")
+        .unwrap();
+    let aliases = store.aliases("test").unwrap();
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].address, "shop-alias@icloud.com");
+    assert_eq!(aliases[0].reply_to, "replies@example.test");
+
+    let out = Outgoing {
+        to: vec!["sam@example.test".into()],
+        subject: "Alias test".into(),
+        body: "Sent from alias".into(),
+        from_addr: Some("shop-alias@icloud.com".into()),
+        from_name: Some("Alex Shop".into()),
+        reply_to: Some("replies@example.test".into()),
+        ..Outgoing::default()
+    };
+    store.queue_outgoing("test", &out, 100).unwrap();
+    let queued = store.outbox().unwrap();
+    assert_eq!(queued[0].message.from_addr.as_deref(), Some("shop-alias@icloud.com"));
+    assert_eq!(queued[0].message.reply_to.as_deref(), Some("replies@example.test"));
+
+    let report = hato_engine::flush_outbox(&store, &a, TEST_PASSWORD).await.unwrap();
+    assert_eq!(report.sent, 1);
+    let delivered = sent.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    let raw = &delivered[0].data;
+    assert!(raw.contains("From: \"Alex Shop\" <shop-alias@icloud.com>"), "{raw}");
+    assert!(raw.contains("Reply-To: replies@example.test"), "{raw}");
+
+    store.remove_alias("test", "shop-alias@icloud.com").unwrap();
+    assert!(store.aliases("test").unwrap().is_empty());
+}
+
 
 
 

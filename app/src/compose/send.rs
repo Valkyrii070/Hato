@@ -312,6 +312,7 @@ mod tests {
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
+            ..Outgoing::default()
         };
         assert_eq!(undo_send_title(&one), "Sending to alice@example.com…");
 

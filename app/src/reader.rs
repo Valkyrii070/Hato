@@ -994,6 +994,8 @@ impl Ui {
                 ("Reply to All", "<Control><Shift>r"),
                 ("Forward", "<Control><Shift>f"),
                 ("Bold / Italic / Underline (in Compose)", "<Control>b"),
+                ("Insert Link (in Compose)", "<Control>k"),
+                ("Bulleted List (in Compose)", "<Control><Shift>l"),
             ],
         );
         add_group(

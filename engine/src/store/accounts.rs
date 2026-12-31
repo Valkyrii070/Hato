@@ -143,6 +143,7 @@ impl Store {
             self.conn.execute("DELETE FROM draft_gone WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM outbox WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM reminder WHERE account=?1", params![account_name])?;
+            self.conn.execute("DELETE FROM alias WHERE account=?1", params![account_name])?;
             self.conn.execute("DELETE FROM account WHERE id=?1", params![account.id])?;
             Ok(())
         })
@@ -579,5 +580,65 @@ impl Store {
         let mut st = self.conn.prepare("SELECT address FROM vip")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?)
+    }
+
+    // ----- From aliases & Reply-To -----
+
+    /// Adds or updates a sender alias (and optional Reply-To) for an account.
+    pub fn add_alias(&self, account: &str, address: &str, name: &str, reply_to: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        if addr.is_empty() || !addr.contains('@') {
+            return Err(Error::Other("enter a valid email address for the alias".into()));
+        }
+        let name = name.trim();
+        let reply_to = reply_to.trim();
+        self.conn.execute(
+            "INSERT INTO alias (account, address, name, reply_to) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account, address) DO UPDATE SET name=excluded.name, reply_to=excluded.reply_to",
+            params![account, addr, name, reply_to],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a sender alias from an account.
+    pub fn remove_alias(&self, account: &str, address: &str) -> Result<()> {
+        let addr = address.trim().to_ascii_lowercase();
+        self.conn.execute(
+            "DELETE FROM alias WHERE account=?1 AND address=?2",
+            params![account, addr],
+        )?;
+        Ok(())
+    }
+
+    /// Sender aliases configured for one account, ordered by address.
+    pub fn aliases(&self, account: &str) -> Result<Vec<super::Alias>> {
+        let mut st = self.conn.prepare(
+            "SELECT account, address, name, reply_to FROM alias WHERE account=?1 ORDER BY address",
+        )?;
+        let rows = st.query_map(params![account], |r| {
+            Ok(super::Alias {
+                account: r.get(0)?,
+                address: r.get(1)?,
+                name: r.get(2)?,
+                reply_to: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// All configured sender aliases across all accounts.
+    pub fn all_aliases(&self) -> Result<Vec<super::Alias>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT account, address, name, reply_to FROM alias ORDER BY account, address")?;
+        let rows = st.query_map([], |r| {
+            Ok(super::Alias {
+                account: r.get(0)?,
+                address: r.get(1)?,
+                name: r.get(2)?,
+                reply_to: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 }

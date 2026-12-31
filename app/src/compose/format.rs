@@ -6,53 +6,243 @@ use gtk::glib;
 use gtk::prelude::*;
 use hato_engine::MessageSummary;
 
-/// The text with its bold, italic and underline as HTML, or `None` when
-/// nothing is formatted and the message can go as plain text.
-pub(super) fn buffer_to_html(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3]) -> Option<String> {
+/// Tracks a hyperlink range inside a GTK `TextBuffer` using gravity-aware marks.
+pub(super) struct LinkMark {
+    pub start: gtk::TextMark,
+    pub end: gtk::TextMark,
+    pub url: String,
+}
+
+/// Accepts only safe link schemes (`https:`, `http:`, `mailto:`) without whitespace or control chars.
+pub(super) fn is_safe_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Serializes characters, per-char style bitmasks (`1=b, 2=i, 4=u`), and link
+/// ranges (`[start, end)`) into semantic HTML (`<b>`, `<i>`, `<u>`, `<a href>`,
+/// `<ul><li>` for `"• "` bullet lines). Returns `None` when plain text suffices.
+pub(super) fn render_formatted_html(
+    chars: &[char],
+    masks: &[u8],
+    links: &[(usize, usize, String)],
+) -> Option<String> {
+    let has_styles = masks.iter().any(|&m| m != 0);
+    let has_links = !links.is_empty();
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0;
+    for (idx, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            lines.push((line_start, idx));
+            line_start = idx + 1;
+        }
+    }
+    lines.push((line_start, chars.len()));
+
+    let is_bullet = |s: usize, e: usize| e >= s + 2 && chars[s] == '•' && chars[s + 1] == ' ';
+    let has_bullets = lines.iter().any(|&(s, e)| is_bullet(s, e));
+    if !has_styles && !has_links && !has_bullets {
+        return None;
+    }
+
     const OPEN: [&str; 3] = ["<b>", "<i>", "<u>"];
     const CLOSE: [&str; 3] = ["</b>", "</i>", "</u>"];
-    let mut out = String::from("<div style=\"font-family:sans-serif\">");
-    let mut on = [false; 3];
-    let mut any = false;
-    let switch = |out: &mut String, from: [bool; 3], to: [bool; 3]| {
-        // Close everything, innermost first, then open what is wanted:
-        // this keeps the tags properly nested whatever overlaps.
-        for k in (0..3).rev() {
-            if from[k] {
-                out.push_str(CLOSE[k]);
+    let switch = |out: &mut String, from: u8, to: u8| {
+        for (k, tag) in CLOSE.iter().enumerate().rev() {
+            if (from & (1 << k)) != 0 {
+                out.push_str(tag);
             }
         }
-        for k in 0..3 {
-            if to[k] {
-                out.push_str(OPEN[k]);
+        for (k, tag) in OPEN.iter().enumerate() {
+            if (to & (1 << k)) != 0 {
+                out.push_str(tag);
             }
         }
     };
-    let mut at = buffer.start_iter();
-    while !at.is_end() {
-        let now = [at.has_tag(&tags[0]), at.has_tag(&tags[1]), at.has_tag(&tags[2])];
-        if now != on {
-            switch(&mut out, on, now);
-            on = now;
-            any |= now.iter().any(|x| *x);
+
+    let link_at = |pos: usize| -> Option<&str> {
+        links
+            .iter()
+            .find(|(s, e, _)| pos >= *s && pos < *e)
+            .map(|(_, _, u)| u.as_str())
+    };
+
+    let emit_span = |out: &mut String, s: usize, e: usize| {
+        let mut cur_mask: u8 = 0;
+        let mut cur_link: Option<&str> = None;
+        for pos in s..e {
+            let next_link = link_at(pos);
+            let next_mask = masks[pos];
+            if next_link != cur_link {
+                switch(out, cur_mask, 0);
+                cur_mask = 0;
+                if cur_link.is_some() {
+                    out.push_str("</a>");
+                }
+                if let Some(url) = next_link {
+                    out.push_str("<a href=\"");
+                    out.push_str(&escape_html_attr(url));
+                    out.push_str("\">");
+                }
+                cur_link = next_link;
+            }
+            if next_mask != cur_mask {
+                switch(out, cur_mask, next_mask);
+                cur_mask = next_mask;
+            }
+            match chars[pos] {
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '&' => out.push_str("&amp;"),
+                c => out.push(c),
+            }
         }
-        match at.char() {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '\n' => out.push_str("<br>\n"),
-            c => out.push(c),
+        switch(out, cur_mask, 0);
+        if cur_link.is_some() {
+            out.push_str("</a>");
         }
-        at.forward_char();
+    };
+
+    let mut out = String::from("<div style=\"font-family:sans-serif\">");
+    let mut in_list = false;
+    let total_lines = lines.len();
+    for (idx, &(s, e)) in lines.iter().enumerate() {
+        if is_bullet(s, e) {
+            if !in_list {
+                out.push_str("<ul>");
+                in_list = true;
+            }
+            out.push_str("<li>");
+            emit_span(&mut out, s + 2, e);
+            out.push_str("</li>");
+        } else {
+            if in_list {
+                out.push_str("</ul>");
+                in_list = false;
+            }
+            emit_span(&mut out, s, e);
+            if idx + 1 < total_lines {
+                out.push_str("<br>\n");
+            }
+        }
     }
-    switch(&mut out, on, [false; 3]);
+    if in_list {
+        out.push_str("</ul>");
+    }
     out.push_str("</div>");
-    any.then_some(out)
+    Some(out)
 }
 
-/// Parses simple formatting HTML (`<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<br>`,
-/// `</p>`/`</div>`, and common entities) into plain text plus `(char_start, char_end, tag_idx)`
-/// ranges where `0 = bold`, `1 = italic`, `2 = underline`.
+/// The text with its bold, italic, underline, links, and bullet lists as HTML,
+/// or `None` when nothing is formatted and the message can go as plain text.
+pub(super) fn buffer_to_html(
+    buffer: &gtk::TextBuffer,
+    tags: &[gtk::TextTag; 3],
+    link_marks: &[LinkMark],
+) -> Option<String> {
+    let mut chars: Vec<char> = Vec::new();
+    let mut masks: Vec<u8> = Vec::new();
+    let mut at = buffer.start_iter();
+    while !at.is_end() {
+        let mut mask = 0u8;
+        if at.has_tag(&tags[0]) {
+            mask |= 1;
+        }
+        if at.has_tag(&tags[1]) {
+            mask |= 2;
+        }
+        if at.has_tag(&tags[2]) {
+            mask |= 4;
+        }
+        chars.push(at.char());
+        masks.push(mask);
+        at.forward_char();
+    }
+    let mut links: Vec<(usize, usize, String)> = Vec::new();
+    for lm in link_marks {
+        if lm.start.is_deleted() || lm.end.is_deleted() {
+            continue;
+        }
+        let s = buffer.iter_at_mark(&lm.start).offset().max(0) as usize;
+        let e = buffer.iter_at_mark(&lm.end).offset().max(0) as usize;
+        if s < e && e <= chars.len() && is_safe_link_url(&lm.url) {
+            links.push((s, e, lm.url.clone()));
+        }
+    }
+    render_formatted_html(&chars, &masks, &links)
+}
+
+/// Toggles `"• "` bullet prefixes on every selected line (or the current line).
+pub(super) fn toggle_bullet_list(buffer: &gtk::TextBuffer) {
+    let (start_line, end_line) = match buffer.selection_bounds() {
+        Some((s, e)) => {
+            let mut end_l = e.line();
+            if e.starts_line() && end_l > s.line() {
+                end_l -= 1;
+            }
+            (s.line(), end_l)
+        }
+        None => {
+            let cur = buffer.iter_at_offset(buffer.cursor_position());
+            (cur.line(), cur.line())
+        }
+    };
+    let mut all_bulleted = true;
+    for line in start_line..=end_line {
+        let Some(mut s) = buffer.iter_at_line(line) else { continue };
+        let mut e = s;
+        if !e.ends_line() {
+            e.forward_to_line_end();
+        }
+        let text = buffer.text(&s, &e, false);
+        if !text.starts_with("• ") {
+            all_bulleted = false;
+            break;
+        }
+        let _ = &mut s;
+    }
+    buffer.begin_user_action();
+    for line in start_line..=end_line {
+        let Some(mut s) = buffer.iter_at_line(line) else { continue };
+        let mut e = s;
+        if !e.ends_line() {
+            e.forward_to_line_end();
+        }
+        let text = buffer.text(&s, &e, false);
+        if all_bulleted {
+            if text.starts_with("• ") {
+                let mut after = s;
+                after.forward_chars(2);
+                buffer.delete(&mut s, &mut after);
+            }
+        } else if !text.starts_with("• ") {
+            buffer.insert(&mut s, "• ");
+        }
+    }
+    buffer.end_user_action();
+}
+
+/// Parses simple formatting HTML (`<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<li>`,
+/// `<br>`, `</p>`/`</div>`, and common entities) into plain text plus
+/// `(char_start, char_end, tag_idx)` ranges where `0 = bold`, `1 = italic`, `2 = underline`.
 pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
     let mut text = String::new();
     let mut char_pos: usize = 0;
@@ -132,6 +322,15 @@ pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize
                     }
                     "title" => {
                         skip_block = Some("title");
+                        continue;
+                    }
+                    "li" => {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            push_char(&mut text, &mut char_pos, '\n');
+                        }
+                        push_char(&mut text, &mut char_pos, '•');
+                        push_char(&mut text, &mut char_pos, ' ');
+                        auto_trailing_nl = false;
                         continue;
                     }
                     _ => {}
@@ -401,5 +600,40 @@ mod tests {
 
         let edited = "Hello there\n\n-- \nEdited Work Sig";
         assert_eq!(signature_replacement(edited, old_sig, new_sig), None);
+    }
+
+    #[test]
+    fn render_formatted_html_emits_links_bullets_and_escapes_urls() {
+        let text = "Intro\n• First item\n• Visit Hato now\nOutro";
+        let chars: Vec<char> = text.chars().collect();
+        let mut masks = vec![0u8; chars.len()];
+        // Bold "First" (indices 8..13)
+        for m in &mut masks[8..13] {
+            *m = 1;
+        }
+        // Link "Hato" in "• Visit Hato now"
+        let hato_start = text.find("Hato").map(|b| text[..b].chars().count()).unwrap();
+        let links = vec![(hato_start, hato_start + 4, "https://example.test/a?x=1&y=2".to_string())];
+        let html = render_formatted_html(&chars, &masks, &links).expect("html");
+        assert!(html.contains("Intro<br>\n<ul><li><b>First</b> item</li>"), "{html}");
+        assert!(
+            html.contains("<li>Visit <a href=\"https://example.test/a?x=1&amp;y=2\">Hato</a> now</li></ul>Outro"),
+            "{html}"
+        );
+
+        let (plain_back, _) = parse_simple_html(&html);
+        assert!(plain_back.contains("• First item"), "{plain_back}");
+        assert!(plain_back.contains("• Visit Hato now"), "{plain_back}");
+    }
+
+    #[test]
+    fn is_safe_link_url_rejects_unsafe_schemes_and_whitespace() {
+        assert!(is_safe_link_url("https://example.test/path?q=1"));
+        assert!(is_safe_link_url("http://example.test"));
+        assert!(is_safe_link_url("mailto:alex@icloud.com"));
+        assert!(!is_safe_link_url("javascript:alert(1)"));
+        assert!(!is_safe_link_url("file:///etc/passwd"));
+        assert!(!is_safe_link_url("https://example.test/bad url"));
+        assert!(!is_safe_link_url(""));
     }
 }

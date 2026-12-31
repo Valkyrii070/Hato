@@ -50,6 +50,161 @@ fn edit_signature(ui: &Rc<Ui>, account: &str, over: &adw::PreferencesDialog) {
     dialog.present(Some(over));
 }
 
+/// Dialog for managing per-account From aliases (iCloud aliases, Hide My Email, Gmail "Send mail as")
+/// and optional Reply-To addresses.
+fn edit_aliases(ui: &Rc<Ui>, account: &str, over: &adw::PreferencesDialog) {
+    let toasts = adw::ToastOverlay::new();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .margin_top(16)
+        .margin_bottom(20)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let list_group = adw::PreferencesGroup::builder()
+        .title("Sender Aliases")
+        .description("Alternate From addresses for this account (such as iCloud aliases, Hide My Email, or Gmail \"Send mail as\").")
+        .build();
+    let list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list_group.add(&list_box);
+    content.append(&list_group);
+
+    let add_group = adw::PreferencesGroup::builder().title("Add Alias").build();
+    let addr_row = adw::EntryRow::builder().title("Alias Email Address").build();
+    let name_row = adw::EntryRow::builder().title("Display Name (optional)").build();
+    let reply_row = adw::EntryRow::builder().title("Reply-To Address (optional)").build();
+    add_group.add(&addr_row);
+    add_group.add(&name_row);
+    add_group.add(&reply_row);
+    content.append(&add_group);
+
+    let add_btn = gtk::Button::builder()
+        .label("Add Alias")
+        .halign(gtk::Align::End)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    content.append(&add_btn);
+
+    let clamp = adw::Clamp::builder().maximum_size(460).child(&content).build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&clamp)
+        .build();
+    let header = adw::HeaderBar::new();
+    let view = adw::ToolbarView::builder().content(&scroll).build();
+    view.add_top_bar(&header);
+    toasts.set_child(Some(&view));
+
+    let dialog = adw::Dialog::builder()
+        .title(format!("Aliases — {account}"))
+        .content_width(480)
+        .content_height(520)
+        .child(&toasts)
+        .build();
+    dialog.add_css_class("hato");
+
+    let rebuild: Rc<dyn Fn()> = {
+        let ui = ui.clone();
+        let list_box = list_box.clone();
+        let toasts = toasts.clone();
+        let account = account.to_string();
+        type WeakRebuild = std::rc::Weak<dyn Fn()>;
+        let again: Rc<std::cell::RefCell<Option<WeakRebuild>>> = Rc::new(std::cell::RefCell::new(None));
+        let again2 = again.clone();
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            list_box.remove_all();
+            let aliases = ui.store.aliases(&account).unwrap_or_default();
+            if aliases.is_empty() {
+                list_box.append(
+                    &adw::ActionRow::builder()
+                        .title("No aliases configured")
+                        .subtitle("Add an alias below to pick it from the From menu in Compose")
+                        .build(),
+                );
+                return;
+            }
+            for alias in aliases {
+                let mut sub = alias.address.clone();
+                if !alias.reply_to.is_empty() {
+                    sub.push_str(&format!("  ·  Reply-To: {}", alias.reply_to));
+                }
+                let title = if alias.name.is_empty() { &alias.address } else { &alias.name };
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(title))
+                    .subtitle(glib::markup_escape_text(&sub))
+                    .build();
+                let remove = gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text(format!("Remove {}", alias.address))
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                let ui = ui.clone();
+                let toasts = toasts.clone();
+                let account = account.clone();
+                let addr = alias.address.clone();
+                let again = again2.clone();
+                remove.connect_clicked(move |_| {
+                    if let Err(e) = ui.store.remove_alias(&account, &addr) {
+                        toasts.add_toast(adw::Toast::new(&e.to_string()));
+                        return;
+                    }
+                    toasts.add_toast(adw::Toast::new("Alias removed"));
+                    if let Some(f) = again.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        f();
+                    }
+                });
+                row.add_suffix(&remove);
+                list_box.append(&row);
+            }
+        });
+        *again.borrow_mut() = Some(Rc::downgrade(&f));
+        f
+    };
+    rebuild();
+
+    {
+        let ui = ui.clone();
+        let toasts = toasts.clone();
+        let account = account.to_string();
+        let addr_row = addr_row.clone();
+        let name_row = name_row.clone();
+        let reply_row = reply_row.clone();
+        let rebuild = rebuild.clone();
+        add_btn.connect_clicked(move |_| {
+            let addr = addr_row.text().trim().to_string();
+            let name = name_row.text().trim().to_string();
+            let reply = reply_row.text().trim().to_string();
+            if !addr.contains('@') || addr.contains(' ') {
+                toasts.add_toast(adw::Toast::new("Enter a valid email address"));
+                return;
+            }
+            if !reply.is_empty() && (!reply.contains('@') || reply.contains(' ')) {
+                toasts.add_toast(adw::Toast::new("Enter a valid Reply-To address or leave it blank"));
+                return;
+            }
+            match ui.store.add_alias(&account, &addr, &name, &reply) {
+                Ok(()) => {
+                    addr_row.set_text("");
+                    name_row.set_text("");
+                    reply_row.set_text("");
+                    rebuild();
+                    toasts.add_toast(adw::Toast::new("Alias saved"));
+                }
+                Err(e) => toasts.add_toast(adw::Toast::new(&e.to_string())),
+            }
+        });
+    }
+
+    dialog.present(Some(over));
+}
+
 /// Preferences, including the list of accounts.
 pub fn open_preferences(ui: &Rc<Ui>) {
     let dialog = adw::PreferencesDialog::new();
@@ -144,6 +299,19 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                 a.host.clone()
             }))
             .build();
+        let aliases_btn = gtk::Button::builder()
+            .label("Aliases")
+            .tooltip_text(format!("Manage From aliases and Reply-To for {}", a.name))
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        {
+            let ui = ui.clone();
+            let name = a.name.clone();
+            let over = dialog.clone();
+            aliases_btn.connect_clicked(move |_| edit_aliases(&ui, &name, &over));
+        }
+        row.add_suffix(&aliases_btn);
         let sign = gtk::Button::builder()
             .label("Signature")
             .tooltip_text(format!("Edit the signature for {}", a.name))
