@@ -10,7 +10,9 @@ use std::rc::Rc;
 /// Resolve an invitation's wall clock before converting it to the user's zone.
 /// Keep calendar dates and floating times independent of time zone transitions.
 fn event_datetime(dt: &CalendarDateTime) -> Option<glib::DateTime> {
-    let zone = if let Some(id) = dt.tzid.as_deref() {
+    let zone = if dt.all_day {
+        glib::TimeZone::utc()
+    } else if let Some(id) = dt.tzid.as_deref() {
         // GLib accepts filesystem paths too. Only pass zone names from mail.
         if !id.split('/').all(|part| {
             !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
@@ -36,7 +38,7 @@ fn event_datetime(dt: &CalendarDateTime) -> Option<glib::DateTime> {
 
 fn calendar_datetime_glib(dt: &CalendarDateTime) -> Option<glib::DateTime> {
     let time = event_datetime(dt)?;
-    if dt.utc || dt.tzid.is_some() {
+    if !dt.all_day && (dt.utc || dt.tzid.is_some()) {
         time.to_local().ok()
     } else {
         Some(time)
@@ -74,7 +76,7 @@ fn format_invite_when(start: &CalendarDateTime, end: Option<&CalendarDateTime>) 
         }
         return (range, Some("Original time · Check the time zone in Calendar".into()));
     };
-    let zoned = start.utc || start.tzid.is_some();
+    let zoned = !start.all_day && (start.utc || start.tzid.is_some());
     let primary = format_range(&s, local_end.as_ref(), start.all_day, zoned);
     let source = event_datetime(start).filter(|t| zoned && t.utc_offset() != s.utc_offset()).map(|t| {
         let original_end = local_end.as_ref().and_then(|e| e.to_timezone(&t.timezone()).ok());
@@ -110,13 +112,17 @@ fn format_range(s: &glib::DateTime, end: Option<&glib::DateTime>, all_day: bool,
     let same_day = s.year() == e.year() && s.day_of_year() == e.day_of_year();
     if same_day {
         let same_half = (s.hour() < 12) == (e.hour() < 12);
-        let s_str = if same_half && s.utc_offset() == e.utc_offset() {
-            s.format("%-I:%M").map(|v| v.to_string()).unwrap_or(start_time)
-        } else {
-            start_time
-        };
+        let same_offset = s.utc_offset() == e.utc_offset();
         let e_str = e.format(clock).map(|v| v.to_string()).unwrap_or_default();
-        format!("{date_part} · {s_str}–{e_str}")
+        if same_half && same_offset {
+            let s_str = s.format("%-I:%M").map(|v| v.to_string()).unwrap_or(start_time);
+            format!("{date_part} · {s_str}–{e_str}")
+        } else if same_offset {
+            let s_str = s.format("%-I:%M %p").map(|v| v.to_string()).unwrap_or(start_time);
+            format!("{date_part} · {s_str} – {e_str}")
+        } else {
+            format!("{date_part} · {start_time} – {e_str}")
+        }
     } else {
         let e_full = e.format(&format!("%a, %b %-e, {clock}")).map(|v| v.to_string()).unwrap_or_default();
         format!("{date_part}, {start_time} – {e_full}")
@@ -550,5 +556,19 @@ mod tests {
         let (all_when, source) = format_invite_when(&all_start, Some(&all_end));
         assert!(source.is_none());
         assert!(all_when.contains("Dec 25") && all_when.contains("Dec 26") && all_when.contains("All day"), "{all_when}");
+
+        // Malformed all-day events carrying a TZID or UTC flag must never shift day or show a clock time.
+        let zoned_all_day = CalendarDateTime::parse("20261225", Some("America/New_York".into()), true).unwrap();
+        assert_eq!(calendar_tile_parts(&zoned_all_day), ("DEC".into(), "25".into(), "Fri".into()));
+        let (zoned_all_when, zoned_all_source) = format_invite_when(&zoned_all_day, None);
+        assert!(zoned_all_source.is_none());
+        assert!(zoned_all_when.contains("Dec 25") && zoned_all_when.contains("All day"), "{zoned_all_when}");
+
+        // Same-day AM -> PM ranges with identical UTC offset show the timezone abbreviation once.
+        let am = CalendarDateTime::parse("20261223T113000", Some("America/Los_Angeles".into()), false).unwrap();
+        let pm = CalendarDateTime::parse("20261223T123000", Some("America/Los_Angeles".into()), false).unwrap();
+        let (when_cross, _) = format_invite_when(&am, Some(&pm));
+        let local_tz = event_datetime(&am).unwrap().to_local().unwrap().timezone_abbreviation();
+        assert_eq!(when_cross.matches(local_tz.as_str()).count(), 1, "{when_cross}");
     }
 }

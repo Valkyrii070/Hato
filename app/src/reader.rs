@@ -14,12 +14,7 @@ use webkit::prelude::*;
 
 fn attachment_content(name: &str, size: usize) -> gtk::Box {
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let icon = if name.to_ascii_lowercase().ends_with(".pdf") {
-        "x-office-document-symbolic"
-    } else {
-        "mail-attachment-symbolic"
-    };
-    let image = gtk::Image::from_icon_name(icon);
+    let image = gtk::Image::from_icon_name(crate::attachment_icon(name));
     image.add_css_class("accent");
     inner.append(&image);
     inner.append(&gtk::Label::builder()

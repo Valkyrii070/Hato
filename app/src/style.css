@@ -28,13 +28,13 @@ window.hato viewport {
   background-color: mix(@window_bg_color, @accent_bg_color, 0.16);
 }
 window.hato.hato-light {
-  background-color: #e5eef8;
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.10);
 }
 window.hato-light .hato-sidebar {
-  background-color: #d6e6f7;
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.18);
 }
 window.hato-light .hato-reader {
-  background-color: #ffffff;
+  background-color: @view_bg_color;
 }
 window.hato.hato-contrast,
 window.hato-contrast .hato-sidebar {
@@ -180,6 +180,9 @@ window.hato:not(.hato-contrast) .hato-compose-header button.suggested-action:not
   box-shadow: 0 0 0 1.5px alpha(@accent_fg_color, 0.85);
 }
 .hato-list row:not(:selected) .hato-acct-dot {
+  box-shadow: 0 0 0 1.5px mix(@window_bg_color, @accent_bg_color, 0.10);
+}
+window.hato-contrast .hato-list row:not(:selected) .hato-acct-dot {
   box-shadow: 0 0 0 1.5px @window_bg_color;
 }
 .hato-list .hato-dim {
@@ -556,6 +559,9 @@ button.hato-invite-btn:hover {
   font-weight: 800;
   letter-spacing: 0.03em;
 }
+window.hato:not(.hato-light) .hato-vip-badge {
+  color: #f8e45c;
+}
 list.hato-list row:selected .hato-vip-badge {
   background-color: alpha(@accent_fg_color, 0.24);
   color: @accent_fg_color;
@@ -565,5 +571,3 @@ list.hato-list row:selected .hato-vip-badge {
   outline-offset: -4px;
   border-radius: 16px;
 }
-
-

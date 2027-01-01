@@ -876,7 +876,7 @@ impl Ui {
         }
         add_section(&self.nav, &mut views, "Favourites");
         add_item(&self.nav, &mut views, &mut counts, "mail-read-symbolic", "All Inboxes", View::AllInboxes);
-        add_item(&self.nav, &mut views, &mut counts, "non-starred-symbolic", "VIPs", View::Vips);
+        add_item(&self.nav, &mut views, &mut counts, "emblem-favorite-symbolic", "VIPs", View::Vips);
         add_item(&self.nav, &mut views, &mut counts, "starred-symbolic", "Flagged", View::Flagged);
         add_item(&self.nav, &mut views, &mut counts, "alarm-symbolic", "Remind Me", View::RemindMe);
         add_item(&self.nav, &mut views, &mut counts, "document-edit-symbolic", "Drafts", View::Drafts);

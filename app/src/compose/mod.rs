@@ -24,7 +24,21 @@ use std::rc::Rc;
 
 /// Attachments above this total are refused: most mail servers refuse them too.
 const MAX_ATTACHED_BYTES: usize = 25 * 1024 * 1024;
-const SEND_LABEL: &str = "Send  ↑";
+
+fn set_send_state(button: &gtk::Button, sending: bool) {
+    button.set_sensitive(!sending);
+    if sending {
+        button.set_label("Sending…");
+        button.update_property(&[gtk::accessible::Property::Label("Sending")]);
+    } else {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.set_halign(gtk::Align::Center);
+        content.append(&gtk::Label::new(Some("Send")));
+        content.append(&gtk::Image::from_icon_name("go-up-symbolic"));
+        button.set_child(Some(&content));
+        button.update_property(&[gtk::accessible::Property::Label("Send")]);
+    }
+}
 
 /// How a compose window starts out.
 pub enum Start {
@@ -57,6 +71,8 @@ fn recipient_field(entry: &gtk::Entry) -> gtk::Stack {
         .min_children_per_line(1)
         .column_spacing(4)
         .row_spacing(4)
+        .hexpand(true)
+        .vexpand(true)
         .build();
     let preview = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -66,16 +82,47 @@ fn recipient_field(entry: &gtk::Entry) -> gtk::Stack {
         .build();
     field.add_named(entry, Some("edit"));
     field.add_named(&preview, Some("preview"));
+
+    // Clicking empty space in the chip preview re-opens the text entry so users
+    // can easily append another recipient without having to hit an existing chip.
+    {
+        let click = gtk::GestureClick::new();
+        let weak_entry = entry.downgrade();
+        let weak_field = field.downgrade();
+        let weak_chips = chips.downgrade();
+        click.connect_released(move |_, _, x, y| {
+            let (Some(field), Some(entry), Some(chips)) =
+                (weak_field.upgrade(), weak_entry.upgrade(), weak_chips.upgrade())
+            else {
+                return;
+            };
+            if chips.child_at_pos(x as i32, y as i32).is_none() {
+                field.set_visible_child_name("edit");
+                entry.grab_focus();
+                entry.set_position(-1);
+            }
+        });
+        chips.add_controller(click);
+    }
+
+    // Track which chip index to restore keyboard focus to after a chip is removed.
+    let focus_after: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
     let refresh = {
         let field = field.downgrade();
+        let focus_after = focus_after.clone();
         move |entry: &gtk::Entry| {
             let Some(field) = field.upgrade() else { return };
+            let target_focus = focus_after.take();
             chips.remove_all();
             let addresses = hato_engine::split_addresses(&entry.text());
             if addresses.is_empty() {
                 field.set_visible_child_name("edit");
+                if target_focus.is_some() {
+                    entry.grab_focus();
+                }
                 return;
             }
+            let mut edit_buttons = Vec::with_capacity(addresses.len());
             for (i, address) in addresses.iter().enumerate() {
                 let chip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
                 chip.add_css_class("hato-recipient");
@@ -108,19 +155,27 @@ fn recipient_field(entry: &gtk::Entry) -> gtk::Stack {
                     .tooltip_text(format!("Remove {address}"))
                     .build();
                 let weak_entry = entry.downgrade();
+                let focus_after = focus_after.clone();
                 remove.connect_clicked(move |_| {
                     let Some(entry) = weak_entry.upgrade() else { return };
                     let mut remaining = hato_engine::split_addresses(&entry.text());
                     if i < remaining.len() {
                         remaining.remove(i);
+                        focus_after.set(Some(i));
                         entry.set_text(&remaining.join(", "));
                     }
                 });
                 chip.append(&edit);
                 chip.append(&remove);
                 chips.insert(&chip, -1);
+                edit_buttons.push(edit);
             }
             field.set_visible_child_name("preview");
+            if let Some(idx) = target_focus {
+                if let Some(btn) = edit_buttons.get(idx.min(edit_buttons.len().saturating_sub(1))) {
+                    btn.grab_focus();
+                }
+            }
         }
     };
     let focus = gtk::EventControllerFocus::new();
@@ -376,7 +431,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         extra.append(&field_row(label, &recipient_field(entry)));
         extra.set_visible(false);
         fields.append(&extra);
-        toggle.connect_toggled(move |button| extra.set_visible(button.is_active()));
+        let weak_entry = entry.downgrade();
+        toggle.connect_toggled(move |button| {
+            let active = button.is_active();
+            extra.set_visible(active);
+            if active {
+                if let Some(entry) = weak_entry.upgrade() {
+                    if entry.text().trim().is_empty() {
+                        entry.grab_focus();
+                    }
+                }
+            }
+        });
         // Prefilled copies must be visible, and collapsing must never hide a recipient.
         let toggle = toggle.downgrade();
         entry.connect_changed(move |entry| {
@@ -667,6 +733,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .row_spacing(6)
         .margin_start(12)
         .margin_end(12)
+        .css_classes(["hato-files"])
         .build();
     let files_scroll = gtk::ScrolledWindow::builder()
         .child(&chips)
@@ -691,7 +758,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     .halign(gtk::Align::Start)
                     .css_classes(["hato-chip"])
                     .build();
-                let file = gtk::Image::from_icon_name("x-office-document-symbolic");
+                let file = gtk::Image::from_icon_name(crate::attachment_icon(&a.name));
                 file.add_css_class("accent");
                 chip.append(&file);
                 chip.append(&gtk::Label::builder()
@@ -734,7 +801,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     rebuild_chips();
 
     let cancel = gtk::Button::builder().label("Cancel").css_classes(["pill"]).build();
-    let send = gtk::Button::builder().label(SEND_LABEL).css_classes(["suggested-action", "pill"]).build();
+    let send = gtk::Button::builder().css_classes(["suggested-action", "pill"]).build();
+    set_send_state(&send, false);
     let attach = gtk::Button::builder()
         .child(&adw::ButtonContent::builder().icon_name("mail-attachment-symbolic").label("Attach").build())
         .tooltip_text("Attach Files")
@@ -1569,8 +1637,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     schedule_delayed_send(ui2, account, password, out, as_draft, did, oid, delay);
                     return;
                 }
-                send_button.set_sensitive(false);
-                send_button.set_label("Sending…");
+                set_send_state(&send_button, true);
                 let ui3 = ui2.clone();
                 let acct = account.clone();
                 let password_copy = password.clone();
@@ -1603,8 +1670,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                                     ui3.refresh();
                                 }
                                 Err(e) => {
-                                    send_button.set_sensitive(true);
-                                    send_button.set_label(SEND_LABEL);
+                                    set_send_state(&send_button, false);
                                     toasts.add_toast(adw::Toast::new(&e.to_string()));
                                 }
                             }
@@ -1613,13 +1679,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             if sign_in {
                                 ui3.mark_sign_in_rejected(&acct);
                             }
-                            send_button.set_sensitive(true);
-                            send_button.set_label(SEND_LABEL);
+                            set_send_state(&send_button, false);
                             toasts.add_toast(adw::Toast::new(&why));
                         }
                         Err(why) => {
-                            send_button.set_sensitive(true);
-                            send_button.set_label(SEND_LABEL);
+                            set_send_state(&send_button, false);
                             toasts.add_toast(adw::Toast::new(&why));
                         }
                     },

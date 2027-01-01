@@ -403,9 +403,26 @@ fn style_mail_window(window: &impl IsA<gtk::Window>) {
     });
 }
 
+pub(crate) fn attachment_icon(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".pdf") || lower.ends_with(".doc") || lower.ends_with(".docx") || lower.ends_with(".odt") {
+        "x-office-document-symbolic"
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+    {
+        "image-x-generic-symbolic"
+    } else {
+        "mail-attachment-symbolic"
+    }
+}
+
 // Keep the active filter legible at phone widths. The other pills retain
 // both a tooltip and a spoken name even when their text is hidden.
-fn filter_pill(button: &gtk::ToggleButton, icon: &str, title: &str) {
+fn filter_pill(button: &gtk::ToggleButton, icon: &str, title: &str, tooltip: &str) {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     content.set_halign(gtk::Align::Center);
     content.append(&gtk::Image::from_icon_name(icon));
@@ -413,7 +430,7 @@ fn filter_pill(button: &gtk::ToggleButton, icon: &str, title: &str) {
     label.set_ellipsize(pango::EllipsizeMode::End);
     content.append(&label);
     button.set_child(Some(&content));
-    button.set_tooltip_text(Some(title));
+    button.set_tooltip_text(Some(tooltip));
     button.update_property(&[gtk::accessible::Property::Label(title)]);
     button.bind_property("active", &label, "visible").sync_create().build();
     button.bind_property("active", button, "hexpand").sync_create().build();
@@ -461,6 +478,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         include_bytes!("../data/hato-mark.svg"),
     )));
     mark.set_pixel_size(32);
+    mark.set_accessible_role(gtk::AccessibleRole::Presentation);
     brand.append(&mark);
     brand.append(&gtk::Label::builder().label("Hato").css_classes(["hato-brand"]).build());
     let side_header = adw::HeaderBar::builder()
@@ -582,13 +600,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .margin_end(10)
         .margin_bottom(6)
         .build();
-    for (pill, icon, title) in [
-        (&filter_all, "mail-read-symbolic", "All"),
-        (&filter_unread, "mail-unread-symbolic", "Unread"),
-        (&filter_flagged, "starred-symbolic", "Flagged"),
-        (&filter_files, "mail-attachment-symbolic", "Files"),
+    for (pill, icon, title, tooltip) in [
+        (&filter_all, "mail-read-symbolic", "All", "All messages"),
+        (&filter_unread, "mail-unread-symbolic", "Unread", "Unread messages"),
+        (&filter_flagged, "starred-symbolic", "Flagged", "Flagged messages"),
+        (&filter_files, "mail-attachment-symbolic", "Files", "Messages with attachments"),
     ] {
-        filter_pill(pill, icon, title);
+        filter_pill(pill, icon, title, tooltip);
         filter_bar.append(pill);
     }
 
@@ -1789,7 +1807,16 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_color_class, collect_gtk_args, goa};
+    use super::{account_color_class, attachment_icon, collect_gtk_args, goa};
+
+    #[test]
+    fn attachment_icon_maps_documents_images_and_other_files() {
+        assert_eq!(attachment_icon("report.PDF"), "x-office-document-symbolic");
+        assert_eq!(attachment_icon("notes.docx"), "x-office-document-symbolic");
+        assert_eq!(attachment_icon("photo.JPG"), "image-x-generic-symbolic");
+        assert_eq!(attachment_icon("screenshot.png"), "image-x-generic-symbolic");
+        assert_eq!(attachment_icon("archive.zip"), "mail-attachment-symbolic");
+    }
 
     #[test]
     fn goa_host_and_port_handles_ipv6_literals() {
