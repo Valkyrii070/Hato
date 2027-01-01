@@ -9,8 +9,9 @@ impl Store {
 
     /// Saves a draft and returns its id. A draft with id 0 is saved as new.
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
-        if d.id == 0 {
-            self.in_transaction(|| {
+        self.in_transaction(|| {
+            self.check_mail_owner(&d.account)?;
+            if d.id == 0 {
                 // A late upload must never claim a different draft after deletion.
                 let id: i64 = self.conn.query_row(
                     "UPDATE draft_sequence SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM draft), 0))+1
@@ -22,11 +23,19 @@ impl Store {
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
                     params![id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc, d.html, d.from_addr],
                 )?;
-                Ok(id)
-            })
-        } else {
+                return Ok(id);
+            }
+            // Moving a draft changes the account responsible for uploading it.
+            // Only the old account can clean up the engine's prior upload.
+            // Leave the original written by another device on its own server.
+            self.conn.execute(
+                "INSERT INTO draft_gone(account, message_id)
+                 SELECT account, remote_id FROM draft WHERE id=?1 AND account<>?2 AND remote_id IS NOT NULL",
+                params![d.id, d.account],
+            )?;
             let changed = self.conn.execute(
-                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, revision=revision+1, bcc=?10, html=?11, from_addr=?12
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, revision=revision+1, bcc=?10, html=?11, from_addr=?12,
+                 remote_id=CASE WHEN account=?2 THEN remote_id END, origin_id=CASE WHEN account=?2 THEN origin_id END
                  WHERE id=?1",
                 params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc, d.html, d.from_addr],
             )?;
@@ -34,7 +43,7 @@ impl Store {
                 return Err(crate::Error::Other("This draft no longer exists. Save a new copy.".into()));
             }
             Ok(d.id)
-        }
+        })
     }
 
     /// Saves a draft together with its attached files atomically.
@@ -70,12 +79,12 @@ impl Store {
 
     /// Saved drafts, most recently changed first.
     pub fn drafts(&self) -> Result<Vec<Draft>> {
-        Ok(self.drafts_where("")?.into_iter().map(|(draft, _)| draft).collect())
+        Ok(self.drafts_where(None)?.into_iter().map(|(draft, _)| draft).collect())
     }
 
     /// The account's drafts that have changed since they were last uploaded.
     pub(crate) fn changed_drafts(&self, account_name: &str) -> Result<Vec<(Draft, i64)>> {
-        self.drafts_where(account_name)
+        self.drafts_where(Some(account_name))
     }
 
     /// Never combine an earlier snapshot with files attached by a later edit.
@@ -175,11 +184,11 @@ impl Store {
     }
 
 
-    fn drafts_where(&self, only_changed_of: &str) -> Result<Vec<(Draft, i64)>> {
+    fn drafts_where(&self, only_changed_of: Option<&str>) -> Result<Vec<(Draft, i64)>> {
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated, COALESCE(refs, ''),
                     remote_id, origin_id, COALESCE(bcc, ''), html, from_addr, revision
-             FROM draft WHERE ?1 = '' OR (account = ?1 AND dirty = 1) ORDER BY updated DESC, id DESC",
+             FROM draft WHERE ?1 IS NULL OR (account = ?1 AND dirty = 1) ORDER BY updated DESC, id DESC",
         )?;
         let rows = st.query_map(params![only_changed_of], |r| {
             let draft = Draft {
@@ -251,6 +260,12 @@ impl Store {
         now: i64,
         send_at: Option<i64>,
     ) -> Result<i64> {
+        self.check_mail_owner(account_name)?;
+        // Rows store one mailbox per line. Never split a malformed recipient
+        // into extra delivery targets when the dispatcher reopens the row.
+        if out.to.iter().chain(&out.cc).chain(&out.bcc).any(|a| a.contains(['\r', '\n'])) {
+            return Err(crate::Error::Other("An email address contains a line break.".into()));
+        }
         self.conn.execute(
             "INSERT INTO outbox(id, account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at, from_addr, from_name, reply_to)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -403,17 +418,18 @@ impl Store {
     pub(crate) fn claim_outgoing(
         &self,
         id: i64,
-        account: &str,
+        account: &Account,
         now: i64,
         until: i64,
         manual: bool,
     ) -> Result<Option<OutboxItem>> {
         self.in_transaction(|| {
+            self.check_account(account)?;
             let changed = self.conn.execute(
                 "UPDATE outbox SET claim_until=?4, error='Delivery in progress or interrupted. Check Sent before retrying.'
                  WHERE id=?1 AND account=?2 AND error IS NULL AND claim_until IS NULL
                  AND (send_at IS NULL OR send_at<=?3) AND (?5 OR retry_at IS NULL OR retry_at<=?3)",
-                params![id, account, now, until, manual],
+                params![id, account.name, now, until, manual],
             )?;
             if changed == 0 {
                 return Ok(None);

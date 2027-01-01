@@ -6,7 +6,7 @@ use crate::{
 };
 use adw::prelude::*;
 use gtk::{glib, pango};
-use hato_engine::{Account, Action, Draft, MessageSummary, OutboxItem, Role, Store};
+use hato_engine::{Account, Action, Draft, MessageSummary, OutboxItem, Pending, Role, Store};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -648,7 +648,7 @@ impl Ui {
         let ui = self.clone();
         self.credential(&account.clone(), true, None, move |secret| {
             let Some(secret) = secret else {
-                ui.syncing.set(false);
+                ui.finish_sync();
                 return;
             };
             ui.sync_button.set_sensitive(false);
@@ -662,7 +662,7 @@ impl Ui {
                         .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)))
                 },
                 move |result| {
-                    ui2.syncing.set(false);
+                    ui2.finish_sync();
                     ui2.sync_button.set_sensitive(true);
                     match result {
                         Ok(Ok(())) => {
@@ -1043,7 +1043,7 @@ impl Ui {
     }
 
     /// Runs a bulk action on all selected conversations, offering a single Undo toast.
-    pub(crate) fn bulk_act(self: &Rc<Self>, kind: BulkAction, confirmed_forever: bool) {
+    pub(crate) fn bulk_act(self: &Rc<Self>, kind: BulkAction, confirmed: Option<&[MessageSummary]>) {
         let sel = self.selected.borrow().clone();
         if sel.is_empty() {
             return;
@@ -1083,7 +1083,11 @@ impl Ui {
             && targets
                 .iter()
                 .any(|t| role_folder(&t.account, Role::Trash).as_deref() == Some(t.folder.as_str()));
-        if any_permanent && !confirmed_forever {
+        if confirmed.is_some_and(|messages| messages != targets) {
+            self.toast("The selection changed. Review it before deleting");
+            return;
+        }
+        if any_permanent && confirmed.is_none() {
             let ask = adw::AlertDialog::builder()
                 .heading("Delete Selected for Good?")
                 .body("Selected mail in the Trash will be removed from the mail server permanently.")
@@ -1096,57 +1100,44 @@ impl Ui {
             let ui = self.clone();
             ask.connect_response(None, move |_, response| {
                 if response == "delete" {
-                    ui.bulk_act(BulkAction::Delete, true);
+                    ui.bulk_act(BulkAction::Delete, Some(&targets));
                 }
             });
             ask.present(Some(&self.window));
             return;
         }
 
-        let mut tickets = Vec::new();
+        let mut edits = Vec::new();
         let mut affected: HashSet<MsgKey> = HashSet::new();
         for t in &targets {
-            let ticket = match kind {
-                BulkAction::MarkRead => {
-                    if t.seen {
-                        None
-                    } else {
-                        self.act_on(t, Action::SetSeen { uid: t.uid, seen: true })
-                    }
-                }
-                BulkAction::MarkUnread => {
-                    if !t.seen {
-                        None
-                    } else {
-                        self.act_on(t, Action::SetSeen { uid: t.uid, seen: false })
-                    }
+            let uid = t.uid;
+            let edit = match kind {
+                BulkAction::MarkRead if t.seen => continue,
+                BulkAction::MarkUnread if !t.seen => continue,
+                BulkAction::MarkRead | BulkAction::MarkUnread => {
+                    Pending::Act(Action::SetSeen { uid, seen: kind == BulkAction::MarkRead })
                 }
                 BulkAction::Archive => {
                     if role_folder(&t.account, Role::Archive).as_deref() == Some(t.folder.as_str()) {
-                        None
-                    } else {
-                        self.act_on(t, Action::Archive { uid: t.uid })
+                        continue;
                     }
+                    Pending::Act(Action::Archive { uid })
                 }
                 BulkAction::Junk => match role_folder(&t.account, Role::Junk) {
-                    Some(jf) if jf == t.folder => self
-                        .store
-                        .account(&t.account)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| self.store.queue_move(&a, &t.folder, t.uid, "INBOX").ok()),
-                    Some(_) => self.act_on(t, Action::Junk { uid: t.uid }),
-                    None => None,
+                    Some(jf) if jf == t.folder => Pending::Move { uid, to: "INBOX".into() },
+                    Some(_) => Pending::Act(Action::Junk { uid }),
+                    None => {
+                        self.toast("One of the selected accounts has no Junk folder");
+                        return;
+                    }
                 },
-                BulkAction::Delete => self.act_on(t, Action::Delete { uid: t.uid }),
+                BulkAction::Delete => Pending::Act(Action::Delete { uid }),
             };
-            if let Some(ticket) = ticket {
-                tickets.push(ticket);
-                affected.insert(msg_key(t));
-            }
+            edits.push((t, edit));
+            affected.insert(msg_key(t));
         }
 
-        if tickets.is_empty() {
+        if edits.is_empty() {
             let msg = match kind {
                 BulkAction::MarkRead => "Selected mail is already read",
                 BulkAction::MarkUnread => "Selected mail is already unread",
@@ -1157,6 +1148,8 @@ impl Ui {
             self.toast(msg);
             return;
         }
+
+        let Some(tickets) = self.queue_selection(&edits) else { return };
 
         // Keep the reading pane consistent when the open conversation was affected.
         let cur_affected = self

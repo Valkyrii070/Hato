@@ -2,13 +2,13 @@
 //! IMAP `IDLE`, folder classification, draft upload, and batched pending actions.
 
 use super::bodystructure::{
-    expand_vanished_in, flags_of, format_seen_state, parse_body, parse_header_fetch, parse_seen_state,
+    expand_vanished_in, format_seen_state, parse_body, parse_header_fetch, parse_seen_state,
 };
 use super::transport::{idle_step_limit, stalled};
 use super::{Session, SyncReport, UidScope, BODY_DOWNLOAD_MAX_BYTES, BODY_DOWNLOAD_MAX_COUNT, FIRST_SYNC_WINDOW};
 use crate::error::{Error, Result};
 use crate::store::{Account, Action, Pending, Role, Store};
-use async_imap::imap_proto::{Response, StatusAttribute};
+use async_imap::imap_proto::{AttributeValue, Response, Status, StatusAttribute};
 use async_imap::types::{NameAttribute, UnsolicitedResponse};
 use futures::TryStreamExt;
 use std::collections::HashMap;
@@ -73,7 +73,13 @@ where
 {
     let caps = s.capabilities().await?;
     let uidplus = caps.has_str("UIDPLUS");
-    for (draft, revision) in store.changed_drafts(&account.name)? {
+    // A sync can outlive account removal. Do not read a replacement
+    // account's drafts or attach the old session's cleanup to it.
+    let changes = store.in_transaction(|| {
+        store.check_account(account)?;
+        store.changed_drafts(&account.name)
+    })?;
+    for (draft, revision) in changes {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -83,13 +89,23 @@ where
         s.append(folder, Some("(\\Draft \\Seen)"), None, &raw).await?;
         // Record the new remote copy and queue old copy cleanup atomically so
         // an interrupted delete never leaks an orphan copy on the server.
-        store.draft_uploaded_replacing(&draft, revision, &copy_id)?;
+        store.in_transaction(|| {
+            store.check_account(account)?;
+            store.draft_uploaded_replacing(&draft, revision, &copy_id)
+        })?;
     }
     // Upload new drafts even if cleanup is blocked. Replacements have queued
     // their old IDs above. Leave them queued if removal is unsafe or fails.
-    for gone in store.drafts_gone(&account.name)? {
+    let obsolete = store.in_transaction(|| {
+        store.check_account(account)?;
+        store.drafts_gone(&account.name)
+    })?;
+    for gone in obsolete {
         remove_by_message_id(s, folder, &gone, uidplus).await?;
-        store.draft_gone_done(&account.name, &gone)?;
+        store.in_transaction(|| {
+            store.check_account(account)?;
+            store.draft_gone_done(&account.name, &gone)
+        })?;
     }
     Ok(())
 }
@@ -617,6 +633,88 @@ where
 }
 
 
+#[derive(Default)]
+struct MailboxIndex {
+    // Sequence numbers matter when paging by position in a sparse mailbox.
+    positions: Vec<(u32, u32)>,
+    flags: HashMap<u32, (bool, bool)>,
+    vanished: Vec<std::ops::RangeInclusive<u32>>,
+}
+
+fn incomplete_fetch() -> Error {
+    Error::Other("The mail server returned an incomplete response. Sync again to retry.".into())
+}
+
+/// async-imap 0.12's FETCH stream stops at *any* matching completion,
+/// including NO/BAD. Never infer deleted mail or advance a change counter
+/// from a partial index. Read through the matching OK before publishing it.
+async fn fetch_index<S>(s: &mut Session<S>, command: String) -> Result<MailboxIndex>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let tag = s.run_command(command).await?;
+    let mut index = MailboxIndex::default();
+    while let Some(response) = s.read_response().await? {
+        match response.parsed() {
+            Response::Done { tag: received, status: Status::Ok, .. } if received == &tag => return Ok(index),
+            Response::Done { .. } | Response::Data { status: Status::Bye, .. } => return Err(incomplete_fetch()),
+            Response::Vanished { uids, .. } => index.vanished.extend(uids.iter().cloned()),
+            Response::Fetch(position, attrs) => {
+                let mut uid = None;
+                let mut flags = None;
+                for attr in attrs {
+                    match attr {
+                        AttributeValue::Uid(value) => uid = Some(*value),
+                        AttributeValue::Flags(values) => {
+                            flags = Some((
+                                values.iter().any(|v| v.eq_ignore_ascii_case("\\Seen")),
+                                values.iter().any(|v| v.eq_ignore_ascii_case("\\Flagged")),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(uid) = uid {
+                    index.positions.push((*position, uid));
+                    if let Some(flags) = flags {
+                        index.flags.insert(uid, flags);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(incomplete_fetch())
+}
+
+/// Choose the first UID of the preceding page. A UID range ending in *
+/// returns the last message even if its UID is below our loaded window.
+pub(super) async fn older_floor<S>(s: &mut Session<S>, floor: u32, count: u32) -> Result<Option<u32>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let index = fetch_index(s, format!("UID FETCH {floor}:* (UID)")).await?;
+    let Some((position, uid)) = index.positions.into_iter().min() else { return Ok(None) };
+    let older = if uid < floor { position } else { position.saturating_sub(1) };
+    if older == 0 {
+        return Ok(None);
+    }
+    if count >= older {
+        return Ok(Some(1));
+    }
+    let first = older - count + 1;
+    Ok(Some(uid_at_position(s, first).await?))
+}
+
+async fn uid_at_position<S>(s: &mut Session<S>, position: u32) -> Result<u32>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let page = fetch_index(s, format!("FETCH {position} (UID)")).await?;
+    page.positions.into_iter().find(|(n, _)| *n == position)
+        .map(|(_, uid)| uid).ok_or_else(incomplete_fetch)
+}
+
 pub(super) async fn sync_mailbox<S>(
     store: &Store,
     account: &Account,
@@ -691,14 +789,9 @@ where
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
     // A large folder seen for the first time: take only its newest part.
     if known.is_empty() && mailbox.exists > FIRST_SYNC_WINDOW && store.floor_uid(mailbox_id)? <= 1 {
-        let first: Vec<_> = s
-            .fetch((mailbox.exists - FIRST_SYNC_WINDOW + 1).to_string(), "(UID)")
-            .await?
-            .try_collect()
-            .await?;
-        if let Some(uid) = first.iter().find_map(|f| f.uid) {
-            scope.write(store, || store.set_floor_uid(mailbox_id, uid))?;
-        }
+        let position = mailbox.exists - FIRST_SYNC_WINDOW + 1;
+        let uid = uid_at_position(s, position).await?;
+        scope.write(store, || store.set_floor_uid(mailbox_id, uid))?;
     }
     let floor = store.floor_uid(mailbox_id)?;
 
@@ -707,14 +800,9 @@ where
         let start = max_uid.saturating_add(1).max(floor);
         // Fetch just the new UIDs first so large first syncs stream headers in
         // bounded chunks instead of buffering 1,000+ headers in memory at once.
-        let arrived: Vec<_> = s
-            .uid_fetch(format!("{start}:*"), "(UID)")
-            .await?
-            .try_collect()
-            .await?;
-        fresh = arrived
-            .iter()
-            .filter_map(|f| f.uid)
+        let arrived = fetch_index(s, format!("UID FETCH {start}:* (UID)")).await?;
+        fresh = arrived.positions.into_iter()
+            .map(|(_, uid)| uid)
             .filter(|&uid| uid > max_uid && uid >= floor)
             .collect();
         fresh.sort_unstable();
@@ -760,133 +848,59 @@ where
     // Messages the server has in the known range that the local copy lacks,
     // for example after a queued archive or delete was refused.
     let mut missing: Vec<u32> = Vec::new();
-    match diff_mode {
-        DiffMode::Qresync(since_modseq) => {
-            // Drain any stale unsolicited responses before requesting VANISHED.
-            while s.unsolicited_responses.try_recv().is_ok() {}
-            let fetches: Vec<_> = s
-                .uid_fetch(
-                    format!("{floor}:{max_uid}"),
-                    format!("(UID FLAGS) (CHANGEDSINCE {since_modseq} VANISHED)"),
-                )
-                .await?
-                .try_collect()
-                .await?;
-            let mut vanished_ranges: Vec<std::ops::RangeInclusive<u32>> = Vec::new();
-            while let Ok(unsol) = s.unsolicited_responses.try_recv() {
-                if let UnsolicitedResponse::Other(resp) = unsol {
-                    if let Response::Vanished { uids, .. } = resp.parsed() {
-                        vanished_ranges.extend(uids.iter().cloned());
-                    }
-                }
-            }
-            let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
-            let vanished = expand_vanished_in(&vanished_ranges, &local_flags);
-            let vanished_set: std::collections::HashSet<u32> = vanished.iter().copied().collect();
-            scope.write(store, || {
-                for uid in &vanished {
-                    store.remove_message(mailbox_id, *uid)?;
-                    report.removed += 1;
-                }
-                for f in &fetches {
-                    if let Some(uid) = f.uid {
-                        if vanished_set.contains(&uid) {
-                            continue;
-                        }
-                        let (s_seen, s_flagged) = flags_of(f);
-                        if let Some(&(seen, flagged)) = local_flags.get(&uid) {
-                            if s_seen != seen || s_flagged != flagged {
-                                store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
-                                report.flags_changed += 1;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+    if max_uid >= floor && max_uid > 0 {
+        let modifier = match diff_mode {
+            DiffMode::Qresync(since) => format!(" (CHANGEDSINCE {since} VANISHED)"),
+            DiffMode::ChangedSince(since) => format!(" (CHANGEDSINCE {since})"),
+            DiffMode::FullScan => String::new(),
+        };
+        let full = matches!(diff_mode, DiffMode::FullScan);
+        let index = fetch_index(s, format!("UID FETCH {floor}:{max_uid} (UID FLAGS){modifier}")).await?;
+        if index.positions.iter().any(|(_, uid)| !index.flags.contains_key(uid)) {
+            return Err(incomplete_fetch());
         }
-        DiffMode::ChangedSince(since_modseq) => {
-            let fetches: Vec<_> = s
-                .uid_fetch(
-                    format!("{floor}:{max_uid}"),
-                    format!("(UID FLAGS) (CHANGEDSINCE {since_modseq})"),
-                )
-                .await?
-                .try_collect()
-                .await?;
-            let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
-            scope.write(store, || {
-                for f in &fetches {
-                    if let Some(uid) = f.uid {
-                        let (s_seen, s_flagged) = flags_of(f);
-                        if let Some(&(seen, flagged)) = local_flags.get(&uid) {
-                            if s_seen != seen || s_flagged != flagged {
-                                store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
-                                report.flags_changed += 1;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        DiffMode::FullScan if max_uid >= floor && max_uid > 0 => {
-            let fetches: Vec<_> = s
-                .uid_fetch(format!("{floor}:{max_uid}"), "(UID FLAGS)")
-                .await?
-                .try_collect()
-                .await?;
-            let mut server: HashMap<u32, (bool, bool)> = HashMap::new();
-            for f in &fetches {
-                if let Some(uid) = f.uid {
-                    server.insert(uid, flags_of(f));
-                }
-            }
-            let have: std::collections::HashSet<u32> = known.iter().map(|k| k.0).collect();
-            missing = server.keys().copied().filter(|u| !have.contains(u)).collect();
+        let local: HashMap<_, _> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
+        let vanished = expand_vanished_in(&index.vanished, &local);
+        if full {
+            missing = index.flags.keys().copied()
+                .filter(|u| (floor..=max_uid).contains(u) && !local.contains_key(u))
+                .collect();
             missing.sort_unstable();
-            scope.write(store, || {
-                for (uid, seen, flagged) in known {
-                    match server.get(&uid) {
-                        None => {
-                            store.remove_message(mailbox_id, uid)?;
-                            report.removed += 1;
-                        }
-                        Some(&(s_seen, s_flagged)) if s_seen != seen || s_flagged != flagged => {
-                            store.set_flags(mailbox_id, uid, s_seen, s_flagged)?;
-                            report.flags_changed += 1;
-                        }
-                        _ => {}
+        }
+        scope.write(store, || {
+            for (uid, old_flags) in local {
+                if vanished.binary_search(&uid).is_ok() || (full && !index.flags.contains_key(&uid)) {
+                    store.remove_message(mailbox_id, uid)?;
+                    report.removed += 1;
+                } else if let Some(&flags) = index.flags.get(&uid) {
+                    if flags != old_flags {
+                        store.set_flags(mailbox_id, uid, flags.0, flags.1)?;
+                        report.flags_changed += 1;
                     }
                 }
-                Ok(())
-            })?;
-        }
-        DiffMode::FullScan => {}
+            }
+            Ok(())
+        })?;
     }
 
     // 3. Download headers for newly arrived and missing messages in 200-UID chunks.
     let mut new_uids: Vec<(u32, u32)> = Vec::new();
-    let mut sets: Vec<String> = Vec::new();
-    for chunk in fresh.chunks(200) {
-        sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
-    }
-    for chunk in missing.chunks(200) {
-        sets.push(chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
-    }
-    for set in sets {
+    for chunk in fresh.chunks(200).chain(missing.chunks(200)) {
+        let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
         let fetches: Vec<_> = s
             .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
             .await?
             .try_collect()
             .await?;
+        // These batches have explicit UID sets. Require a payload for each
+        // requested UID and ignore unrelated, unsolicited flag updates.
+        let headers: HashMap<_, _> = fetches.iter()
+            .filter(|f| f.header().is_some())
+            .filter_map(|f| Some((f.uid?, f)))
+            .collect();
         scope.write(store, || {
-            for f in &fetches {
-                let Some(uid) = f.uid else { continue };
-                // "n:*" always includes the newest message, even when it is older than n.
-                if (uid <= max_uid && !missing.contains(&uid)) || uid < floor {
-                    continue;
-                }
+            for &uid in chunk {
+                let f = headers.get(&uid).ok_or_else(incomplete_fetch)?;
                 let p = parse_header_fetch(f);
                 // A reply whose References were cut short still names its parent:
                 // follow the parent into the conversation it belongs to.
@@ -936,13 +950,13 @@ where
             .await?
             .try_collect()
             .await?;
+        let bodies: HashMap<_, _> = fetches.iter().filter_map(|f| Some((f.uid?, f.body()?))).collect();
         scope.write(store, || {
-            for f in &fetches {
-                if let (Some(uid), Some(raw)) = (f.uid, f.body()) {
-                    let (text, html) = parse_body(raw);
-                    store.save_body(mailbox_id, uid, &text, html.as_deref(), raw)?;
-                    report.bodies_downloaded += 1;
-                }
+            for &(uid, _) in chunk {
+                let raw = bodies.get(&uid).ok_or_else(incomplete_fetch)?;
+                let (text, html) = parse_body(raw);
+                store.save_body(mailbox_id, uid, &text, html.as_deref(), raw)?;
+                report.bodies_downloaded += 1;
             }
             Ok(())
         })?;

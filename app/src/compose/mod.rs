@@ -6,6 +6,8 @@
 
 mod format;
 mod send;
+mod reply;
+pub(crate) use reply::InlineReply;
 
 pub use send::send_quick_reply;
 
@@ -348,6 +350,44 @@ fn sender_identities(store: &hato_engine::Store, accounts: &[hato_engine::Accoun
     Ok(identities)
 }
 
+// The user may have changed Preferences while a composer or a sign-in
+// prompt was open. An account name on its own is not a stable identity.
+pub(crate) fn check_sender(
+    store: &hato_engine::Store,
+    account: &hato_engine::Account,
+    out: &Outgoing,
+) -> hato_engine::Result<()> {
+    let changed = || hato_engine::Error::Other("Sender changed. Reopen the draft and choose a From address.".into());
+    let current = store.account(&account.name)?.filter(|a| a.id == account.id).ok_or_else(changed)?;
+    let current_identities = sender_identities(store, std::slice::from_ref(&current))?;
+    let expected = out.from_addr.as_deref().or_else(|| account.smtp.as_ref().map(|s| s.from_addr.as_str()));
+    if current.smtp.is_none() || !current_identities.iter().any(|id| {
+        expected.is_some_and(|addr| id.from_addr.eq_ignore_ascii_case(addr))
+            && id.is_alias == out.from_addr.is_some()
+            && id.reply_to.trim() == out.reply_to.as_deref().unwrap_or("").trim()
+    }) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// The SMTP envelope and the iCalendar ATTENDEE must use the same identity.
+pub(crate) fn calendar_response(
+    store: &hato_engine::Store,
+    account: &hato_engine::Account,
+    message: &MessageSummary,
+    invite: &hato_engine::CalendarInvite,
+    status: hato_engine::RsvpStatus,
+) -> hato_engine::Result<Outgoing> {
+    let body = store.body_of(message)?.ok_or_else(|| hato_engine::Error::Other("Download the invitation first".into()))?;
+    let identities = sender_identities(store, std::slice::from_ref(account))?;
+    let sender = reply_identity(&identities, &message.account, &hato_engine::recipients(&body.raw))
+        .ok_or_else(|| hato_engine::Error::Other("Choose a sender before replying".into()))?;
+    let mut out = Outgoing::calendar_reply(message, invite, &sender.from_addr, &sender.from_name, status, crate::unix_now());
+    sender.apply_to(&mut out);
+    Ok(out)
+}
+
 fn reply_identity<'a>(
     ids: &'a [SenderIdentity],
     account: &str,
@@ -369,13 +409,15 @@ pub(crate) fn original_files(
 ) -> hato_engine::Result<Vec<Attachment>> {
     let missing = || hato_engine::Error::Other("Download the original attachments before continuing".into());
     let mut files = Vec::new();
-    for info in hato_engine::attachments(raw) {
-        let data = hato_engine::attachment_data(raw, info.index).ok_or_else(missing)?;
-        files.push(Attachment { name: info.name, mime: info.mime, data });
-    }
-    if files.is_empty() {
-        let account = store.account(&message.account)?.ok_or_else(missing)?;
-        for part in store.message_parts(&account, &message.folder, message.uid)? {
+    let account = store.account(&message.account)?.ok_or_else(missing)?;
+    let remote = store.message_parts(&account, &message.folder, message.uid)?;
+    if remote.is_empty() {
+        for info in hato_engine::attachments(raw) {
+            let data = hato_engine::attachment_data(raw, info.index).ok_or_else(missing)?;
+            files.push(Attachment { name: info.name, mime: info.mime, data });
+        }
+    } else {
+        for part in remote {
             let data = store.cached_part_data(&account, &message.folder, message.uid, &part.section)?
                 .ok_or_else(missing)?;
             files.push(Attachment { name: part.name, mime: part.mime, data });
@@ -612,20 +654,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         }
         pick_account(account_name);
     };
-    let my_address = |name: &str| -> String {
-        identities
-            .iter()
-            .find(|id| id.account.name == name && !id.is_alias)
-            .map(|id| id.from_addr.clone())
-            .unwrap_or_default()
-    };
-    let my_all_addresses = |name: &str| -> Vec<String> {
-        identities
-            .iter()
-            .filter(|id| id.account.name == name && !id.from_addr.is_empty())
-            .map(|id| id.from_addr.clone())
-            .collect()
-    };
     let attached: Rc<RefCell<Vec<Attachment>>> = Rc::new(RefCell::new(Vec::new()));
     let draft_id = Rc::new(Cell::new(0i64));
     let outbox_id = Rc::new(Cell::new(0i64));
@@ -664,22 +692,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 signature_block(ui, &m.account),
                 quoted(m, &body.text)
             );
-            let sent_to = hato_engine::recipients(&body.raw);
-            let out = if matches!(start, Start::ReplyAll(_)) {
-                Outgoing::reply_all(m, &sent_to, &my_address(&m.account), "")
-                    .exclude_addresses(&my_all_addresses(&m.account))
-            } else {
-                Outgoing::reply_to(m, "")
-            };
-            let out = out.in_conversation(&body.raw);
+            let sent = ui.is_sent_folder(&m.account, &m.folder);
+            let (out, sender) = reply::plan(m, &body.raw, sent, matches!(start, Start::ReplyAll(_)), &identities);
             to.set_text(&out.to.join(", "));
             cc.set_text(&out.cc.join(", "));
             subject.set_text(&out.subject);
             references = out.references;
             in_reply_to = out.in_reply_to;
-            // If the message was sent to one of our aliases, reply from that alias automatically.
-            let sender = reply_identity(&identities, &m.account, &sent_to);
-            pick_identity(&m.account, sender.map(|id| id.from_addr.as_str()));
+            if let Some(sender) = sender {
+                pick_identity(&m.account, Some(&sender.from_addr));
+            } else {
+                require_sender();
+            }
             text.buffer().set_text(&quote);
             if prefill.is_empty() {
                 cursor_at_top = true;
@@ -765,6 +789,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let original_sender = match &start {
         Start::Draft(d, _) => (d.account.clone(), d.from_addr.clone()),
         Start::Outbox(item) => (item.account.clone(), item.message.from_addr.clone()),
+        Start::Reply(m) | Start::ReplyWithText(m, _) | Start::ReplyAll(m) => (m.account.clone(), Some(m.from_addr.clone())),
         _ => (String::new(), None),
     };
     let update_from_dot = {
@@ -1263,7 +1288,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 cc: cc.text().to_string(),
                 bcc: bcc.text().to_string(),
                 remote_id: None,
-                origin_id: origin.clone(),
+                origin_id: origin.clone().filter(|_| identities.get(from.selected() as usize)
+                    .is_none_or(|id| id.account.name == original_sender.0)),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
                 html: buffer_to_html(&b, &format_tags, &link_marks.borrow()),
@@ -1308,6 +1334,16 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             out
         })
     };
+    let save = {
+        let ui = ui.clone();
+        Rc::new(move |d: &Draft, files: &[Attachment], now| {
+            let account = ui.store.account(&d.account)?;
+            if !accounts.iter().any(|a| account.as_ref().is_some_and(|current| a.id == current.id)) {
+                return Err(hato_engine::Error::Other("Account changed. Choose another From address.".into()));
+            }
+            ui.store.save_draft_with_attachments(d, files, now)
+        })
+    };
     let initial = snapshot();
     let last_saved = Rc::new(RefCell::new((initial.clone(), file_revision.get())));
     let finished = Rc::new(Cell::new(false));
@@ -1332,6 +1368,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let file_revision = file_revision.clone();
         let finished = finished.clone();
         let draft_status = draft_status.clone();
+        let save = save.clone();
         let initial_body = initial.body.clone();
         let initial_html = initial.html.clone();
         glib::timeout_add_seconds_local(30, move || {
@@ -1357,7 +1394,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if has_content && changed {
                 let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
                 let files = attached.borrow().clone();
-                if let Ok(id) = ui.store.save_draft_with_attachments(&now, &files, unix) {
+                if let Ok(id) = save(&now, &files, unix) {
                     let was_new = draft_id.get() == 0;
                     ui.editing_drafts.borrow_mut().insert(id);
                     draft_id.set(id);
@@ -1393,6 +1430,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let file_revision = file_revision.clone();
         let toasts = toasts.clone();
         let from = from.clone();
+        let identities = identities.clone();
         window.connect_close_request(move |window| {
             let release_editor = || {
                 ui.editing_drafts.borrow_mut().remove(&draft_id.get());
@@ -1434,11 +1472,16 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let out = build_outgoing();
                 let toasts = toasts.clone();
                 let from = from.clone();
+                let identities = identities.clone();
                 dialog.connect_response(None, move |_, response| {
                     match response {
                         "update" => {
-                            if from.selected() >= unavailable {
+                            let Some(id) = identities.get(from.selected() as usize) else {
                                 toasts.add_toast(adw::Toast::new("Choose a From address first"));
+                                return;
+                            };
+                            if let Err(e) = check_sender(&ui.store, &id.account, &out) {
+                                toasts.add_toast(adw::Toast::new(&e.to_string()));
                                 return;
                             }
                             let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
@@ -1497,12 +1540,13 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let finished = finished.clone();
             let window2 = window.clone();
             let files = attached.borrow().clone();
+            let save = save.clone();
             let toasts = toasts.clone();
             dialog.connect_response(None, move |_, response| {
                 match response {
                     "save" => {
                         let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
-                        match ui.store.save_draft_with_attachments(&now, &files, unix) {
+                        match save(&now, &files, unix) {
                             Ok(_) => ui.toast("Saved to Drafts"),
                             Err(e) => {
                                 toasts.add_toast(adw::Toast::new(&format!("Draft not saved: {e}")));
@@ -1683,6 +1727,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         note("Sample mail cannot be scheduled");
                         return;
                     }
+                    if let Err(e) = check_sender(&ui.store, &account, &out) {
+                        note(&e.to_string());
+                        return;
+                    }
                     let as_draft = snapshot();
                     let editing = (outbox_id.get() != 0).then_some(outbox_id.get());
                     match ui.store.queue_composed(&as_draft, &out, editing, crate::unix_now(), Some(ts), false) {
@@ -1726,6 +1774,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 return;
             }
 
+            if let Err(e) = check_sender(&ui.store, &account, &out) {
+                note(&e.to_string());
+                return;
+            }
             let ui2 = ui.clone();
             let window = window.clone();
             let toasts = toasts.clone();
@@ -1806,5 +1858,29 @@ mod identity_tests {
         assert!(reply_identity(&ids, "personal", &recipients).unwrap().is_alias);
         assert!(!reply_identity(&ids, "work", &recipients).unwrap().is_alias);
         assert!(reply_identity(&ids, "removed", &recipients).is_none());
+    }
+
+    #[test]
+    fn invitation_response_uses_the_addressed_alias_and_queues_only_once() {
+        let store = Store::open_in_memory().unwrap();
+        store.fill_with_demo_mail(1_800_000_000).unwrap();
+        let inbox = store.account("iCloud").unwrap().unwrap();
+        let m = store.message(&inbox, 4).unwrap().unwrap();
+        let body = store.body_of(&m).unwrap().unwrap();
+        let alias = hato_engine::recipients(&body.raw).to.into_iter().next().unwrap();
+        let account = store.set_smtp(&m.account, "127.0.0.1", 25, hato_engine::SmtpSecurity::PlainLocalOnly,
+            "primary@example.test", "Me").unwrap();
+        store.add_alias(&m.account, &alias, "Club", "").unwrap();
+        let invite = hato_engine::calendar_invite(&body.raw).unwrap();
+        let response = calendar_response(&store, &account, &m, &invite, hato_engine::RsvpStatus::Accepted).unwrap();
+        assert_eq!(response.from_addr.as_deref(), Some(alias.as_str()));
+        let ics = String::from_utf8_lossy(&response.attachments[0].data);
+        assert!(ics.contains(&alias) && !ics.contains("primary@example.test"));
+        assert!(response.in_reply_to.is_some());
+        store.queue_rsvp(&account, &response, 10).unwrap();
+        assert!(store.queue_rsvp(&account, &response, 11).is_err());
+        assert_eq!(store.outbox_count().unwrap(), 1);
+        store.remove_alias(&m.account, &alias).unwrap();
+        assert!(check_sender(&store, &account, &response).is_err());
     }
 }

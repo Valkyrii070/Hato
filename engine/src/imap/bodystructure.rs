@@ -2,6 +2,7 @@
 //! decoding, inline image (`cid:`) resolution, and HTML-to-plain conversion.
 
 use super::{Session, UidScope, BODY_DOWNLOAD_MAX_BYTES};
+use crate::calendar::{is_calendar_part, small_calendar, MAX_CALENDAR_SECTION};
 use crate::error::{Error, Result};
 use crate::store::{Account, MessageBody, RemoteAttachment, Role, Store};
 use async_imap::imap_proto::{
@@ -29,12 +30,14 @@ pub(super) fn flags_of(f: &async_imap::types::Fetch) -> (bool, bool) {
     (seen, flagged)
 }
 
+// Older syncs could save the change counter after an incomplete FETCH.
+// Reconcile those caches once before trusting the incremental shortcut.
 pub(super) fn format_seen_state(modseq: u64, exists: u32, uid_next: u32, uid_validity: Option<u32>, floor: u32) -> String {
-    format!("{modseq}/{exists}/{uid_next}/{}/{floor}", uid_validity.unwrap_or(0))
+    format!("v2:{modseq}/{exists}/{uid_next}/{}/{floor}", uid_validity.unwrap_or(0))
 }
 
 pub(super) fn parse_seen_state(s: &str) -> Option<(u64, u32, u32, u32, u32)> {
-    let mut parts = s.split('/');
+    let mut parts = s.strip_prefix("v2:")?.split('/');
     let modseq: u64 = parts.next()?.parse().ok()?;
     let exists: u32 = parts.next()?.parse().ok()?;
     let uid_next: u32 = parts.next()?.parse().ok()?;
@@ -119,8 +122,8 @@ where
     scope.select(store, s, folder).await?;
 
     // For large non-Draft messages, inspect BODYSTRUCTURE first so we can open
-    // the email immediately by fetching only text/HTML parts + headers and
-    // deferring multi-MB attachments until clicked.
+    // the email immediately by fetching headers, readable parts and a small
+    // invitation, deferring multi-MB attachments until clicked.
     let is_drafts = store
         .folder_with_role(account, Role::Drafts)?
         .map(|d| d == folder)
@@ -190,11 +193,15 @@ where
         return Ok(None);
     };
     let plan = plan_bodystructure(bs);
-    // Only use lazy fetch when there are actual attachments to defer and at
-    // least one readable text/HTML body part; otherwise download normally.
-    if plan.attachments.is_empty() || (plan.plain.is_none() && plan.html.is_none()) {
+    // A calendar may be the only body. Leave oversized calendars available
+    // for manual download rather than fetching the entire message.
+    if plan.attachments.is_empty()
+        || (plan.plain.is_none() && plan.html.is_none()
+            && !plan.attachments.iter().any(|part| is_calendar_part(&part.mime, &part.name)))
+    {
         return Ok(None);
     }
+    let calendar = small_calendar(&plan.attachments);
 
     let mut items = vec!["UID".to_string(), "BODY.PEEK[HEADER]".to_string()];
     let mut seen_sections: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::new();
@@ -207,6 +214,11 @@ where
         if seen_sections.insert(part.section.clone()) {
             items.push(format!("BODY.PEEK[{}]", format_section_nums(&part.section)));
         }
+    }
+    if let Some(part) = calendar {
+        // One extra byte distinguishes an oversized section from a complete
+        // section exactly at the limit, even if BODYSTRUCTURE understates it.
+        items.push(format!("BODY.PEEK[{}]<0.{}>", part.section, MAX_CALENDAR_SECTION + 1));
     }
     let query = format!("({})", items.join(" "));
     let fetches: Vec<_> = s
@@ -228,22 +240,29 @@ where
         Some(decode_text_part(bytes, "html", p.charset.as_deref(), &p.encoding))
     });
     if let Some(html) = html_text.as_mut() {
-        for inline in plan.inlines.iter().take(MAX_INLINE_CID_PARTS) {
-            let Some(cid) = &inline.cid else { continue };
-            let Some(raw_bytes) = fetch.section(&SectionPath::Part(inline.section.clone(), None)) else {
-                continue;
-            };
-            let decoded = decode_transfer_encoding(raw_bytes, &inline.encoding);
-            if decoded.is_empty() {
-                continue;
-            }
-            let data_uri = format!("data:{};base64,{}", inline.mime, STANDARD.encode(&decoded));
-            *html = replace_cid_uri(html, cid, &data_uri);
-        }
+        let images = plan.inlines.iter().take(MAX_INLINE_CID_PARTS).filter_map(|inline| {
+            let cid = inline.cid.as_deref()?;
+            let bytes = fetch.section(&SectionPath::Part(inline.section.clone(), None))?;
+            let decoded = decode_transfer_encoding(bytes, &inline.encoding);
+            Some((cid, inline.mime.clone(), std::borrow::Cow::Owned(decoded)))
+        });
+        *html = crate::parts::inline_images(html, images);
     }
+    let calendar_data = calendar.and_then(|part| {
+        let path = SectionPath::Part(parse_section_nums(&part.section)?, None);
+        let bytes = fetch.section(&path)?;
+        if bytes.len() != part.size as usize {
+            return None; // Never cache a truncated attachment.
+        }
+        Some((&part.section, decode_transfer_encoding(bytes, &part.encoding)))
+    });
     let text = plain_text.unwrap_or_else(|| html_text.as_deref().map(html_to_plain).unwrap_or_default());
     scope.write(store, || {
-        store.save_light_body(scope.id, uid, &text, html_text.as_deref(), &header_raw, &plan.attachments)
+        store.save_light_body(scope.id, uid, &text, html_text.as_deref(), &header_raw, &plan.attachments)?;
+        if let Some((section, data)) = &calendar_data {
+            store.save_part_data(scope.id, uid, section, data)?;
+        }
+        Ok(())
     })?;
     Ok(Some(MessageBody {
         text,
@@ -311,7 +330,10 @@ fn record_leaf(
         .map(|s| s.trim().trim_matches(|c| c == '<' || c == '>').to_string())
         .filter(|s| !s.is_empty());
 
-    let is_attachment_disp = disp_ty == "attachment";
+    // Some calendar alternatives carry both a Content-ID and an inline
+    // disposition. Keep them as downloadable files, not embedded pictures.
+    let calendar = is_calendar_part(&mime, filename.as_deref().unwrap_or_default());
+    let is_attachment_disp = disp_ty == "attachment" || calendar;
     if is_text && !is_attachment_disp && (subtype == "plain" || subtype == "html") {
         let part = BodyPartRef {
             section: section.to_vec(),
@@ -346,6 +368,15 @@ fn record_leaf(
     }
 
     let name = sanitize_attachment_name(filename.as_deref(), &mime, plan.attachments.len() + 1);
+    // The only copy of METHOD may be in Content-Type, not the .ics payload.
+    let mut mime = mime;
+    if calendar {
+        if let Some(method) = param_value(&common.ty.params, "method")
+            .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-'))
+        {
+            mime.push_str(&format!("; method={method}"));
+        }
+    }
     plan.attachments.push(RemoteAttachment {
         section: format_section_nums(section),
         name,
@@ -385,21 +416,15 @@ fn decode_header_value(raw: &str) -> String {
 }
 
 fn sanitize_attachment_name(raw: Option<&str>, mime: &str, ordinal: usize) -> String {
-    let cleaned = raw.unwrap_or("").trim();
-    let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
-    let safe: String = base
-        .chars()
-        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
-        .collect();
-    let trimmed = safe.trim().trim_start_matches('.');
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
+    if let Some(name) = raw.and_then(crate::parts::clean_attachment_name) {
+        return name;
     }
     let ext = match mime {
         "application/pdf" => ".pdf",
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
         "image/gif" => ".gif",
+        "text/calendar" | "application/ics" => ".ics",
         "text/plain" => ".txt",
         "text/csv" => ".csv",
         "message/rfc822" => ".eml",
@@ -514,25 +539,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn replace_cid_uri(html: &str, cid: &str, data_uri: &str) -> String {
-    let needle = format!("cid:{cid}");
-    let lower_html = html.to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    if !lower_html.contains(&lower_needle) {
-        return html.to_string();
-    }
-    let mut out = String::with_capacity(html.len() + data_uri.len());
-    let mut pos = 0;
-    while let Some(rel) = lower_html[pos..].find(&lower_needle) {
-        let idx = pos + rel;
-        out.push_str(&html[pos..idx]);
-        out.push_str(data_uri);
-        pos = idx + needle.len();
-    }
-    out.push_str(&html[pos..]);
-    out
 }
 
 /// Converts HTML to readable plain text for previews and search, inserting
@@ -702,7 +708,7 @@ pub(super) fn expand_vanished_in(ranges: &[std::ops::RangeInclusive<u32>], local
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_transfer_encoding, expand_vanished_in, html_to_plain, parse_section_nums, replace_cid_uri};
+    use super::{decode_transfer_encoding, expand_vanished_in, html_to_plain, parse_section_nums};
     use std::collections::HashMap;
 
     #[test]
@@ -732,7 +738,9 @@ mod tests {
     #[test]
     fn cid_replacement_is_case_insensitive() {
         let html = r#"<img src="CID:Logo@Example.Test"><img src="cid:logo@example.test">"#;
-        let out = replace_cid_uri(html, "logo@example.test", "data:image/png;base64,AA==");
+        let out = crate::parts::inline_images(
+            html, [("logo@example.test", "image/png".into(), std::borrow::Cow::Owned(vec![0]))],
+        );
         assert_eq!(
             out,
             r#"<img src="data:image/png;base64,AA=="><img src="data:image/png;base64,AA==">"#

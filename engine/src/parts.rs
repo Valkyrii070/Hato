@@ -1,7 +1,8 @@
 //! Reading the parts of a downloaded message: who it was sent to and what
 //! files are attached.
 
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::{Encoding, MessageParser, MessagePart, MimeHeaders};
+use std::borrow::Cow;
 
 /// A file attached to a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub fn attachments(raw: &[u8]) -> Vec<AttachmentInfo> {
                 index,
                 name: safe_name(part.attachment_name().unwrap_or("attachment")),
                 mime,
-                size: part.contents().len(),
+                size: file_contents(raw, part).len(),
             }
         })
         .collect()
@@ -41,26 +42,53 @@ pub fn attachments(raw: &[u8]) -> Vec<AttachmentInfo> {
 pub fn attachment_data(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let m = MessageParser::default().parse(raw)?;
     let part = m.attachments().nth(index)?;
-    Some(part.contents().to_vec())
+    Some(file_contents(raw, part).into_owned())
+}
+
+// mail-parser converts text/* to UTF-8 for display. A file download needs
+// the original bytes after transfer decoding, before character conversion.
+fn file_contents<'a>(raw: &'a [u8], part: &'a MessagePart<'_>) -> Cow<'a, [u8]> {
+    if part.is_text() {
+        if let Some(body) = raw.get(part.offset_body as usize..part.offset_end as usize) {
+            let decoded = match part.encoding {
+                Encoding::None => return Cow::Borrowed(body),
+                Encoding::Base64 => mail_parser::decoders::base64::base64_decode(body),
+                Encoding::QuotedPrintable => mail_parser::decoders::quoted_printable::quoted_printable_decode(body),
+            };
+            if let Some(data) = decoded {
+                return Cow::Owned(data);
+            }
+        }
+    }
+    Cow::Borrowed(part.contents())
 }
 
 /// A file name from a message is not to be trusted as a path: keep only the
 /// last component and drop anything that could step outside a folder.
 fn safe_name(name: &str) -> String {
+    clean_attachment_name(name).unwrap_or_else(|| "attachment".into())
+}
+
+pub(crate) fn clean_attachment_name(name: &str) -> Option<String> {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = last.chars().filter(|c| !c.is_control()).collect();
     let cleaned = cleaned.trim().trim_start_matches('.').to_string();
     if cleaned.is_empty() {
-        return "attachment".into();
+        return None;
     }
     if cleaned.len() <= 200 {
-        return cleaned;
+        return Some(cleaned);
     }
-    let mut end = 200;
+    // Keep the file type visible even when truncating a long display name.
+    let suffix = cleaned.rfind('.')
+        .map(|dot| &cleaned[dot..])
+        .filter(|ext| ext.len() <= 32)
+        .unwrap_or_default();
+    let mut end = 200 - suffix.len();
     while !cleaned.is_char_boundary(end) {
         end -= 1;
     }
-    cleaned[..end].to_string()
+    Some(format!("{}{suffix}", &cleaned[..end]))
 }
 
 /// The addresses a message was sent to.
@@ -71,7 +99,7 @@ pub struct Recipients {
 }
 
 pub fn recipients(raw: &[u8]) -> Recipients {
-    let Some(m) = MessageParser::default().parse(raw) else { return Recipients::default() };
+    let Some(m) = MessageParser::default().parse_headers(raw) else { return Recipients::default() };
     let list = |a: Option<&mail_parser::Address<'_>>| -> Vec<String> {
         a.map(|a| {
             a.iter()
@@ -139,23 +167,29 @@ fn is_cid_delim(b: u8) -> bool {
 /// place, so they show without fetching anything. `html` is the message's
 /// HTML part as stored.
 pub fn html_with_inline_images(raw: &[u8], html: &str) -> String {
-    use base64::Engine;
     let Some(m) = MessageParser::default().parse(raw) else { return html.to_string() };
-    let mut by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut budget: usize = 12 * 1024 * 1024;
-    for part in m.parts.iter() {
-        let Some(id) = part.content_id() else { continue };
-        let id = id.trim().trim_matches(|c| c == '<' || c == '>');
-        if id.is_empty() {
-            continue;
-        }
-        let kind = part
-            .content_type()
-            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
-            .unwrap_or_default();
-        let data = part.contents();
-        // Safe raster pictures only, and not without limit.
-        if !is_safe_raster_image(&kind) || data.len() > budget {
+    inline_images(html, m.parts.iter().filter_map(|part| {
+        let kind = part.content_type()?;
+        Some((
+            part.content_id()?,
+            format!("{}/{}", kind.ctype(), kind.subtype()?),
+            Cow::Borrowed(part.contents()),
+        ))
+    }))
+}
+
+/// Both whole-message and deferred IMAP reads use the same MIME allowlist,
+/// ID matching and size limits. Repeated references also cost output space.
+pub(crate) fn inline_images<'a>(
+    html: &str,
+    images: impl IntoIterator<Item = (&'a str, String, Cow<'a, [u8]>)>,
+) -> String {
+    use base64::Engine;
+    let mut by_id = std::collections::HashMap::new();
+    let mut budget = 12 * 1024 * 1024;
+    for (id, kind, data) in images {
+        let id = id.trim().trim_matches(['<', '>']);
+        if id.is_empty() || data.is_empty() || !is_safe_raster_image(&kind) || data.len() > budget {
             continue;
         }
         budget -= data.len();
@@ -164,8 +198,9 @@ pub fn html_with_inline_images(raw: &[u8], html: &str) -> String {
             kind.to_ascii_lowercase(),
             base64::engine::general_purpose::STANDARD.encode(data)
         );
-        by_id.insert(id.to_string(), uri);
+        by_id.insert(id.to_ascii_lowercase(), uri);
     }
+    let mut remaining = 16 * 1024 * 1024;
     if by_id.is_empty() {
         return html.to_string();
     }
@@ -180,12 +215,16 @@ pub fn html_with_inline_images(raw: &[u8], html: &str) -> String {
                 end += 1;
             }
             let raw_id = &html[start..end];
-            let decoded = percent_decode(raw_id);
-            if let Some(uri) = by_id.get(raw_id).or_else(|| by_id.get(&decoded)) {
+            let key = raw_id.to_ascii_lowercase();
+            let uri = by_id.get(&key).or_else(|| by_id.get(&percent_decode(raw_id).to_ascii_lowercase()));
+            if let Some(uri) = uri.filter(|uri| uri.len() <= remaining) {
+                remaining -= uri.len();
                 out.push_str(uri);
-                i = end;
-                continue;
+            } else {
+                out.push_str(&html[i..end]);
             }
+            i = end;
+            continue;
         }
         let ch = html[i..].chars().next().unwrap();
         out.push(ch);

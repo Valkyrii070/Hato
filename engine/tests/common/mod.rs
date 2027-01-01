@@ -67,6 +67,8 @@ pub struct Server {
     /// Reject writes or targeted deletions despite advertising the command.
     pub refuse_uid_store: bool,
     pub refuse_uid_expunge: bool,
+    /// Return only one matching FETCH row and then a tagged NO in INBOX.
+    pub partial_uid_fetch: Option<&'static str>,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
     /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
@@ -540,6 +542,8 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let mut it = rest.splitn(4, ' ');
             let set = it.nth(2).unwrap_or("");
             let items = it.next().unwrap_or("").to_uppercase();
+            let partial = selected == "INBOX"
+                && s.partial_uid_fetch.is_some_and(|prefix| items.starts_with(prefix));
             if items.contains("CHANGEDSINCE") {
                 s.changedsince_fetches += 1;
             }
@@ -617,8 +621,12 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                     out.extend(&m.raw);
                 }
                 out.extend(b")\r\n");
+                if partial {
+                    break;
+                }
             }
-            out.extend(format!("{tag} OK fetch done\r\n").bytes());
+            let status = if partial { "NO incomplete fetch" } else { "OK fetch done" };
+            out.extend(format!("{tag} {status}\r\n").bytes());
         } else if upper.starts_with("UID STORE") && state.lock().unwrap().refuse_uid_store {
             out.extend(format!("{tag} NO flags read-only\r\n").bytes());
         } else if upper.starts_with("UID STORE") {
@@ -764,6 +772,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         refuse_message_id_search: false,
         refuse_uid_store: false,
         refuse_uid_expunge: false,
+        partial_uid_fetch: None,
         changedsince_fetches: 0,
         qresync_fetches: 0,
         status_calls: 0,

@@ -10,6 +10,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 impl Ui {
+    fn account_is_current(&self, account: &Account) -> bool {
+        self.store.account(&account.name).ok().flatten().is_some_and(|a| a.id == account.id)
+    }
+
+    /// An IDLE notification may arrive while another folder is synchronizing.
+    /// Coalesce those notifications and check again after updating the UI.
+    pub(crate) fn finish_sync(self: &Rc<Self>) {
+        self.syncing.set(false);
+        if self.sync_requested.replace(false) {
+            let ui = self.clone();
+            gtk::glib::idle_add_local_once(move || ui.sync_with(false));
+        }
+    }
+
     // ----- signing in -----
 
     /// Calls `then` with what the account signs in with: a token from GNOME
@@ -22,7 +36,11 @@ impl Ui {
         over: Option<gtk::Widget>,
         then: impl FnOnce(Option<String>) + 'static,
     ) {
-        let then: Box<dyn FnOnce(Option<String>)> = Box::new(then);
+        let ui = self.clone();
+        let requested = account.clone();
+        let then: Box<dyn FnOnce(Option<String>)> = Box::new(move |secret| {
+            then(secret.filter(|_| ui.account_is_current(&requested)));
+        });
         if account.goa {
             let (host, user, oauth) = (account.host.clone(), account.username.clone(), account.oauth);
             let ui = self.clone();
@@ -40,7 +58,8 @@ impl Ui {
             );
             return;
         }
-        if let Some(p) = self.passwords.borrow().get(&account.name).cloned() {
+        let cached = self.passwords.borrow().get(&account.name).cloned();
+        if let Some(p) = cached {
             then(Some(p));
             return;
         }
@@ -56,13 +75,14 @@ impl Ui {
         };
         if self.settings.borrow().keyring && !self.rejected.borrow().contains(&for_keyring.name) {
             let ui = self.clone();
-            let name = for_keyring.name.clone();
+            let requested = for_keyring.clone();
             let a = for_keyring;
             worker::run_plain(
                 move |rt| rt.block_on(secrets::lookup(&a)),
                 move |result| match result.and_then(|r| r) {
+                    _ if !ui.account_is_current(&requested) => then(None),
                     Ok(Some(p)) => {
-                        ui.passwords.borrow_mut().insert(name, p.clone());
+                        ui.passwords.borrow_mut().insert(requested.name.clone(), p.clone());
                         then(Some(p));
                     }
                     _ => ask(then),
@@ -120,7 +140,7 @@ impl Ui {
         dialog.connect_response(None, move |_, response| {
             let Some(then) = then.borrow_mut().take() else { return };
             let password = entry.text().to_string();
-            if response != "connect" || password.is_empty() {
+            if response != "connect" || password.is_empty() || !ui.account_is_current(&account) {
                 then(None);
                 return;
             }
@@ -137,7 +157,7 @@ impl Ui {
     /// Persists a password to the desktop keyring only after the server has
     /// accepted it, so a mistyped password never overwrites a saved one.
     pub(crate) fn save_verified_secret(self: &Rc<Self>, account: &Account, secret: &str) {
-        if !self.settings.borrow().keyring || account.goa {
+        if !self.settings.borrow().keyring || account.goa || !self.account_is_current(account) {
             return;
         }
         let (a, p) = (account.clone(), secret.to_string());
@@ -156,7 +176,7 @@ impl Ui {
     /// again next time instead of retrying bad credentials.
     pub(crate) fn mark_sign_in_rejected(&self, account: &Account) {
         hato_engine::close_pooled_sessions(account);
-        if !account.goa {
+        if !account.goa && self.account_is_current(account) {
             self.passwords.borrow_mut().remove(&account.name);
             self.rejected.borrow_mut().insert(account.name.clone());
         }
@@ -205,6 +225,9 @@ impl Ui {
             return;
         };
         if self.syncing.get() {
+            if !interactive {
+                self.sync_requested.set(true);
+            }
             return;
         }
         let mut accounts = self.store.accounts().unwrap_or_default();
@@ -228,7 +251,7 @@ impl Ui {
             Vec::new(),
             Box::new(move |signed_in| {
                 if signed_in.is_empty() {
-                    ui.syncing.set(false);
+                    ui.finish_sync();
                     return;
                 }
                 ui.sync_button.set_sensitive(false);
@@ -276,7 +299,7 @@ impl Ui {
                             .collect::<Vec<_>>()
                     },
                     move |results| {
-                        ui2.syncing.set(false);
+                        ui2.finish_sync();
                         ui2.sync_button.set_sensitive(true);
                         let mut new = 0;
                         let mut undone = 0;
@@ -286,6 +309,9 @@ impl Ui {
                         match results {
                             Ok(results) => {
                                 for (account, secret, out, r) in results {
+                                    if !ui2.account_is_current(&account) {
+                                        continue;
+                                    }
                                     let smtp_rejected = out.as_ref().is_ok_and(|o| o.sign_in_failed);
                                     if smtp_rejected {
                                         ui2.mark_sign_in_rejected(&account);
@@ -395,7 +421,7 @@ impl Ui {
         let ui = self.clone();
         self.credential(&account.clone(), true, None, move |secret| {
             let Some(secret) = secret else {
-                ui.syncing.set(false);
+                ui.finish_sync();
                 return;
             };
             ui.sync_button.set_sensitive(false);
@@ -423,7 +449,7 @@ impl Ui {
                     Ok::<_, (bool, String)>(warnings)
                 },
                 move |result| {
-                    ui2.syncing.set(false);
+                    ui2.finish_sync();
                     ui2.sync_button.set_sensitive(true);
                     match result {
                         Ok(Ok(warnings)) => {
@@ -511,7 +537,7 @@ impl Ui {
             Vec::new(),
             Box::new(move |signed_in| {
                 if signed_in.is_empty() {
-                    ui.syncing.set(false);
+                    ui.finish_sync();
                     return;
                 }
                 ui.sync_button.set_sensitive(false);
@@ -544,7 +570,7 @@ impl Ui {
                         (added, problem, verified, rejected)
                     },
                     move |result| {
-                        ui2.syncing.set(false);
+                        ui2.finish_sync();
                         ui2.sync_button.set_sensitive(true);
                         ui2.older_button.set_sensitive(true);
                         ui2.older_button.set_label("Load Older Mail");

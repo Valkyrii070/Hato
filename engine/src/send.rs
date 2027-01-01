@@ -216,12 +216,15 @@ pub struct SendReport {
 }
 
 fn mailbox(addr: &str, name: &str) -> Result<Mailbox> {
-    let address = addr
-        .trim()
-        .parse()
-        .map_err(|_| Error::Other(format!("\"{addr}\" is not a valid email address")))?;
-    let name = name.trim();
-    Ok(Mailbox::new(if name.is_empty() { None } else { Some(name.to_string()) }, address))
+    let invalid = || Error::Other(format!("\"{addr}\" is not a valid email address"));
+    if addr.contains(['\r', '\n']) {
+        return Err(invalid());
+    }
+    let mut mailbox: Mailbox = addr.trim().parse().map_err(|_| invalid())?;
+    if !name.trim().is_empty() {
+        mailbox.name = Some(name.trim().into());
+    }
+    Ok(mailbox)
 }
 
 /// Sends a message, then saves a copy in the Sent folder.
@@ -249,7 +252,8 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
         .filter(|s| !s.is_empty())
         .unwrap_or(&smtp.from_name);
 
-    let domain = effective_from_addr.rsplit('@').next().unwrap_or("localhost");
+    let sender = mailbox(effective_from_addr, effective_from_name)?;
+    let domain = sender.email.domain();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -257,7 +261,7 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     let message_id = format!("{nanos:x}.{:x}@{domain}", std::process::id());
 
     let mut b = Message::builder()
-        .from(mailbox(effective_from_addr, effective_from_name)?)
+        .from(sender)
         .subject(out.subject.clone())
         .message_id(Some(format!("<{message_id}>")));
     if let Some(reply_to) = out.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -432,7 +436,7 @@ async fn flush_queue(
         // A claim covers SMTP and the subsequent IMAP copy. Expiry permits
         // manual recovery only. It does not trigger a second automatic send.
         let until = now + 2 * crate::imap::time_limit().as_secs() as i64 + 300;
-        let Some(item) = store.claim_outgoing(id, &account.name, now, until, manual)? else {
+        let Some(item) = store.claim_outgoing(id, account, now, until, manual)? else {
             report.waiting += 1;
             continue;
         };

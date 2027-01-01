@@ -1,7 +1,7 @@
 //! Inline Calendar Invitation cards (`text/calendar` / `.ics`), RFC 6047 RSVP
 //! replies, and Kotori / system calendar launching.
 
-use crate::{msg_key, plain, unix_now, who, worker, Ui};
+use crate::{compose, plain, quick_key, unix_now, who, worker, Ui};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 use hato_engine::{CalendarDateTime, MessageSummary};
@@ -307,7 +307,7 @@ impl Ui {
         card.append(&top);
 
         // Status strip when cancelled, when a reply arrived, or after responding in this session.
-        let chosen = self.rsvp_states.borrow().get(&msg_key(m)).copied();
+        let chosen = self.rsvp_states.borrow().get(&quick_key(m)).copied();
         let status_info: Option<(&str, String)> = if invite.method == hato_engine::CalendarMethod::Cancel {
             Some(("window-close-symbolic", "This event has been cancelled.".to_string()))
         } else if let Some(st) = chosen {
@@ -386,6 +386,7 @@ impl Ui {
                 let ui = self.clone();
                 let msg = m.clone();
                 let inv = invite.clone();
+                btn.set_sensitive(chosen != Some(status) && !self.sending_rsvps.borrow().contains(&quick_key(m)));
                 btn.connect_clicked(move |_| ui.send_calendar_rsvp(&msg, &inv, status));
                 buttons.append(&btn);
             }
@@ -434,7 +435,7 @@ impl Ui {
         invite: &hato_engine::CalendarInvite,
         status: hato_engine::RsvpStatus,
     ) {
-        let key = msg_key(m);
+        let key = quick_key(m);
         let Some(db) = self.db.clone() else {
             self.rsvp_states.borrow_mut().insert(key, status);
             self.show_calendar_invite(m, Some(invite.clone()));
@@ -445,69 +446,81 @@ impl Ui {
             self.toast("Account not found");
             return;
         };
-        let Some(smtp) = account.smtp.as_ref() else {
+        if account.smtp.is_none() {
             self.toast("Sending is not set up for this account yet");
             return;
+        }
+        let out = match compose::calendar_response(&self.store, &account, m, invite, status) {
+            Ok(out) if !out.to.is_empty() => out,
+            Ok(_) => {
+                self.toast("Could not determine who to send the RSVP to");
+                return;
+            }
+            Err(e) => {
+                self.toast(&plain(&e));
+                return;
+            }
         };
-        let out = hato_engine::Outgoing::calendar_reply(
-            m,
-            invite,
-            &smtp.from_addr,
-            &smtp.from_name,
-            status,
-            unix_now(),
-        );
-        if out.to.is_empty() {
-            self.toast("Could not determine who to send the RSVP to");
+        if !self.sending_rsvps.borrow_mut().insert(key.clone()) {
             return;
         }
         let ui = self.clone();
         let m = m.clone();
         let invite = invite.clone();
-        let acct = account.clone();
-        self.credential(&account, true, None, move |secret| {
-            let Some(password) = secret else { return };
+        self.credential(&account.clone(), true, None, move |secret| {
+            let Some(password) = secret else {
+                ui.sending_rsvps.borrow_mut().remove(&key);
+                return;
+            };
+            // Queue first. A dropped SMTP acknowledgement must not leave
+            // the user guessing whether another click will send a duplicate.
+            let queued = compose::check_sender(&ui.store, &account, &out)
+                .and_then(|_| ui.store.queue_rsvp(&account, &out, unix_now()));
+            let id = match queued {
+                Ok(id) => id,
+                Err(e) => {
+                    ui.sending_rsvps.borrow_mut().remove(&key);
+                    ui.toast(&plain(&e));
+                    return;
+                }
+            };
             let ui2 = ui.clone();
-            let acct_name = acct.name.clone();
-            let m2 = m.clone();
-            let inv2 = invite.clone();
-            let now = unix_now();
+            let acct = account.clone();
+            let secret = password.clone();
             worker::run(
                 db,
-                move |store, rt| match rt.block_on(hato_engine::send_message(&acct, &password, &out)) {
-                    Ok(_) => Ok(false),
-                    Err(hato_engine::Error::Connect(_)) => {
-                        store
-                            .queue_outgoing(&acct.name, &out, now)
-                            .map_err(|e| e.to_string())?;
-                        Ok(true)
-                    }
-                    Err(e) => Err(plain(&e)),
-                },
-                move |res| match res.and_then(|r| r) {
-                    Ok(queued) => {
-                        ui2.rsvp_states.borrow_mut().insert(key, status);
-                        let still_open = ui2
-                            .current
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|c| msg_key(c) == msg_key(&m2));
-                        if still_open {
-                            ui2.show_calendar_invite(&m2, Some(inv2));
+                move |store, rt| rt.block_on(hato_engine::flush_outbox_item(store, &acct, &secret, id))
+                    .map_err(|e| plain(&e)),
+                move |res| {
+                    ui2.sending_rsvps.borrow_mut().remove(&key);
+                    match res.and_then(|r| r) {
+                        Ok(r) if r.sent > 0 => {
+                            ui2.save_verified_secret(&account, &password);
+                            ui2.rsvp_states.borrow_mut().insert(key.clone(), status);
+                            if r.copy_failed > 0 {
+                                ui2.toast("Response sent, but a Sent copy could not be saved");
+                            } else {
+                                ui2.toast(&format!("{} — reply sent", status.label()));
+                            }
                         }
-                        if queued {
-                            ui2.update_titles();
-                            ui2.toast(&format!("Offline — {} saved to Outbox for {acct_name}", status.label()));
-                        } else {
-                            ui2.toast(&format!("{} — reply sent", status.label()));
+                        Ok(r) if r.sign_in_failed => {
+                            ui2.mark_sign_in_rejected(&account);
+                            ui2.toast("Sign in again to send the invitation response in your Outbox");
                         }
+                        Ok(r) if r.waiting > 0 && r.refused == 0 => {
+                            ui2.toast("Invitation response queued in the Outbox");
+                        }
+                        Ok(_) => ui2.toast("Check your Outbox and Sent before responding again"),
+                        Err(why) => ui2.toast(&format!("Check the Outbox before retrying. {why}")),
                     }
-                    Err(why) => ui2.toast(&why),
+                    if ui2.current.borrow().as_ref().is_some_and(|c| quick_key(c) == key) {
+                        ui2.show_calendar_invite(&m, Some(invite));
+                    }
+                    ui2.rebuild_nav();
                 },
             );
         });
     }
-
 }
 
 #[cfg(test)]

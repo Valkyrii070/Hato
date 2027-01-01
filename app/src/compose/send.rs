@@ -31,6 +31,7 @@ pub(super) fn submit(
     draft: &Draft,
     editing: Option<i64>,
 ) -> hato_engine::Result<()> {
+    super::check_sender(&ui.store, &account, out)?;
     let delay = ui.settings.borrow().undo_send_seconds;
     let id = ui.store.queue_composed(draft, out, editing, crate::unix_now(), None, delay > 0)?;
     if delay == 0 {
@@ -141,14 +142,23 @@ pub fn send_quick_reply(ui: &Rc<Ui>, original: &MessageSummary, reply_text: &str
             return;
         }
     };
-    let recipients = hato_engine::recipients(&body.raw);
-    let Some(sender) = super::reply_identity(&identities, &account.name, &recipients) else {
+    let sent = ui.is_sent_folder(&original.account, &original.folder);
+    let (mut out, sender) = super::reply::plan(original, &body.raw, sent, false, &identities);
+    let Some(sender) = sender else {
         ui.toast("Open the full reply to choose a sender");
         return;
     };
+    if !ui.quick_message.borrow().as_ref().is_some_and(|reply| {
+        reply.account_id == account.id && reply.key == crate::quick_key(original)
+            && reply.draft.to == out.to.join(", ")
+            && reply.draft.from_addr.as_deref() == Some(sender.from_addr.as_str())
+    }) {
+        ui.toast("Reply addresses changed. Open the full reply to review them");
+        return;
+    }
     let sig = signature_block(ui, &account.name);
     let quote = quoted(original, &body.text);
-    let mut out = Outgoing::reply_to(original, &format!("{reply_text}{sig}{quote}")).in_conversation(&body.raw);
+    out.body = format!("{reply_text}{sig}{quote}");
     sender.apply_to(&mut out);
     if out.to.first().is_none_or(|addr| addr.trim().is_empty()) {
         ui.toast("Could not determine a reply address");

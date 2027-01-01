@@ -34,6 +34,6 @@ pub use parts::{
 };
 pub use send::{flush_outbox, flush_outbox_due, flush_outbox_item, send_message, Attachment, OutboxReport, Outgoing, SendReport};
 pub use store::{
-    Account, Action, Alias, Contact, Conversation, Draft, Folder, MessageBody, MessageSummary, OutboxItem,
+    Account, Action, Alias, Contact, Conversation, Draft, Folder, MessageBody, MessageSummary, OutboxItem, Pending,
     RemoteAttachment, Role, Security, Smtp, SmtpSecurity, Store, Vip,
 };

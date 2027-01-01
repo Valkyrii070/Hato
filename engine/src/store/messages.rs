@@ -552,10 +552,17 @@ impl Store {
 
     /// The saved body of the message a summary stands for.
     pub fn body_of(&self, m: &MessageSummary) -> Result<Option<MessageBody>> {
-        match self.account(&m.account)? {
-            Some(account) => self.body_in(&account, &m.folder, m.uid),
-            None => Ok(None),
-        }
+        // The reader may still hold an older summary after a mailbox
+        // reset. Check its identity and load the body in the same statement.
+        Ok(self.conn.query_row(
+            "SELECT m.body_text, m.body_html, m.raw FROM message m
+             JOIN mailbox b ON m.mailbox_id=b.id JOIN account a ON b.account_id=a.id
+             WHERE a.name=?1 AND b.name=?2 AND m.uid=?3 AND m.raw IS NOT NULL
+               AND m.message_id IS ?4 AND m.from_addr=?5 AND m.date=?6
+               AND m.subject=?7 AND m.size=?8",
+            params![m.account, m.folder, m.uid, m.message_id, m.from_addr, m.date, m.subject, m.size],
+            stored_body,
+        ).optional()?)
     }
 
     /// The saved copy of a message body in any folder.
@@ -569,15 +576,16 @@ impl Store {
                 "SELECT body_text, body_html, raw FROM message
                  WHERE mailbox_id=?1 AND uid=?2 AND raw IS NOT NULL",
                 params![mailbox_id, uid],
-                |r| {
-                    Ok(MessageBody {
-                        text: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                        html: r.get(1)?,
-                        raw: r.get(2)?,
-                    })
-                },
+                stored_body,
             )
             .optional()?)
     }
 }
 
+fn stored_body(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageBody> {
+    Ok(MessageBody {
+        text: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        html: r.get(1)?,
+        raw: r.get(2)?,
+    })
+}

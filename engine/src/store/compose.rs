@@ -129,3 +129,38 @@ impl Store {
         })
     }
 }
+
+impl Store {
+    /// A response waiting offline, in flight or held for review already
+    /// represents this invitation. A second click must not send a duplicate.
+    pub fn queue_rsvp(&self, account: &super::Account, out: &Outgoing, now: i64) -> Result<i64> {
+        self.in_transaction(|| {
+            self.check_account(account)?;
+            if let Some(parent) = out.in_reply_to.as_deref().filter(|s| !s.is_empty()) {
+                let pending: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outbox o JOIN outbox_file f ON f.outbox_id=o.id
+                     WHERE o.account=?1 AND o.in_reply_to=?2 AND f.mime LIKE 'text/calendar%method=REPLY%')",
+                    params![account.name, parent], |r| r.get(0),
+                )?;
+                if pending {
+                    return Err(Error::Other("A response is already in the Outbox. Review it there first.".into()));
+                }
+            }
+            self.queue_outgoing(&account.name, out, now)
+        })
+    }
+
+    /// Save all unsent inline replies on close, or leave the entire set in
+    /// the running app for another attempt. Never adopt a replacement account.
+    pub fn save_inline_replies(&self, replies: &[(i64, Draft)], now: i64) -> Result<()> {
+        self.in_transaction(|| {
+            for (id, draft) in replies {
+                if draft.id != 0 || self.account(&draft.account)?.is_none_or(|a| a.id != *id) {
+                    return Err(Error::Other("The original account is unavailable.".into()));
+                }
+                self.save_draft(draft, now)?;
+            }
+            Ok(())
+        })
+    }
+}

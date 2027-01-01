@@ -1,6 +1,6 @@
 //! Offline action queue, undo stash, mailbox sync state, and lightweight counts.
 
-use super::{Account, Action, Pending, Store};
+use super::{Account, Action, MessageSummary, Pending, Store};
 use crate::error::{Error, Result};
 use rusqlite::{params, OptionalExtension};
 
@@ -27,12 +27,52 @@ impl Store {
         // Older stores assigned ids and tokens separately. Advance past both
         // while the queue transaction holds the write lock, even on clock skew.
         let last = self.conn.query_row(
-            "SELECT COALESCE(MAX(id),0), COALESCE(MAX(token),0) FROM pending",
+            "SELECT COALESCE((SELECT MAX(id) FROM pending),0), COALESCE((SELECT MAX(token) FROM pending),0)",
             [],
             |r| Ok(r.get::<_, i64>(0)?.max(r.get(1)?)),
         )?;
         LAST.fetch_max(now.max(last), std::sync::atomic::Ordering::Relaxed);
         Ok(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// A desktop selection can outlive a refresh or a mailbox reset. Check
+    /// the displayed messages inside the write transaction, then commit the
+    /// entire selection or none. Never hold this transaction during IMAP.
+    pub fn queue_batch(&self, edits: &[(&MessageSummary, Pending)]) -> Result<Vec<i64>> {
+        self.in_transaction(|| {
+            let mut tickets = Vec::with_capacity(edits.len());
+            let changed = || Error::Other("The mailbox changed. Select the messages again.".into());
+            for (m, edit) in edits {
+                let account = self.account(&m.account)?.ok_or_else(changed)?;
+                let current = self.message_in(&account, &m.folder, m.uid)?.ok_or_else(changed)?;
+                if current.message_id != m.message_id || current.from_addr != m.from_addr
+                    || current.date != m.date || current.subject != m.subject || current.size != m.size
+                {
+                    return Err(changed());
+                }
+                let uid = match edit {
+                    Pending::Act(Action::SetSeen { uid, .. } | Action::SetFlagged { uid, .. }
+                        | Action::Delete { uid } | Action::Archive { uid } | Action::Junk { uid })
+                    | Pending::Move { uid, .. } => *uid,
+                };
+                if uid != m.uid {
+                    return Err(changed());
+                }
+                tickets.push(match edit {
+                    Pending::Act(action) => self.queue_in(&account, &m.folder, *action)?,
+                    Pending::Move { to, .. } => self.queue_move(&account, &m.folder, uid, to)?,
+                });
+            }
+            Ok(tickets)
+        })
+    }
+
+    // Read one row, not the entire folder for each item of a bulk action.
+    fn local_flags(&self, mailbox_id: i64, uid: u32) -> Result<Option<(bool, bool)>> {
+        Ok(self.conn.query_row(
+            "SELECT seen, flagged FROM message WHERE mailbox_id=?1 AND uid=?2",
+            params![mailbox_id, uid], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
     }
 
     /// Like `queue`, for a message in any folder.
@@ -46,7 +86,7 @@ impl Store {
                 | Action::Junk { uid }
                 | Action::Delete { uid } => uid,
             };
-            let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
+            let Some((seen, flagged)) = self.local_flags(mailbox_id, uid)? else {
                 return Err(Error::Other(format!(
                     "message {uid} is not in {}",
                     if folder == "INBOX" { "the inbox" } else { folder }
@@ -60,9 +100,15 @@ impl Store {
                 Action::Delete { .. } => ("delete", true, true),
             };
             let ticket = self.new_ticket()?;
+            let previous = match kind {
+                "seen" => Some(seen),
+                "flagged" => Some(flagged),
+                _ => None,
+            };
             self.conn.execute(
-                "INSERT INTO pending(account_id, kind, uid, value, mailbox, token, id) VALUES (?1,?2,?3,?4,?5,?6,?6)",
-                params![account.id, kind, uid, value, folder, ticket],
+                "INSERT INTO pending(account_id, kind, uid, value, mailbox, token, id, previous_value)
+                 VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
+                params![account.id, kind, uid, value, folder, ticket, previous],
             )?;
             if remove {
                 self.stash(ticket, mailbox_id, uid)?;
@@ -84,7 +130,7 @@ impl Store {
         }
         self.in_transaction(|| {
             let mailbox_id = self.mailbox_id(account.id, folder)?;
-            if !self.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
+            if self.local_flags(mailbox_id, uid)?.is_none() {
                 return Err(Error::Other(format!(
                     "message {uid} is not in {}",
                     if folder == "INBOX" { "the inbox" } else { folder }
@@ -133,7 +179,7 @@ impl Store {
     pub fn undo(&self, tickets: &[i64]) -> Result<u32> {
         self.in_transaction(|| {
             let mut st = self.conn.prepare(
-                "SELECT p.id, p.kind, p.uid, p.value, b.id FROM pending p
+                "SELECT p.id, p.kind, p.uid, COALESCE(p.previous_value, NOT p.value), b.id FROM pending p
                  JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
                  WHERE p.token=?1",
             )?;
@@ -147,14 +193,14 @@ impl Store {
             }
             drop(st);
             let mut undone = 0;
-            for (id, kind, uid, value, mailbox_id) in rows {
+            for (id, kind, uid, previous, mailbox_id) in rows {
                 match kind.as_str() {
                     "seen" | "flagged" => {
-                        if let Some((_, seen, flagged)) = self.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) {
+                        if let Some((seen, flagged)) = self.local_flags(mailbox_id, uid)? {
                             if kind == "seen" {
-                                self.set_flags(mailbox_id, uid, !value, flagged)?;
+                                self.set_flags(mailbox_id, uid, previous, flagged)?;
                             } else {
-                                self.set_flags(mailbox_id, uid, seen, !value)?;
+                                self.set_flags(mailbox_id, uid, seen, previous)?;
                             }
                         }
                     }

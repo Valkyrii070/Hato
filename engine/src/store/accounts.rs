@@ -19,6 +19,9 @@ impl Store {
         username: &str,
         security: Security,
     ) -> Result<Account> {
+        if name.trim().is_empty() {
+            return Err(Error::Other("Choose an account name.".into()));
+        }
         if security == Security::PlainLocalOnly && !is_loopback(host) {
             return Err(Error::Other(
                 "an unencrypted connection is only allowed to a server on this computer".into(),
@@ -30,19 +33,63 @@ impl Store {
             Security::PlainLocalOnly => "plain-local",
         };
         self.in_transaction(|| {
-            self.conn.execute(
-                "INSERT INTO account(name, host, port, username, security) VALUES (?1,?2,?3,?4,?5)",
-                params![name, host, port, username, sec],
+            // Offline stores may contain unowned mail. Never silently give a
+            // new account those drafts, scheduled sends or deletion requests.
+            if self.has_unsent_mail(name)? || self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM draft_gone WHERE account=?1)", [name], |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Other("Local mail already uses this name. Choose a different account name.".into()));
+            }
+            // Do not reuse the rowid of a removed account. A background task
+            // may still hold a snapshot with the same name and old credentials.
+            let account_id: i64 = self.conn.query_row(
+                "UPDATE account_sequence SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM account), 0))+1
+                 WHERE singleton=1 RETURNING last_id",
+                [], |r| r.get(0),
             )?;
-            let account_id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "INSERT INTO account(id, name, host, port, username, security) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![account_id, name, host, port, username, sec],
+            )?;
             self.conn.execute(
                 "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, 'INBOX')",
                 params![account_id],
             )?;
-            Ok(())
-        })?;
-        self.account(name)?
-            .ok_or_else(|| Error::Other("account was not saved".into()))
+            self.account(name)?.ok_or_else(|| Error::Other("account was not saved".into()))
+        })
+    }
+
+    /// Local drafts and queued mail are removed along with the account.
+    pub fn has_unsent_mail(&self, account_name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM draft WHERE account=?1) OR EXISTS(SELECT 1 FROM outbox WHERE account=?1)",
+            [account_name], |r| r.get(0),
+        )?)
+    }
+
+    /// A standalone local store can hold drafts before its first account.
+    /// Once configured, stale composers cannot recreate a removed mailbox.
+    pub(super) fn check_mail_owner(&self, name: &str) -> Result<()> {
+        let valid: bool = self.conn.query_row(
+            "SELECT last_id=0 OR EXISTS(SELECT 1 FROM account WHERE name=?1) FROM account_sequence WHERE singleton=1",
+            [name], |r| r.get(0),
+        )?;
+        if !valid {
+            return Err(Error::Other("This account is no longer available. Choose another sender.".into()));
+        }
+        Ok(())
+    }
+
+    /// Bind a background operation to one account lifetime. Use inside the
+    /// same transaction as the reads/writes keyed by account name.
+    pub(crate) fn check_account(&self, account: &Account) -> Result<()> {
+        if !self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account WHERE id=?1 AND name=?2)",
+            params![account.id, account.name], |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Other("This account was removed or replaced.".into()));
+        }
+        Ok(())
     }
 
     pub fn account(&self, name: &str) -> Result<Option<Account>> {
@@ -116,7 +163,24 @@ impl Store {
         let Some(account) = self.account(account_name)? else {
             return Err(Error::Other(format!("no account called \"{account_name}\"")));
         };
+        self.remove_account_checked(&account, true)
+    }
+
+    /// Recheck the exact account and what the confirmation covered in the
+    /// transaction that deletes it. A dialog can outlive an account or a save.
+    pub fn remove_account_checked(&self, account: &Account, allow_unsent: bool) -> Result<()> {
+        let account_name = &account.name;
         self.in_transaction(|| {
+            self.check_account(account)?;
+            if !allow_unsent && self.has_unsent_mail(account_name)? {
+                return Err(Error::Other("New unsent mail is present. Review it before removing this account.".into()));
+            }
+            if self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE account=?1 AND claim_until>unixepoch())",
+                [account_name], |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Other("Delivery is in progress. Wait before removing this account.".into()));
+            }
             self.conn.execute(
                 "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id IN (SELECT id FROM mailbox WHERE account_id=?1))",
                 params![account.id],

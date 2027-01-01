@@ -465,21 +465,11 @@ pub async fn load_older(store: &Store, account: &Account, password: &str, folder
     }
     with_session!(account, password, |s, qresync| {
         scope.select(store, &mut s, folder).await?;
-        // Where the oldest loaded message sits in the folder.
-        let at: Vec<_> = s.uid_fetch(format!("{floor}:*"), "(UID)").await?.try_collect().await?;
-        let Some(position) = at.iter().map(|f| f.message).min() else { return Ok(0) };
-        if position <= 1 {
+        let Some(new_floor) = sync::older_floor(&mut s, floor, count).await? else {
             scope.write(store, || store.set_floor_uid(mailbox_id, 1))?;
             return Ok(0);
-        }
-        let from = position.saturating_sub(count).max(1);
-        let older: Vec<_> = s
-            .fetch(format!("{from}:{}", position - 1), "(UID)")
-            .await?
-            .try_collect()
-            .await?;
-        let Some(new_floor) = older.iter().filter_map(|f| f.uid).min() else { return Ok(0) };
-        scope.write(store, || store.set_floor_uid(mailbox_id, if from == 1 { 1 } else { new_floor }))?;
+        };
+        scope.write(store, || store.set_floor_uid(mailbox_id, new_floor))?;
         // The sync fills in everything between the new floor and the old.
         Ok(sync_mailbox(store, account, &mut s, folder, qresync).await?.added)
     })

@@ -173,7 +173,7 @@ pub struct OutboxItem {
 
 /// A change queued for the server, with the folder it applies to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Pending {
+pub enum Pending {
     Act(Action),
     Move { uid: u32, to: String },
 }
@@ -296,6 +296,11 @@ CREATE TABLE IF NOT EXISTS account (
   username TEXT NOT NULL,
   security TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS account_sequence (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  last_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO account_sequence(singleton,last_id) SELECT 1,COALESCE(MAX(id),0) FROM account;
 CREATE TABLE IF NOT EXISTS mailbox (
   id INTEGER PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
@@ -570,6 +575,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("pending", "mailbox", "TEXT NOT NULL DEFAULT 'INBOX'"),
         ("pending", "target", "TEXT"),
         ("pending", "token", "INTEGER"),
+        ("pending", "previous_value", "INTEGER"),
     ] {
         let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols: Vec<String> = st
@@ -592,6 +598,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "UPDATE message SET thread_key = COALESCE(message_id, 'uid:' || mailbox_id || ':' || uid)
          WHERE thread_key IS NULL;
+         CREATE INDEX IF NOT EXISTS pending_by_token ON pending(token);
          CREATE INDEX IF NOT EXISTS message_by_thread ON message(mailbox_id, thread_key);",
     )?;
     // Version 2 keys message_fts.rowid to message.rowid for O(log N) updates/deletes.

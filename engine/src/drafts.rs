@@ -120,11 +120,8 @@ fn sanitize_header_atom(text: &str) -> String {
 /// email addresses themselves (which RFC 2047 forbids).
 fn header_addresses(text: &str) -> String {
     let cleaned = text.replace(['\r', '\n'], " ");
-    if cleaned.is_ascii() {
-        return cleaned;
-    }
-    cleaned
-        .split(',')
+    parts::split_addresses(&cleaned)
+        .into_iter()
         .map(|entry| {
             let entry = entry.trim();
             if entry.is_ascii() {
@@ -132,18 +129,18 @@ fn header_addresses(text: &str) -> String {
             }
             if let (Some(lt), Some(gt)) = (entry.rfind('<'), entry.rfind('>')) {
                 if lt < gt {
-                    let display = entry[..lt].trim().trim_matches('"');
-                    let addr = entry[lt..=gt].trim();
-                    if addr.is_ascii() {
-                        return if display.is_empty() {
-                            addr.to_string()
-                        } else {
-                            format!("{} {addr}", header_text(display))
-                        };
+                    let display = entry[..lt].trim();
+                    let addr = &entry[lt..=gt];
+                    if display.is_ascii() {
+                        return entry.to_string();
                     }
+                    let name = header_text(display.trim_matches('"'));
+                    return format!("{name} {addr}");
                 }
             }
-            header_text(entry)
+            // An internationalized mailbox must remain a UTF-8 addr-spec.
+            // Encoding the whole entry makes it parse as a name with no address.
+            if entry.contains('@') { entry.to_string() } else { header_text(entry) }
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -164,6 +161,9 @@ fn quoted_param(value: &str) -> String {
 /// Sanitizes a MIME type (`type/subtype`) so headers cannot be corrupted.
 fn safe_mime(mime: &str) -> String {
     let cleaned: String = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '+' | '.'))
@@ -205,7 +205,11 @@ pub(crate) fn draft_raw(
         if s.from_name.is_empty() {
             head.push_str(&format!("From: {from_addr}\r\n"));
         } else {
-            head.push_str(&format!("From: {} <{from_addr}>\r\n", header_text(&s.from_name)));
+            let mut name = header_text(&s.from_name);
+            if s.from_name.is_ascii() && name.contains([',', ';', '<', '>', '@', ':', '"', '\\', '(', ')']) {
+                name = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+            }
+            head.push_str(&format!("From: {name} <{from_addr}>\r\n"));
         }
     }
     if !draft.to.trim().is_empty() {

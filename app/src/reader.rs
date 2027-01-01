@@ -7,7 +7,7 @@ use crate::list::folder_label;
 use crate::{clock, compose, format_schedule_time, human_size, long_date, schedule_presets, unix_now, who, Ui, APP_ID};
 use adw::prelude::*;
 use gtk::{gio, glib, pango};
-use hato_engine::{Action, MessageBody, MessageSummary, Role, UnsubscribeInfo};
+use hato_engine::{Action, MessageBody, MessageSummary, Pending, Role, UnsubscribeInfo};
 use std::cell::Cell;
 use std::rc::Rc;
 use webkit::prelude::*;
@@ -183,53 +183,33 @@ impl Ui {
             .set(self.settings.borrow().remote_images || trusted_sender);
 
         let body = self.body_of(&m);
-        // Show the same Reply-To override used by Outgoing::in_conversation.
-        // A downloaded body may re-render this card while the user types.
-        let target = body.as_ref().and_then(|b| hato_engine::reply_address(&b.raw));
-        let address = target.as_deref().unwrap_or(&m.from_addr);
-        let display = target.as_deref().unwrap_or_else(|| who(&m));
-        self.quick_reply.set_placeholder_text(Some(&format!("Reply to {display}…")));
-        self.quick_recipient.set_label(&format!("Reply to {address}"));
-        self.quick_recipient.set_tooltip_text(Some(address));
-        self.quick_reply.update_property(&[gtk::accessible::Property::Label(&format!("Reply to {address}"))]);
-        let key = crate::quick_key(&m);
-        if self.quick_message.borrow().as_ref() != Some(&key) {
-            let mut drafts = self.quick_drafts.borrow_mut();
-            let text = self.quick_reply.text();
-            if let Some(previous) = self.quick_message.replace(Some(key.clone())) {
-                if !text.is_empty() {
-                    drafts.insert(previous, text.to_string());
-                }
-            }
-            self.quick_reply.set_text(&drafts.remove(&key).unwrap_or_default());
-        }
+        self.show_reply_target(&m, body.as_ref());
         let unsub = body.as_ref().and_then(|b| hato_engine::unsubscribe_info(&b.raw));
         self.show_unsubscribe_bar(&m, unsub);
         let remind_at = self.store.reminder_for(&m.account, &m.folder, m.uid).ok().flatten();
         self.show_reminder_bar(&m, remind_at);
 
-        let invite = body.as_ref().and_then(|b| hato_engine::calendar_invite(&b.raw));
-        let has_invite = invite.is_some();
-        self.show_calendar_invite(&m, invite);
-
+        // Deferred mail carries headers in raw. Do not interpret those
+        // headers as an empty attachment when actual sections are available.
+        let account = self.store.account(&m.account).ok().flatten();
+        let mut remote_parts = account.as_ref().filter(|_| body.is_some())
+            .and_then(|a| self.store.message_parts(a, &m.folder, m.uid).ok()).unwrap_or_default();
+        let mut infos = Vec::new();
+        let mut invite = None;
         self.files.remove_all();
-        let infos: Vec<_> = body
-            .as_ref()
-            .map(|b| hato_engine::attachments(&b.raw))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|info| !has_invite || !is_calendar_attachment(info))
-            .collect();
-        let remote_parts = if infos.is_empty() && !has_invite {
-            self.store
-                .account(&m.account)
-                .ok()
-                .flatten()
-                .and_then(|acct| self.store.message_parts(&acct, &m.folder, m.uid).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        if remote_parts.is_empty() {
+            if let Some(body) = &body {
+                invite = hato_engine::calendar_invite(&body.raw);
+                infos = hato_engine::attachments(&body.raw).into_iter()
+                    .filter(|info| invite.is_none() || !is_calendar_attachment(info)).collect();
+            }
+        } else if let Some((section, card)) = account.as_ref().and_then(|a|
+            hato_engine::calendar::cached_calendar_invite(&self.store, a, &m.folder, m.uid, &remote_parts)
+        ) {
+            remote_parts.retain(|part| part.section != section);
+            invite = Some(card);
+        }
+        self.show_calendar_invite(&m, invite);
         let total_files = infos.len() + remote_parts.len();
         self.files.set_visible(total_files > 0);
         for info in infos {
@@ -588,14 +568,12 @@ impl Ui {
 
     // ----- acting on mail -----
 
-    /// Does an action on a message: locally now, on the server at the next sync.
-    /// Returns the ticket Undo needs, when the action was queued.
-    pub(crate) fn act_on(&self, m: &MessageSummary, action: Action) -> Option<i64> {
-        let account = self.store.account(&m.account).ok().flatten()?;
-        match self.store.queue_in(&account, &m.folder, action) {
-            Ok(ticket) => Some(ticket),
+    /// Only change the visible selection after the whole operation commits.
+    pub(crate) fn queue_selection(&self, changes: &[(&MessageSummary, Pending)]) -> Option<Vec<i64>> {
+        match self.store.queue_batch(changes) {
+            Ok(tickets) => Some(tickets),
             Err(e) => {
-                eprintln!("hato: {e}");
+                self.toast(&format!("Could not save changes. {e}"));
                 None
             }
         }
@@ -618,11 +596,10 @@ impl Ui {
             thread = vec![m.clone()];
         }
         thread.sort_by_key(|t| t.date);
-        let unread: Vec<MessageSummary> = thread.iter().filter(|t| !t.seen).cloned().collect();
-        if !unread.is_empty() {
-            for t in &unread {
-                ui.act_on(t, Action::SetSeen { uid: t.uid, seen: true });
-            }
+        let unread: Vec<_> = thread.iter().filter(|t| !t.seen)
+            .map(|t| (t, Pending::Act(Action::SetSeen { uid: t.uid, seen: true }))).collect();
+        let marked = !unread.is_empty() && ui.queue_selection(&unread).is_some();
+        if marked {
             for t in &mut thread {
                 t.seen = true;
             }
@@ -634,7 +611,7 @@ impl Ui {
         *ui.thread.borrow_mut() = thread;
         ui.show_current();
         ui.split.set_show_content(true);
-        if !unread.is_empty() {
+        if marked {
             // Rebuild the list once GTK has finished handling the click:
             // removing the clicked row from inside its own signal is unsafe.
             let ui = ui.clone();
@@ -644,6 +621,10 @@ impl Ui {
 
     /// Archives or deletes the open conversation, then opens the next one.
     pub(crate) fn remove_current(self: &Rc<Self>, archive: bool) {
+        self.remove_checked(archive, None);
+    }
+
+    fn remove_checked(self: &Rc<Self>, archive: bool, confirmed: Option<&[MessageSummary]>) {
         if self.current.borrow().is_none() {
             return;
         }
@@ -662,7 +643,11 @@ impl Ui {
             self.toast("This is already in the Archive");
             return;
         }
-        if already.as_deref() == Some(base.as_str()) && !self.confirmed_forever.replace(false) {
+        if confirmed.is_some_and(|messages| messages != here) {
+            self.toast("The conversation changed. Review it before deleting");
+            return;
+        }
+        if already.as_deref() == Some(base.as_str()) && confirmed.is_none() {
             // In the Trash, deleting is for good: ask first.
             let ask = adw::AlertDialog::builder()
                 .heading("Delete for Good?")
@@ -676,19 +661,17 @@ impl Ui {
             let ui = self.clone();
             ask.connect_response(None, move |_, response| {
                 if response == "delete" {
-                    ui.confirmed_forever.set(true);
-                    ui.remove_current(false);
+                    ui.remove_checked(false, Some(&here));
                 }
             });
             ask.present(Some(&self.window));
             return;
         }
-        let tickets: Vec<i64> = here
-            .iter()
-            .filter_map(|t| {
-                self.act_on(t, if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } })
-            })
-            .collect();
+        let changes: Vec<_> = here.iter().map(|t| {
+            let action = if archive { Action::Archive { uid: t.uid } } else { Action::Delete { uid: t.uid } };
+            (t, Pending::Act(action))
+        }).collect();
+        let Some(tickets) = self.queue_selection(&changes) else { return };
         self.offer_undo(
             if archive {
                 "Archived"
@@ -755,16 +738,12 @@ impl Ui {
     pub(crate) fn move_current(self: &Rc<Self>, to: &str) {
         let base = self.thread_base.borrow().clone();
         let here: Vec<MessageSummary> = self.thread.borrow().iter().filter(|t| t.folder == base).cloned().collect();
-        let Some(first) = here.first() else { return };
-        let Ok(Some(account)) = self.store.account(&first.account) else { return };
-        let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
-        let mut tickets = Vec::new();
-        for t in &here {
-            match self.store.queue_move(&account, &t.folder, t.uid, to) {
-                Ok(ticket) => tickets.push(ticket),
-                Err(e) => eprintln!("hato: {e}"),
-            }
+        if here.is_empty() || to == base {
+            return;
         }
+        let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        let changes: Vec<_> = here.iter().map(|t| (t, Pending::Move { uid: t.uid, to: to.into() })).collect();
+        let Some(tickets) = self.queue_selection(&changes) else { return };
         self.offer_undo("Moved", tickets);
         *self.current.borrow_mut() = None;
         self.thread.borrow_mut().clear();
@@ -805,7 +784,9 @@ impl Ui {
     pub(crate) fn toggle_flag(self: &Rc<Self>) {
         let Some(m) = self.current.borrow().clone() else { return };
         let flagged = !m.flagged;
-        self.act_on(&m, Action::SetFlagged { uid: m.uid, flagged });
+        if self.queue_selection(&[(&m, Pending::Act(Action::SetFlagged { uid: m.uid, flagged }))]).is_none() {
+            return;
+        }
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.flagged = flagged;
         }
@@ -825,9 +806,10 @@ impl Ui {
     pub(crate) fn toggle_unread(self: &Rc<Self>) {
         let Some(mut m) = self.current.borrow().clone() else { return };
         let seen = !m.seen;
-        if let Some(ticket) = self.act_on(&m, Action::SetSeen { uid: m.uid, seen }) {
-            self.offer_undo(if seen { "Marked read" } else { "Marked unread" }, vec![ticket]);
-        }
+        let Some(tickets) = self.queue_selection(&[(&m, Pending::Act(Action::SetSeen { uid: m.uid, seen }))]) else {
+            return;
+        };
+        self.offer_undo(if seen { "Marked read" } else { "Marked unread" }, tickets);
         m.seen = seen;
         if let Some(c) = self.current.borrow_mut().as_mut() {
             c.seen = seen;
@@ -893,10 +875,8 @@ impl Ui {
             return;
         }
         let index = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
-        let tickets: Vec<i64> = here
-            .iter()
-            .filter_map(|t| self.act_on(t, Action::Junk { uid: t.uid }))
-            .collect();
+        let changes: Vec<_> = here.iter().map(|t| (t, Pending::Act(Action::Junk { uid: t.uid }))).collect();
+        let Some(tickets) = self.queue_selection(&changes) else { return };
         self.offer_undo("Moved to Junk", tickets);
         *self.current.borrow_mut() = None;
         self.thread.borrow_mut().clear();

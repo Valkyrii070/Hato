@@ -1,6 +1,7 @@
 //! Parsing RFC 5545 iCalendar (`text/calendar`) invitations from messages
 //! and building RFC 6047 iTIP `METHOD:REPLY` RSVP responses.
 
+use crate::store::{Account, RemoteAttachment, Store};
 use mail_parser::{MessageParser, MimeHeaders};
 
 /// The iTIP method of a calendar invitation.
@@ -72,16 +73,24 @@ impl CalendarDateTime {
     pub fn parse(value: &str, tzid: Option<String>, force_date: bool) -> Option<Self> {
         let trimmed = value.trim();
         let bytes = trimmed.as_bytes();
-        if bytes.len() < 8 {
+        if bytes.len() < 8 || !bytes[..8].iter().all(u8::is_ascii_digit) {
             return None;
         }
         let year: i32 = trimmed.get(0..4)?.parse().ok()?;
         let month: u8 = trimmed.get(4..6)?.parse().ok()?;
         let day: u8 = trimmed.get(6..8)?.parse().ok()?;
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let last_day = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => return None,
+        };
+        if year == 0 || !(1..=last_day).contains(&day) {
             return None;
         }
-        if force_date || bytes.len() == 8 {
+        if bytes.len() == 8 {
             return Some(Self {
                 year,
                 month,
@@ -95,7 +104,12 @@ impl CalendarDateTime {
                 raw: trimmed.to_string(),
             });
         }
-        if bytes.len() < 15 || !matches!(bytes[8], b'T' | b't') {
+        if force_date
+            || !matches!(bytes.len(), 15 | 16)
+            || !matches!(bytes[8], b'T' | b't')
+            || !bytes[9..15].iter().all(u8::is_ascii_digit)
+            || (bytes.len() == 16 && !matches!(bytes[15], b'Z' | b'z'))
+        {
             return None;
         }
         let hour: u8 = trimmed.get(9..11)?.parse().ok()?;
@@ -155,6 +169,8 @@ pub struct CalendarInvite {
     pub uid: String,
     pub method: CalendarMethod,
     pub summary: String,
+    /// Original occurrence of a rescheduled event, distinct from its new start.
+    pub recurrence_id: Option<CalendarDateTime>,
     pub start: CalendarDateTime,
     pub end: Option<CalendarDateTime>,
     pub location: Option<String>,
@@ -166,6 +182,45 @@ pub struct CalendarInvite {
     pub attendee_status: Option<String>,
     /// Original `.ics` payload, ready to pass to a calendar app such as Kotori.
     pub raw_ics: String,
+}
+
+/// Keep opening an invitation independent of the size of the other files.
+pub(crate) const MAX_CALENDAR_SECTION: u32 = 128 * 1024;
+
+pub(crate) fn is_calendar_part(mime: &str, name: &str) -> bool {
+    let kind = mime.split(';').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("text/calendar")
+        || kind.eq_ignore_ascii_case("application/ics")
+        || name.to_ascii_lowercase().ends_with(".ics")
+}
+
+pub(crate) fn small_calendar(parts: &[RemoteAttachment]) -> Option<&RemoteAttachment> {
+    parts.iter().find(|part| {
+        (1..=MAX_CALENDAR_SECTION).contains(&part.size) && is_calendar_part(&part.mime, &part.name)
+    })
+}
+
+/// Looks up the first small invitation from a partially downloaded message.
+/// The returned section identifies the specific file represented by the card.
+/// No network request is made, and unrelated attachments are never read.
+pub fn cached_calendar_invite(
+    store: &Store,
+    account: &Account,
+    folder: &str,
+    uid: u32,
+    parts: &[RemoteAttachment],
+) -> Option<(String, CalendarInvite)> {
+    let part = small_calendar(parts)?;
+    let data = store.cached_part_data(account, folder, uid, &part.section).ok()??;
+    if data.len() > MAX_CALENDAR_SECTION as usize {
+        return None;
+    }
+    let method = part.mime.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("method").then(|| value.trim().trim_matches('"'))
+    });
+    let invite = parse_ics(&String::from_utf8_lossy(&data), method)?;
+    Some((part.section.clone(), invite))
 }
 
 /// Extracts the first calendar invitation (`text/calendar` or `.ics`) from a
@@ -207,6 +262,7 @@ pub fn parse_ics(ics: &str, mime_method: Option<&str>) -> Option<CalendarInvite>
 
     let mut uid = String::new();
     let mut summary = String::new();
+    let mut recurrence_id = None;
     let mut start: Option<CalendarDateTime> = None;
     let mut end: Option<CalendarDateTime> = None;
     let mut location: Option<String> = None;
@@ -267,17 +323,17 @@ pub fn parse_ics(ics: &str, mime_method: Option<&str>) -> Option<CalendarInvite>
                     sequence = Some(seq);
                 }
             }
-            "DTSTART" => {
+            "DTSTART" | "DTEND" | "RECURRENCE-ID" => {
                 let tzid = param_value(&params, "TZID");
                 let is_date = param_value(&params, "VALUE")
                     .is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
-                start = CalendarDateTime::parse(value, tzid, is_date);
-            }
-            "DTEND" => {
-                let tzid = param_value(&params, "TZID");
-                let is_date = param_value(&params, "VALUE")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
-                end = CalendarDateTime::parse(value, tzid, is_date);
+                let date = CalendarDateTime::parse(value, tzid, is_date);
+                match upper.as_str() {
+                    "DTSTART" => start = date,
+                    "DTEND" => end = date,
+                    // Do not turn an invalid occurrence into a series-wide reply.
+                    _ => recurrence_id = Some(date?),
+                }
             }
             "ORGANIZER" => {
                 if let Some(cn) = param_value(&params, "CN") {
@@ -307,6 +363,7 @@ pub fn parse_ics(ics: &str, mime_method: Option<&str>) -> Option<CalendarInvite>
         uid,
         method: method.unwrap_or(CalendarMethod::Publish),
         summary,
+        recurrence_id,
         start,
         end,
         location,
@@ -338,6 +395,9 @@ pub fn build_rsvp_ics(
         format!("DTSTAMP:{dtstamp}"),
         invite.start.to_ics_line("DTSTART"),
     ];
+    if let Some(id) = &invite.recurrence_id {
+        lines.push(id.to_ics_line("RECURRENCE-ID"));
+    }
     if let Some(end) = &invite.end {
         lines.push(end.to_ics_line("DTEND"));
     }
@@ -353,14 +413,14 @@ pub fn build_rsvp_ics(
         if let Some(org_name) = &invite.organizer_name {
             lines.push(format!(
                 "ORGANIZER;CN=\"{}\":mailto:{safe_email}",
-                sanitize_param(org_name)
+                sanitize_quoted_param(org_name)
             ));
         } else {
             lines.push(format!("ORGANIZER:mailto:{safe_email}"));
         }
     }
     let safe_att_email = sanitize_line(attendee_email);
-    let safe_att_name = sanitize_param(attendee_name);
+    let safe_att_name = sanitize_quoted_param(attendee_name);
     if safe_att_name.is_empty() {
         lines.push(format!("ATTENDEE;PARTSTAT={}:mailto:{safe_att_email}", status.partstat()));
     } else {
@@ -371,7 +431,22 @@ pub fn build_rsvp_ics(
     }
     lines.push("END:VEVENT".to_string());
     lines.push("END:VCALENDAR".to_string());
-    format!("{}\r\n", lines.join("\r\n"))
+    // RFC 5545 folds after at most 75 octets, counting the continuation
+    // space. Never split the UTF-8 representation of a character.
+    let mut out = String::new();
+    for line in lines {
+        let mut width = 0;
+        for ch in line.chars() {
+            if width + ch.len_utf8() > 75 {
+                out.push_str("\r\n ");
+                width = 1;
+            }
+            out.push(ch);
+            width += ch.len_utf8();
+        }
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// Unfolds RFC 5545 folded lines (CRLF/LF followed by a single space or tab).
@@ -447,7 +522,7 @@ fn param_value(params: &[(&str, &str)], key: &str) -> Option<String> {
 
 fn strip_mailto(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:") {
+    if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:")) {
         trimmed[7..].trim().to_string()
     } else {
         trimmed.to_string()
@@ -494,6 +569,10 @@ fn escape_ics_text(s: &str) -> String {
 
 fn sanitize_line(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect::<String>().trim().to_string()
+}
+
+fn sanitize_quoted_param(s: &str) -> String {
+    sanitize_line(s).replace('"', "")
 }
 
 fn sanitize_param(s: &str) -> String {

@@ -140,8 +140,6 @@ pub(crate) struct Ui {
     pub(crate) outbox: RefCell<Vec<OutboxItem>>,
     /// The folder the open conversation was opened from.
     pub(crate) thread_base: RefCell<String>,
-    /// Set once the user has agreed to delete from the Trash for good.
-    pub(crate) confirmed_forever: Cell<bool>,
     pub(crate) older_button: gtk::Button,
     pub(crate) server_search_button: gtk::Button,
     pub(crate) remote_results: RefCell<(String, Vec<MessageSummary>)>,
@@ -156,6 +154,7 @@ pub(crate) struct Ui {
     /// Set while lists are being rebuilt, so selection signals are ignored.
     pub(crate) busy: Cell<bool>,
     pub(crate) syncing: Cell<bool>,
+    pub(crate) sync_requested: Cell<bool>,
     /// Maximum messages loaded into the list view; grows as Load Older Mail fetches more.
     pub(crate) list_limit: Cell<u32>,
     pub(crate) last_check: Cell<i64>,
@@ -177,7 +176,8 @@ pub(crate) struct Ui {
     /// Offscreen WebViews kept alive while PrintOperations run.
     pub(crate) print_webs: RefCell<HashMap<u64, webkit::WebView>>,
     /// Session-local RSVP choices sent for calendar invitations.
-    pub(crate) rsvp_states: RefCell<HashMap<MsgKey, hato_engine::RsvpStatus>>,
+    pub(crate) rsvp_states: RefCell<HashMap<QuickKey, hato_engine::RsvpStatus>>,
+    pub(crate) sending_rsvps: RefCell<HashSet<QuickKey>>,
 
     pub(crate) nav: gtk::ListBox,
     pub(crate) nav_views: RefCell<Vec<Option<View>>>,
@@ -209,8 +209,8 @@ pub(crate) struct Ui {
     pub(crate) web: webkit::WebView,
     pub(crate) quick_reply: gtk::Entry,
     pub(crate) quick_recipient: gtk::Label,
-    pub(crate) quick_message: RefCell<Option<QuickKey>>,
-    pub(crate) quick_drafts: RefCell<HashMap<QuickKey, String>>,
+    pub(crate) quick_message: RefCell<Option<compose::InlineReply>>,
+    pub(crate) quick_drafts: RefCell<HashMap<QuickKey, compose::InlineReply>>,
     pub(crate) quick_sending: Cell<bool>,
     pub(crate) read_menu: gio::Menu,
     pub(crate) flag_button: gtk::Button,
@@ -1114,7 +1114,6 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         server_drafts: RefCell::new(Vec::new()),
         outbox: RefCell::new(Vec::new()),
         thread_base: RefCell::new(String::from("INBOX")),
-        confirmed_forever: Cell::new(false),
         older_button: older_button.clone(),
         server_search_button: server_search_button.clone(),
         remote_results: RefCell::new((String::new(), Vec::new())),
@@ -1126,6 +1125,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         thread: RefCell::new(Vec::new()),
         busy: Cell::new(false),
         syncing: Cell::new(false),
+        sync_requested: Cell::new(false),
         list_limit: Cell::new(1000),
         last_check: Cell::new(0),
         pictures_allowed: Cell::new(false),
@@ -1141,6 +1141,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         editing_outbox: RefCell::new(HashSet::new()),
         print_webs: RefCell::new(HashMap::new()),
         rsvp_states: RefCell::new(HashMap::new()),
+        sending_rsvps: RefCell::new(HashSet::new()),
         nav: nav.clone(),
         nav_views: RefCell::new(Vec::new()),
         nav_counts: RefCell::new(Vec::new()),
@@ -1319,7 +1320,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         (&bulk_delete, list::BulkAction::Delete),
     ] {
         let ui = ui.clone();
-        button.connect_clicked(move |_| ui.bulk_act(kind, false));
+        button.connect_clicked(move |_| ui.bulk_act(kind, None));
     }
     {
         let ui = ui.clone();
@@ -1524,7 +1525,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     });
     add_action("archive", |ui| {
         if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
-            ui.bulk_act(list::BulkAction::Archive, false);
+            ui.bulk_act(list::BulkAction::Archive, None);
         } else {
             ui.remove_current(true);
         }
@@ -1533,14 +1534,14 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     add_action("delete-current", |ui| ui.remove_current(false));
     add_action("delete", |ui| {
         if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
-            ui.bulk_act(list::BulkAction::Delete, false);
+            ui.bulk_act(list::BulkAction::Delete, None);
         } else {
             ui.remove_current(false);
         }
     });
     add_action("junk", |ui| {
         if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
-            ui.bulk_act(list::BulkAction::Junk, false);
+            ui.bulk_act(list::BulkAction::Junk, None);
         } else {
             ui.junk_current();
         }
@@ -1557,7 +1558,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
             drop(sel);
             ui.bulk_act(
                 if any_unread { list::BulkAction::MarkRead } else { list::BulkAction::MarkUnread },
-                false,
+                None,
             );
         } else {
             ui.toggle_unread();
@@ -1643,7 +1644,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
                 }
                 gdk::Key::a if !shift => {
                     if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
-                        ui.bulk_act(list::BulkAction::Archive, false);
+                        ui.bulk_act(list::BulkAction::Archive, None);
                     } else {
                         ui.remove_current(true);
                     }
@@ -1651,7 +1652,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
                 }
                 gdk::Key::Delete | gdk::Key::KP_Delete if !shift => {
                     if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
-                        ui.bulk_act(list::BulkAction::Delete, false);
+                        ui.bulk_act(list::BulkAction::Delete, None);
                     } else {
                         ui.remove_current(false);
                     }
@@ -1687,6 +1688,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     {
         let ui = ui.clone();
         window.connect_close_request(move |_| {
+            if !ui.confirm_quick_close() {
+                return glib::Propagation::Stop;
+            }
             ui.flush_pending_sends();
             glib::Propagation::Proceed
         });

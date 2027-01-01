@@ -335,9 +335,20 @@ pub fn open_preferences(ui: &Rc<Ui>) {
         let dialog2 = dialog.clone();
         let row2 = row.clone();
         remove.connect_clicked(move |_| {
+            let unsent = match ui.store.has_unsent_mail(&a.name) {
+                Ok(saved) => saved || ui.unsent_replies().iter().any(|r| r.account_id == a.id),
+                Err(e) => {
+                    ui.toast(&format!("Could not check unsent mail. {e}"));
+                    return;
+                }
+            };
             let ask = adw::AlertDialog::builder()
                 .heading(format!("Remove {}?", a.name))
-                .body("Its mail is removed from this computer. Nothing is deleted from the mail server.")
+                .body(if unsent {
+                    "This will discard unsent replies, local drafts and queued messages for this account, including scheduled mail. Mail already on the server will remain there."
+                } else {
+                    "Its mail is removed from this computer. Nothing is deleted from the mail server."
+                })
                 .default_response("cancel")
                 .close_response("cancel")
                 .build();
@@ -351,8 +362,14 @@ pub fn open_preferences(ui: &Rc<Ui>) {
                 if response != "remove" {
                     return;
                 }
-                match ui.store.remove_account(&a.name) {
+                match ui.store.remove_account_checked(&a, unsent) {
                     Ok(()) => {
+                        ui.quick_drafts.borrow_mut().retain(|_, r| r.account_id != a.id);
+                        if ui.quick_message.borrow().as_ref().is_some_and(|r| r.account_id == a.id) {
+                            ui.quick_reply.set_text("");
+                            ui.quick_message.take();
+                        }
+                        ui.rejected.borrow_mut().remove(&a.name);
                         ui.passwords.borrow_mut().remove(&a.name);
                         ui.unwatch(&a.name);
                         hato_engine::close_pooled_sessions(&a);
