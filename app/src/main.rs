@@ -190,6 +190,7 @@ pub(crate) struct Ui {
     pub(crate) meta: gtk::Label,
     pub(crate) msg_date: gtk::Label,
     pub(crate) invite_box: gtk::Box,
+    pub(crate) reader_bin: adw::BreakpointBin,
     pub(crate) unsubscribe_bar: gtk::Box,
     pub(crate) reminder_bar: gtk::Box,
     pub(crate) files: gtk::FlowBox,
@@ -198,6 +199,8 @@ pub(crate) struct Ui {
     pub(crate) body: gtk::Label,
     pub(crate) web: webkit::WebView,
     pub(crate) quick_reply: gtk::Entry,
+    pub(crate) quick_recipient: gtk::Label,
+    pub(crate) quick_message: RefCell<Option<MsgKey>>,
     pub(crate) read_menu: gio::Menu,
     pub(crate) flag_button: gtk::Button,
     pub(crate) actions: gtk::Box,
@@ -375,6 +378,64 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     b
 }
 
+// GTK 4.14 does not yet support CSS colour-scheme media queries. Keep the
+// custom paper colours out of dark mode and GNOME's high-contrast themes.
+fn style_mail_window(window: &impl IsA<gtk::Window>) {
+    let window = window.upcast_ref::<gtk::Window>();
+    let style = adw::StyleManager::for_display(&gtk::prelude::WidgetExt::display(window));
+    let weak_window = window.downgrade();
+    let update = move |style: &adw::StyleManager| {
+        let Some(window) = weak_window.upgrade() else { return };
+        window.remove_css_class("hato-light");
+        window.remove_css_class("hato-contrast");
+        if style.is_high_contrast() {
+            window.add_css_class("hato-contrast");
+        } else if !style.is_dark() {
+            window.add_css_class("hato-light");
+        }
+    };
+    update(&style);
+    let dark = style.connect_dark_notify(update.clone());
+    let contrast = style.connect_high_contrast_notify(update);
+    window.add_weak_ref_notify_local(move || {
+        style.disconnect(dark);
+        style.disconnect(contrast);
+    });
+}
+
+pub(crate) fn attachment_icon(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".pdf") || lower.ends_with(".doc") || lower.ends_with(".docx") || lower.ends_with(".odt") {
+        "x-office-document-symbolic"
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+    {
+        "image-x-generic-symbolic"
+    } else {
+        "mail-attachment-symbolic"
+    }
+}
+
+// Keep the active filter legible at phone widths. The other pills retain
+// both a tooltip and a spoken name even when their text is hidden.
+fn filter_pill(button: &gtk::ToggleButton, icon: &str, title: &str, tooltip: &str) {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    content.set_halign(gtk::Align::Center);
+    content.append(&gtk::Image::from_icon_name(icon));
+    let label = gtk::Label::new(Some(title));
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    content.append(&label);
+    button.set_child(Some(&content));
+    button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk::accessible::Property::Label(title)]);
+    button.bind_property("active", &label, "visible").sync_create().build();
+    button.bind_property("active", button, "hexpand").sync_create().build();
+}
+
 fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>> {
     let (store, db, settings) = if demo {
         let s = Store::open_in_memory().expect("an in-memory store opens");
@@ -411,7 +472,15 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     };
 
     // ----- sidebar -----
-    let brand = gtk::Label::builder().label("Hato").css_classes(["hato-brand"]).build();
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    // Embed the unframed dove so source builds and installed builds match.
+    let mark = gtk::Image::from_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(
+        include_bytes!("../data/hato-mark.svg"),
+    )));
+    mark.set_pixel_size(32);
+    mark.set_accessible_role(gtk::AccessibleRole::Presentation);
+    brand.append(&mark);
+    brand.append(&gtk::Label::builder().label("Hato").css_classes(["hato-brand"]).build());
     let side_header = adw::HeaderBar::builder()
         .show_title(false)
         .show_end_title_buttons(false)
@@ -436,6 +505,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     new_inner.append(&gtk::Label::new(Some("New Message")));
     let new_message = gtk::Button::builder()
         .child(&new_inner)
+        .halign(gtk::Align::Start)
         .css_classes(["hato-new", "flat"])
         .margin_start(10)
         .margin_end(10)
@@ -463,6 +533,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
 
     // ----- message list -----
     let list_title = adw::WindowTitle::new("All Inboxes", "");
+    list_title.add_css_class("hato-list-title");
     let list_header = adw::HeaderBar::builder()
         .title_widget(&list_title)
         .show_end_title_buttons(false)
@@ -507,23 +578,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .css_classes(["hato-search"])
         .build();
     let filter_all = gtk::ToggleButton::builder()
-        .label("All")
         .active(true)
         .css_classes(["hato-filter-pill"])
         .build();
     let filter_unread = gtk::ToggleButton::builder()
-        .label("Unread")
         .group(&filter_all)
         .css_classes(["hato-filter-pill"])
         .build();
     let filter_flagged = gtk::ToggleButton::builder()
-        .label("Flagged")
         .group(&filter_all)
         .css_classes(["hato-filter-pill"])
         .build();
     let filter_files = gtk::ToggleButton::builder()
-        .label("Files")
-        .tooltip_text("Messages with attachments")
         .group(&filter_all)
         .css_classes(["hato-filter-pill"])
         .build();
@@ -534,7 +600,13 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .margin_end(10)
         .margin_bottom(6)
         .build();
-    for pill in [&filter_all, &filter_unread, &filter_flagged, &filter_files] {
+    for (pill, icon, title, tooltip) in [
+        (&filter_all, "mail-read-symbolic", "All", "All messages"),
+        (&filter_unread, "mail-unread-symbolic", "Unread", "Unread messages"),
+        (&filter_flagged, "starred-symbolic", "Flagged", "Flagged messages"),
+        (&filter_files, "mail-attachment-symbolic", "Files", "Messages with attachments"),
+    ] {
+        filter_pill(pill, icon, title, tooltip);
         filter_bar.append(pill);
     }
 
@@ -702,7 +774,11 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .build();
 
     let avatar = adw::Avatar::new(38, None, true);
-    let from = gtk::Label::builder().xalign(0.0).css_classes(["hato-sender"]).build();
+    let from = gtk::Label::builder()
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .css_classes(["hato-sender"])
+        .build();
     let msg_star = gtk::Image::from_icon_name("starred-symbolic");
     msg_star.add_css_class("hato-star");
     msg_star.set_visible(false);
@@ -723,6 +799,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
     names.append(&meta);
     let msg_date = gtk::Label::builder()
         .valign(gtk::Align::Center)
+        .ellipsize(pango::EllipsizeMode::End)
         .css_classes(["hato-time"])
         .build();
     let sender_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -732,6 +809,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
 
     let files = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .css_classes(["hato-files"])
         .max_children_per_line(4)
         .column_spacing(8)
         .row_spacing(6)
@@ -851,14 +930,39 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .tooltip_text("Send Quick Reply")
         .css_classes(["suggested-action", "circular"])
         .build();
+    let quick_recipient = gtk::Label::builder()
+        .ellipsize(pango::EllipsizeMode::Middle)
+        .xalign(0.0)
+        .css_classes(["hato-reply-target"])
+        .visible(false)
+        .build();
     let quick_reply_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
+        .orientation(gtk::Orientation::Vertical)
         .css_classes(["hato-quick-reply"])
         .build();
-    quick_reply_box.append(&quick_reply);
-    quick_reply_box.append(&quick_reply_expand);
-    quick_reply_box.append(&quick_reply_send);
+    quick_reply_box.append(&quick_recipient);
+    let quick_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let reply_icon = gtk::Image::from_icon_name("mail-reply-sender-symbolic");
+    reply_icon.add_css_class("accent");
+    quick_row.append(&reply_icon);
+    quick_row.append(&quick_reply);
+    quick_row.append(&quick_reply_expand);
+    quick_row.append(&quick_reply_send);
+    quick_reply_box.append(&quick_row);
+    {
+        let target = quick_recipient.clone();
+        let container = quick_reply_box.downgrade();
+        quick_reply.connect_changed(move |entry| {
+            let Some(container) = container.upgrade() else { return };
+            let writing = !entry.text().is_empty();
+            target.set_visible(writing);
+            if writing {
+                container.add_css_class("writing");
+            } else {
+                container.remove_css_class("writing");
+            }
+        });
+    }
 
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -897,14 +1001,45 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
             .build(),
         Some("welcome"),
     );
-    stack.add_named(&adw::Clamp::builder().maximum_size(900).child(&card).build(), Some("message"));
+    stack.add_named(&adw::Clamp::builder().maximum_size(900).tightening_threshold(760).child(&card).build(), Some("message"));
     let read_view = adw::ToolbarView::builder().content(&stack).build();
     read_view.add_top_bar(&read_header);
+
+    // Use the actual reader width: a split desktop reader can be narrower
+    // than a single-pane window. Keep the same actions in the More menu.
+    let reader_bin = adw::BreakpointBin::builder()
+        .child(&read_view)
+        .width_request(320)
+        .height_request(360)
+        .build();
+    reader_bin.connect_current_breakpoint_notify(|bin| {
+        if bin.current_breakpoint().is_some() {
+            bin.add_css_class("hato-compact");
+        } else {
+            bin.remove_css_class("hato-compact");
+        }
+    });
+    let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        480.0,
+        adw::LengthUnit::Sp,
+    ));
+    for button in [&delete, &flag_button, &reply_all, &forward] {
+        compact.add_setter(button, "visible", Some(&false.to_value()));
+    }
+    let compact_menu = gio::Menu::new();
+    compact_menu.append(Some("Reply to All"), Some("win.reply-all"));
+    compact_menu.append(Some("Forward"), Some("win.forward"));
+    compact_menu.append(Some("Toggle Flag"), Some("win.toggle-flag"));
+    compact_menu.append(Some("Move to Trash"), Some("win.delete-current"));
+    compact_menu.append_section(None, &read_menu);
+    compact.add_setter(&read_more, "menu-model", Some(&compact_menu.to_value()));
+    reader_bin.add_breakpoint(compact);
 
     // ----- panes -----
     let split = adw::NavigationSplitView::builder()
         .sidebar(&adw::NavigationPage::builder().title("Mail").tag("list").child(&list_view).build())
-        .content(&adw::NavigationPage::builder().title("Message").tag("message").child(&read_view).build())
+        .content(&adw::NavigationPage::builder().title("Message").tag("message").child(&reader_bin).build())
         .min_sidebar_width(300.0)
         .max_sidebar_width(400.0)
         .sidebar_width_fraction(0.36)
@@ -935,6 +1070,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         .build();
     // Added, not set: setting the list would drop the window's own classes.
     window.add_css_class("hato");
+    style_mail_window(&window);
 
     // Narrow windows: the mailboxes slide over, then list and message take turns.
     let medium = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -1020,6 +1156,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         meta,
         msg_date,
         invite_box,
+        reader_bin,
         unsubscribe_bar,
         reminder_bar,
         files,
@@ -1028,6 +1165,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         body,
         web: web.clone(),
         quick_reply: quick_reply.clone(),
+        quick_recipient,
+        quick_message: RefCell::new(None),
         read_menu,
         flag_button: flag_button.clone(),
         actions,
@@ -1387,6 +1526,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
             ui.remove_current(true);
         }
     });
+    // A reader action always targets the displayed message, even during list selection.
+    add_action("delete-current", |ui| ui.remove_current(false));
     add_action("delete", |ui| {
         if ui.select_mode.get() && !ui.selected.borrow().is_empty() {
             ui.bulk_act(list::BulkAction::Delete, false);
@@ -1666,7 +1807,16 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_color_class, collect_gtk_args, goa};
+    use super::{account_color_class, attachment_icon, collect_gtk_args, goa};
+
+    #[test]
+    fn attachment_icon_maps_documents_images_and_other_files() {
+        assert_eq!(attachment_icon("report.PDF"), "x-office-document-symbolic");
+        assert_eq!(attachment_icon("notes.docx"), "x-office-document-symbolic");
+        assert_eq!(attachment_icon("photo.JPG"), "image-x-generic-symbolic");
+        assert_eq!(attachment_icon("screenshot.png"), "image-x-generic-symbolic");
+        assert_eq!(attachment_icon("archive.zip"), "mail-attachment-symbolic");
+    }
 
     #[test]
     fn goa_host_and_port_handles_ipv6_literals() {

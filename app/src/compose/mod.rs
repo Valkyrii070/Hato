@@ -25,6 +25,20 @@ use std::rc::Rc;
 /// Attachments above this total are refused: most mail servers refuse them too.
 const MAX_ATTACHED_BYTES: usize = 25 * 1024 * 1024;
 
+fn set_send_state(button: &gtk::Button, sending: bool) {
+    button.set_sensitive(!sending);
+    if sending {
+        button.set_label("Sending…");
+        button.update_property(&[gtk::accessible::Property::Label("Sending")]);
+    } else {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.set_halign(gtk::Align::Center);
+        content.append(&gtk::Label::new(Some("Send")));
+        content.append(&gtk::Image::from_icon_name("go-up-symbolic"));
+        button.set_child(Some(&content));
+        button.update_property(&[gtk::accessible::Property::Label("Send")]);
+    }
+}
 
 /// How a compose window starts out.
 pub enum Start {
@@ -46,6 +60,141 @@ pub enum Start {
         subject: String,
         body: String,
     },
+}
+
+// Keep the original entry as the sole source of addresses for drafts and sending.
+// Preview the same recipients the engine will use, only while not editing.
+fn recipient_field(entry: &gtk::Entry) -> gtk::Stack {
+    let field = gtk::Stack::builder().hexpand(true).hhomogeneous(false).vhomogeneous(false).build();
+    let chips = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .column_spacing(4)
+        .row_spacing(4)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let preview = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(96)
+        .child(&chips)
+        .build();
+    field.add_named(entry, Some("edit"));
+    field.add_named(&preview, Some("preview"));
+
+    // Clicking empty space in the chip preview re-opens the text entry so users
+    // can easily append another recipient without having to hit an existing chip.
+    {
+        let click = gtk::GestureClick::new();
+        let weak_entry = entry.downgrade();
+        let weak_field = field.downgrade();
+        let weak_chips = chips.downgrade();
+        click.connect_released(move |_, _, x, y| {
+            let (Some(field), Some(entry), Some(chips)) =
+                (weak_field.upgrade(), weak_entry.upgrade(), weak_chips.upgrade())
+            else {
+                return;
+            };
+            if chips.child_at_pos(x as i32, y as i32).is_none() {
+                field.set_visible_child_name("edit");
+                entry.grab_focus();
+                entry.set_position(-1);
+            }
+        });
+        chips.add_controller(click);
+    }
+
+    // Track which chip index to restore keyboard focus to after a chip is removed.
+    let focus_after: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let refresh = {
+        let field = field.downgrade();
+        let focus_after = focus_after.clone();
+        move |entry: &gtk::Entry| {
+            let Some(field) = field.upgrade() else { return };
+            let target_focus = focus_after.take();
+            chips.remove_all();
+            let addresses = hato_engine::split_addresses(&entry.text());
+            if addresses.is_empty() {
+                field.set_visible_child_name("edit");
+                if target_focus.is_some() {
+                    entry.grab_focus();
+                }
+                return;
+            }
+            let mut edit_buttons = Vec::with_capacity(addresses.len());
+            for (i, address) in addresses.iter().enumerate() {
+                let chip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                chip.add_css_class("hato-recipient");
+                chip.set_halign(gtk::Align::Start);
+                chip.set_valign(gtk::Align::Center);
+                let info = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                info.append(&adw::Avatar::new(20, Some(address), true));
+                let name = gtk::Label::builder()
+                    .label(address)
+                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                    .max_width_chars(28)
+                    .build();
+                info.append(&name);
+                let edit = gtk::Button::builder()
+                    .child(&info)
+                    .tooltip_text(format!("Edit recipients · {address}"))
+                    .css_classes(["flat"])
+                    .build();
+                let weak_entry = entry.downgrade();
+                let weak_field = field.downgrade();
+                edit.connect_clicked(move |_| {
+                    let (Some(field), Some(entry)) = (weak_field.upgrade(), weak_entry.upgrade()) else { return };
+                    field.set_visible_child_name("edit");
+                    entry.grab_focus();
+                    entry.set_position(-1);
+                });
+                let remove = gtk::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .css_classes(["flat", "circular"])
+                    .tooltip_text(format!("Remove {address}"))
+                    .build();
+                let weak_entry = entry.downgrade();
+                let focus_after = focus_after.clone();
+                remove.connect_clicked(move |_| {
+                    let Some(entry) = weak_entry.upgrade() else { return };
+                    let mut remaining = hato_engine::split_addresses(&entry.text());
+                    if i < remaining.len() {
+                        remaining.remove(i);
+                        focus_after.set(Some(i));
+                        entry.set_text(&remaining.join(", "));
+                    }
+                });
+                chip.append(&edit);
+                chip.append(&remove);
+                chips.insert(&chip, -1);
+                edit_buttons.push(edit);
+            }
+            field.set_visible_child_name("preview");
+            if let Some(idx) = target_focus {
+                if let Some(btn) = edit_buttons.get(idx.min(edit_buttons.len().saturating_sub(1))) {
+                    btn.grab_focus();
+                }
+            }
+        }
+    };
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let weak_entry = entry.downgrade();
+        let refresh = refresh.clone();
+        focus.connect_leave(move |_| {
+            if let Some(entry) = weak_entry.upgrade() {
+                refresh(&entry);
+            }
+        });
+    }
+    entry.add_controller(focus.clone());
+    entry.connect_changed(move |entry| {
+        if !focus.contains_focus() {
+            refresh(entry);
+        }
+    });
+    field
 }
 
 fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
@@ -84,7 +233,7 @@ fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
         let (ui, list, popover, found, take, filling) =
             (ui.clone(), list.clone(), popover.clone(), found.clone(), take.clone(), filling.clone());
         row.connect_changed(move |row| {
-            if filling.get() {
+            if filling.get() || !row.is_mapped() {
                 return;
             }
             let text = row.text().to_string();
@@ -118,8 +267,10 @@ fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
             if !popover.is_visible() {
                 return glib::Propagation::Proceed;
             }
+            // Tab leaves the field and previews exactly what was typed.
+            // Only an explicit click or Enter accepts a contact suggestion.
             match key {
-                gtk::gdk::Key::Tab | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
                     take(0);
                     glib::Propagation::Stop
                 }
@@ -133,6 +284,10 @@ fn suggest_addresses(ui: &Rc<Ui>, row: &gtk::Entry) {
         row.add_controller(keys);
     }
     {
+        let focus = gtk::EventControllerFocus::new();
+        let suggestions = popover.clone();
+        focus.connect_leave(move |_| suggestions.popdown());
+        row.add_controller(focus);
         let popover = popover.clone();
         row.connect_destroy(move |_| popover.unparent());
     }
@@ -208,15 +363,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
     let to = gtk::Entry::builder()
         .hexpand(true)
+        .width_chars(1)
         .placeholder_text("Recipients")
         .css_classes(["hato-flat-entry"])
         .build();
     let cc = gtk::Entry::builder()
         .hexpand(true)
+        .width_chars(1)
         .css_classes(["hato-flat-entry"])
         .build();
     let bcc = gtk::Entry::builder()
         .hexpand(true)
+        .width_chars(1)
         .css_classes(["hato-flat-entry"])
         .build();
     let subject = gtk::Entry::builder()
@@ -225,15 +383,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .css_classes(["hato-flat-entry"])
         .build();
 
-    let cc_toggle = gtk::ToggleButton::builder()
-        .label("Cc / Bcc")
-        .css_classes(["flat", "hato-dim"])
-        .valign(gtk::Align::Center)
-        .build();
-
     fn field_row(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_valign(gtk::Align::Center);
+        row.add_css_class("hato-field-row");
         row.append(
             &gtk::Label::builder()
                 .label(label)
@@ -245,17 +398,15 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         row
     }
 
-    let to_row = field_row("To", &to);
-    to_row.append(&cc_toggle);
-
-    let cc_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    cc_box.append(&field_row("Cc", &cc));
-    cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    cc_box.append(&field_row("Bcc", &bcc));
-    cc_box.set_visible(false);
+    for (entry, name) in [(&to, "To"), (&cc, "Cc"), (&bcc, "Bcc"), (&subject, "Subject")] {
+        entry.update_property(&[gtk::accessible::Property::Label(name)]);
+    }
+    from.update_property(&[gtk::accessible::Property::Label("From")]);
+    let to_row = field_row("To", &recipient_field(&to));
 
     let from_inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    from_inner.add_css_class("hato-from");
+    from_inner.set_halign(gtk::Align::Start);
     from_inner.set_valign(gtk::Align::Center);
     from_inner.append(&from_dot_holder);
     from_inner.append(&from);
@@ -268,16 +419,46 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .css_classes(["hato-compose-fields"])
         .build();
     fields.append(&to_row);
-    fields.append(&cc_box);
+    for (label, entry) in [("Cc", &cc), ("Bcc", &bcc)] {
+        let toggle = gtk::ToggleButton::builder()
+            .label(label)
+            .css_classes(["flat", "hato-cc-toggle"])
+            .valign(gtk::Align::Center)
+            .build();
+        to_row.append(&toggle);
+        let extra = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        extra.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        extra.append(&field_row(label, &recipient_field(entry)));
+        extra.set_visible(false);
+        fields.append(&extra);
+        let weak_entry = entry.downgrade();
+        toggle.connect_toggled(move |button| {
+            let active = button.is_active();
+            extra.set_visible(active);
+            if active {
+                if let Some(entry) = weak_entry.upgrade() {
+                    if entry.text().trim().is_empty() {
+                        entry.grab_focus();
+                    }
+                }
+            }
+        });
+        // Prefilled copies must be visible, and collapsing must never hide a recipient.
+        let toggle = toggle.downgrade();
+        entry.connect_changed(move |entry| {
+            let Some(toggle) = toggle.upgrade() else { return };
+            let populated = !entry.text().trim().is_empty();
+            if populated {
+                toggle.set_active(true);
+            }
+            toggle.set_sensitive(!populated);
+        });
+    }
     fields.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     fields.append(&from_row);
     fields.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     fields.append(&subject_row);
-
-    {
-        let cc_box = cc_box.clone();
-        cc_toggle.connect_toggled(move |b| cc_box.set_visible(b.is_active()));
-    }
+    fields.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     let text = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -313,7 +494,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .child(&text)
-        .css_classes(["hato-compose-card"])
         .build();
 
     // ----- how it starts -----
@@ -510,9 +690,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             "New Message"
         }
     };
-    if !cc.text().trim().is_empty() || !bcc.text().trim().is_empty() {
-        cc_toggle.set_active(true);
-    }
     let update_from_dot = {
         let from_dot_holder = from_dot_holder.clone();
         let identities = identities.clone();
@@ -532,30 +709,68 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         text.buffer().place_cursor(&start_iter);
     }
 
+    let draft_status = gtk::Label::builder()
+        .xalign(1.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["hato-dim", "caption"])
+        .build();
+    for field in [&to, &cc, &bcc, &subject] {
+        let status = draft_status.clone();
+        field.connect_changed(move |_| status.set_label(""));
+    }
+    {
+        let status = draft_status.clone();
+        from.connect_selected_notify(move |_| status.set_label(""));
+    }
+
     // ----- attachments -----
     let chips = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
         .max_children_per_line(6)
         .column_spacing(6)
         .row_spacing(6)
-        .visible(false)
+        .margin_start(12)
+        .margin_end(12)
+        .css_classes(["hato-files"])
+        .build();
+    let files_scroll = gtk::ScrolledWindow::builder()
+        .child(&chips)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(104)
         .build();
     let rebuild_chips: Rc<dyn Fn()> = {
-        let chips = chips.clone();
+        let files_scroll = files_scroll.clone();
+        let status = draft_status.clone();
         let attached = attached.clone();
         type WeakRebuild = std::rc::Weak<dyn Fn()>;
         let again: Rc<RefCell<Option<WeakRebuild>>> = Rc::new(RefCell::new(None));
         let again2 = again.clone();
         let f: Rc<dyn Fn()> = Rc::new(move || {
+            status.set_label("");
             chips.remove_all();
             for (i, a) in attached.borrow().iter().enumerate() {
                 let chip = gtk::Box::builder()
                     .orientation(gtk::Orientation::Horizontal)
                     .spacing(6)
+                    .halign(gtk::Align::Start)
                     .css_classes(["hato-chip"])
                     .build();
-                chip.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
-                chip.append(&gtk::Label::new(Some(&format!("{}  ·  {}", a.name, human_size(a.data.len())))));
+                let file = gtk::Image::from_icon_name(crate::attachment_icon(&a.name));
+                file.add_css_class("accent");
+                chip.append(&file);
+                chip.append(&gtk::Label::builder()
+                    .label(&a.name)
+                    .tooltip_text(&a.name)
+                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                    .max_width_chars(32)
+                    .build());
+                chip.append(&gtk::Label::builder()
+                    .label(human_size(a.data.len()))
+                    .css_classes(["caption", "hato-dim"])
+                    .build());
                 let remove = gtk::Button::builder()
                     .icon_name("window-close-symbolic")
                     .tooltip_text(format!("Remove {}", a.name))
@@ -578,22 +793,23 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 chip.append(&remove);
                 chips.insert(&chip, -1);
             }
-            chips.set_visible(!attached.borrow().is_empty());
+            files_scroll.set_visible(!attached.borrow().is_empty());
         });
         *again.borrow_mut() = Some(Rc::downgrade(&f));
         f
     };
     rebuild_chips();
 
-    let cancel = gtk::Button::builder().label("Cancel").css_classes(["flat"]).build();
-    let send = gtk::Button::builder().label("Send").css_classes(["suggested-action", "pill"]).build();
+    let cancel = gtk::Button::builder().label("Cancel").css_classes(["pill"]).build();
+    let send = gtk::Button::builder().css_classes(["suggested-action", "pill"]).build();
+    set_send_state(&send, false);
     let attach = gtk::Button::builder()
-        .label("Attach")
+        .child(&adw::ButtonContent::builder().icon_name("mail-attachment-symbolic").label("Attach").build())
         .tooltip_text("Attach Files")
         .css_classes(["pill-btn"])
         .build();
     let format_toggle = gtk::ToggleButton::builder()
-        .label("Format")
+        .child(&adw::ButtonContent::builder().icon_name("format-text-rich-symbolic").label("Format").build())
         .tooltip_text("Bold, italic, and underline (Ctrl+B, I, U)")
         .css_classes(["pill-btn"])
         .build();
@@ -607,16 +823,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
     let send_later_pop = gtk::Popover::builder().child(&send_later_list).build();
     let send_later = gtk::MenuButton::builder()
-        .label("Send later")
-        .tooltip_text("Schedule message for later delivery")
+        .icon_name("alarm-symbolic")
+        .tooltip_text("Send later")
         .popover(&send_later_pop)
         .css_classes(["pill-btn"])
         .build();
-    let draft_status = gtk::Label::builder()
-        .xalign(1.0)
-        .hexpand(true)
-        .css_classes(["hato-dim"])
-        .build();
+    send_later.update_property(&[gtk::accessible::Property::Label("Send later")]);
 
     let header_title = adw::WindowTitle::new(title, "");
     let header = adw::HeaderBar::builder()
@@ -624,6 +836,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .show_start_title_buttons(false)
         .title_widget(&header_title)
         .build();
+    header.add_css_class("hato-compose-header");
     header.pack_start(&cancel);
     header.pack_end(&send);
 
@@ -632,6 +845,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     // Bold, italic, underline, bullet list, and links for Compose.
     let formats = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
+        .halign(gtk::Align::Start)
+        .margin_start(14)
+        .margin_top(6)
         .css_classes(["linked"])
         .visible(false)
         .build();
@@ -687,26 +903,30 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
     let footer = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
+        .spacing(6)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .margin_bottom(12)
         .valign(gtk::Align::Center)
         .css_classes(["hato-compose-footer"])
         .build();
     footer.append(&attach);
     footer.append(&format_toggle);
-    footer.append(&formats);
     footer.append(&send_later);
     footer.append(&draft_status);
 
     let body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_start(12)
-        .margin_end(12)
-        .margin_bottom(12)
+        .css_classes(["hato-compose-card"])
+        .margin_start(10)
+        .margin_end(10)
+        .margin_bottom(10)
         .build();
     body.append(&fields);
-    body.append(&chips);
     body.append(&text_scroll);
+    body.append(&files_scroll);
+    body.append(&formats);
     body.append(&footer);
     toasts.set_child(Some(&body));
 
@@ -716,13 +936,14 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     let window = adw::Window::builder()
         .transient_for(&ui.window)
         .title(title)
-        .default_width(640)
-        .default_height(620)
+        .default_width(720)
+        .default_height(700)
         .width_request(360)
         .height_request(420)
         .content(&view)
         .build();
     window.add_css_class("hato");
+    crate::style_mail_window(&window);
 
     let open_insert_link: Rc<dyn Fn()> = {
         let text = text.clone();
@@ -1062,7 +1283,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     let mut saved_snap = now;
                     saved_snap.id = id;
                     *last_saved.borrow_mut() = (saved_snap, cur_files);
-                    draft_status.set_label("Draft saved");
+                    draft_status.set_label("✓  Draft saved");
                     if was_new {
                         ui.rebuild_nav();
                     }
@@ -1416,8 +1637,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     schedule_delayed_send(ui2, account, password, out, as_draft, did, oid, delay);
                     return;
                 }
-                send_button.set_sensitive(false);
-                send_button.set_label("Sending…");
+                set_send_state(&send_button, true);
                 let ui3 = ui2.clone();
                 let acct = account.clone();
                 let password_copy = password.clone();
@@ -1450,8 +1670,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                                     ui3.refresh();
                                 }
                                 Err(e) => {
-                                    send_button.set_sensitive(true);
-                                    send_button.set_label("Send");
+                                    set_send_state(&send_button, false);
                                     toasts.add_toast(adw::Toast::new(&e.to_string()));
                                 }
                             }
@@ -1460,13 +1679,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                             if sign_in {
                                 ui3.mark_sign_in_rejected(&acct);
                             }
-                            send_button.set_sensitive(true);
-                            send_button.set_label("Send");
+                            set_send_state(&send_button, false);
                             toasts.add_toast(adw::Toast::new(&why));
                         }
                         Err(why) => {
-                            send_button.set_sensitive(true);
-                            send_button.set_label("Send");
+                            set_send_state(&send_button, false);
                             toasts.add_toast(adw::Toast::new(&why));
                         }
                     },
@@ -1476,7 +1693,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     }
 
     window.present();
-    if cursor_at_top && !to.text().is_empty() {
+    if !to.text().is_empty() {
         text.grab_focus();
     } else {
         to.grab_focus();

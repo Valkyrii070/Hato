@@ -11,8 +11,9 @@ window.hato headerbar {
   border: none;
 }
 
-window.hato overlay-split-view > widget,
-window.hato navigation-split-view > widget,
+window.hato:not(.hato-contrast) overlay-split-view > widget.sidebar-pane,
+window.hato:not(.hato-contrast) overlay-split-view > widget.content-pane,
+window.hato:not(.hato-contrast) navigation-split-view > widget,
 window.hato toolbarview,
 window.hato scrolledwindow,
 window.hato viewport {
@@ -21,18 +22,40 @@ window.hato viewport {
   border: none;
 }
 
-/* Sidebar */
+/* Opaque sidebar, including when it slides over a narrow window. The two
+   tints meet without a rule. Keep native pane boundaries in high contrast. */
 .hato-sidebar {
-  background-color: alpha(@view_bg_color, 0.58);
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.16);
+}
+window.hato.hato-light {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.10);
+}
+window.hato-light .hato-sidebar {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.18);
+}
+window.hato-light .hato-reader {
+  background-color: @view_bg_color;
+}
+window.hato.hato-contrast,
+window.hato-contrast .hato-sidebar {
+  background-color: @window_bg_color;
+}
+window.hato-contrast .hato-dim,
+window.hato-contrast .hato-time,
+window.hato-contrast .hato-section {
+  opacity: 1;
 }
 .hato-brand {
-  font-weight: 800;
-  font-size: 1.15em;
+  font-weight: 650;
+  font-size: 1.12em;
+}
+.hato-nav row image, button.hato-new image {
+  color: @accent_color;
 }
 button.hato-new {
   border-radius: 16px;
-  padding: 10px 16px;
-  font-weight: 700;
+  padding: 8px 18px;
+  font-weight: 600;
   background-color: mix(@view_bg_color, @accent_bg_color, 0.22);
   transition: background-color 140ms ease;
 }
@@ -51,15 +74,15 @@ button.hato-new:active {
   padding: 6px 10px;
 }
 .hato-nav row:selected {
-  background-color: mix(@view_bg_color, @accent_bg_color, 0.24);
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.31);
   color: @window_fg_color;
-  font-weight: 700;
+  font-weight: 600;
 }
 .hato-section {
-  font-size: 0.84em;
-  font-weight: 700;
-  opacity: 0.68;
-  margin: 12px 18px 4px 18px;
+  font-size: 0.87em;
+  font-weight: 600;
+  opacity: 0.8;
+  margin: 10px 4px 4px;
 }
 .hato-count {
   font-size: 0.9em;
@@ -80,25 +103,30 @@ button.hato-new:active {
 .hato-acct-5 { background-color: #c01c28; }
 
 /* Message list */
+.hato-list-title .title {
+  font-size: 1.22em;
+  font-weight: 650;
+}
 .hato-search {
   border-radius: 20px;
   min-height: 36px;
   background-color: @view_bg_color;
 }
-.hato-filter-pill {
+button.hato-filter-pill {
   border-radius: 99px;
-  padding: 4px 12px;
+  padding: 3px 10px;
+  min-width: 28px;
   min-height: 28px;
-  font-size: 0.88em;
-  font-weight: 600;
-  background-color: alpha(@view_bg_color, 0.72);
+  font-size: 0.94em;
+  font-weight: 500;
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.25);
   border: none;
   box-shadow: none;
 }
-.hato-filter-pill:hover {
+button.hato-filter-pill:hover {
   background-color: @view_bg_color;
 }
-.hato-filter-pill:checked {
+button.hato-filter-pill:checked {
   background-color: @accent_bg_color;
   color: @accent_fg_color;
 }
@@ -107,9 +135,15 @@ button.hato-new:active {
 }
 .hato-list row {
   border-radius: 18px;
-  margin: 2px 8px;
-  padding: 10px 14px 10px 8px;
+  margin: 1px 8px;
+  padding: 9px 12px 9px 7px;
   transition: background-color 120ms ease;
+}
+.hato-list row:not(:selected) + row:not(:selected) {
+  background-image: linear-gradient(alpha(@window_fg_color, 0.10), alpha(@window_fg_color, 0.10));
+  background-size: 91% 1px;
+  background-position: center top;
+  background-repeat: no-repeat;
 }
 .hato-list row:hover:not(:selected) {
   background-color: alpha(@view_bg_color, 0.65);
@@ -117,12 +151,20 @@ button.hato-new:active {
 .hato-list row:selected {
   background-color: @accent_bg_color;
   color: @accent_fg_color;
-  box-shadow: 0 2px 6px alpha(@accent_bg_color, 0.25);
+  box-shadow: none;
+}
+/* Deepen the system accent slightly under small, light text. */
+window.hato:not(.hato-contrast) .hato-list row:selected,
+window.hato:not(.hato-contrast) button.hato-filter-pill:checked,
+window.hato:not(.hato-contrast) .hato-quick-reply button.suggested-action:not(:hover):not(:active),
+window.hato:not(.hato-contrast) .hato-invite-actions button.suggested-action:not(:hover):not(:active),
+window.hato:not(.hato-contrast) .hato-compose-header button.suggested-action:not(:hover):not(:active) {
+  background-color: mix(@accent_bg_color, black, 0.20);
 }
 .hato-list row:selected .hato-dim,
 .hato-list row:selected .hato-time {
   color: @accent_fg_color;
-  opacity: 0.88;
+  opacity: 1;
 }
 .hato-list row:selected .hato-dot {
   background-color: @accent_fg_color;
@@ -137,11 +179,21 @@ button.hato-new:active {
 .hato-list row:selected .hato-acct-dot {
   box-shadow: 0 0 0 1.5px alpha(@accent_fg_color, 0.85);
 }
+.hato-list row:not(:selected) .hato-acct-dot {
+  box-shadow: 0 0 0 1.5px mix(@window_bg_color, @accent_bg_color, 0.10);
+}
+window.hato-contrast .hato-list row:not(:selected) .hato-acct-dot {
+  box-shadow: 0 0 0 1.5px @window_bg_color;
+}
+.hato-list .hato-dim {
+  font-size: 0.95em;
+  opacity: 0.84;
+}
 .hato-list row:selected avatar {
   box-shadow: 0 0 0 2px alpha(@accent_fg_color, 0.75);
 }
 .hato-sender {
-  font-weight: 700;
+  font-weight: 600;
 }
 .hato-sender.read {
   font-weight: 500;
@@ -172,23 +224,23 @@ button.hato-new:active {
 }
 .hato-toolbar-pill button {
   border-radius: 99px;
-  min-width: 34px;
+  min-width: 30px;
   min-height: 32px;
-  padding: 0 8px;
+  padding: 0 3px;
 }
 
 /* Reading pane */
 .hato-reader {
   background-color: @view_bg_color;
   border-radius: 24px;
-  padding: 22px 26px 18px 26px;
+  padding: 20px 22px 16px;
 }
 .hato-subject {
-  font-size: 1.55em;
-  font-weight: 800;
+  font-size: 1.42em;
+  font-weight: 650;
 }
 .hato-body {
-  font-size: 1.03em;
+  font-size: 1.08em;
 }
 .hato-web {
   border-radius: 14px;
@@ -196,7 +248,8 @@ button.hato-new:active {
 
 /* Stacked collapsible conversation cards */
 button.hato-thread-collapsed {
-  background-color: alpha(@window_fg_color, 0.045);
+  font-weight: 400;
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.075);
   border-radius: 14px;
   padding: 8px 14px;
   border: none;
@@ -210,14 +263,29 @@ button.hato-thread-collapsed:hover {
   background-color: @view_bg_color;
   border: 1px solid alpha(@window_fg_color, 0.09);
   border-radius: 18px;
-  padding: 16px 18px;
+  padding: 16px;
 }
 
 /* Pinned quick-reply bar */
 .hato-quick-reply {
-  background-color: alpha(@window_fg_color, 0.055);
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.09);
   border-radius: 99px;
-  padding: 4px 5px 4px 14px;
+  padding: 4px 6px 4px 14px;
+}
+.hato-quick-reply.writing {
+  padding: 6px 10px 8px 14px;
+  border-radius: 18px;
+}
+.hato-reply-target {
+  font-size: 0.92em;
+  padding: 6px 6px 8px 0;
+  margin-bottom: 3px;
+  border-bottom: 1px solid alpha(@window_fg_color, 0.10);
+}
+.hato-quick-reply:focus-within,
+.hato-field-row:focus-within {
+  outline: 2px solid @accent_bg_color;
+  outline-offset: -2px;
 }
 entry.hato-quick-entry {
   background: none;
@@ -230,11 +298,44 @@ entry.hato-quick-entry:focus-within {
   box-shadow: none;
 }
 
-/* Compose window */
-.hato-compose-fields {
+/* Keep room for the full title at the minimum Compose width. */
+.hato-compose-header button.pill {
+  min-width: 52px;
+  padding: 6px 14px;
+}
+/* One paper surface for recipients, text, files and actions. */
+.hato-compose-card {
   background-color: @view_bg_color;
   border-radius: 18px;
+}
+.hato-compose-fields {
   padding: 4px 14px;
+}
+.hato-field-row {
+  min-height: 44px;
+  padding: 2px 6px;
+  border-radius: 9px;
+}
+.hato-recipient {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
+  border-radius: 99px;
+  padding: 2px;
+}
+.hato-recipient button,
+.hato-chip button.circular {
+  min-width: 22px;
+  min-height: 24px;
+  padding: 0 3px;
+  border-radius: 99px;
+}
+button.hato-cc-toggle {
+  color: @accent_color;
+  padding: 0 6px;
+}
+.hato-from {
+  background-color: alpha(@window_fg_color, 0.05);
+  border-radius: 99px;
+  padding: 0 4px 0 10px;
 }
 .hato-field-label {
   opacity: 0.65;
@@ -262,44 +363,25 @@ dropdown.hato-flat-dropdown > button:hover {
   background-color: alpha(@window_fg_color, 0.06);
   border-radius: 10px;
 }
-window.hato scrolledwindow.hato-compose-card {
-  background-color: @view_bg_color;
-  border-radius: 18px;
-}
 .hato-compose-text,
 .hato-compose-text text {
   background: none;
 }
-.hato-compose-footer button.pill-btn {
-  background-color: @view_bg_color;
-  border-radius: 99px;
-  padding: 5px 14px;
-  font-weight: 600;
-  box-shadow: 0 1px 2px alpha(black, 0.05);
-}
-.hato-compose-footer button.pill-btn:hover {
-  background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
-}
-.hato-compose-footer togglebutton.pill-btn {
-  background-color: @view_bg_color;
-  border-radius: 99px;
-  padding: 5px 14px;
-  font-weight: 600;
-  box-shadow: 0 1px 2px alpha(black, 0.05);
-}
-.hato-compose-footer togglebutton.pill-btn:checked {
-  background-color: @accent_bg_color;
-  color: @accent_fg_color;
-}
+.hato-compose-footer button.pill-btn,
 .hato-compose-footer menubutton.pill-btn > button {
-  background-color: @view_bg_color;
+  background-color: alpha(@window_fg_color, 0.065);
   border-radius: 99px;
   padding: 5px 14px;
-  font-weight: 600;
-  box-shadow: 0 1px 2px alpha(black, 0.05);
+  font-weight: 500;
+  box-shadow: none;
 }
+.hato-compose-footer button.pill-btn:hover,
 .hato-compose-footer menubutton.pill-btn > button:hover {
   background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
+}
+.hato-compose-footer button.pill-btn:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
 }
 
 /* Badges, attachments and notes in the reading pane */
@@ -316,10 +398,17 @@ window.hato scrolledwindow.hato-compose-card {
   font-weight: 500;
 }
 .hato-chip {
-  background-color: alpha(@window_fg_color, 0.065);
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.10);
   border-radius: 12px;
   padding: 6px 12px;
   font-weight: 500;
+}
+.hato-files flowboxchild,
+.hato-invite-actions flowboxchild {
+  padding: 0;
+}
+button.hato-chip:hover {
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.18);
 }
 .hato-note {
   background-color: alpha(@accent_bg_color, 0.12);
@@ -329,8 +418,7 @@ window.hato scrolledwindow.hato-compose-card {
 
 /* Inline Calendar Invitation card (Board 3) */
 .hato-invite-card {
-  background-color: alpha(@accent_bg_color, 0.085);
-  border: 1px solid alpha(@accent_bg_color, 0.16);
+  background-color: mix(@view_bg_color, @accent_bg_color, 0.10);
   border-radius: 16px;
   padding: 14px 16px;
 }
@@ -342,7 +430,7 @@ window.hato scrolledwindow.hato-compose-card {
   box-shadow: 0 1px 3px alpha(black, 0.07);
 }
 .hato-cal-month {
-  background-color: #d9532f;
+  background-color: #b8490c;
   color: #ffffff;
   font-size: 0.72em;
   font-weight: 800;
@@ -368,7 +456,10 @@ window.hato scrolledwindow.hato-compose-card {
   font-size: 1.08em;
   font-weight: 700;
 }
-.hato-invite-when,
+.hato-invite-when {
+  font-weight: 600;
+}
+.hato-invite-source,
 .hato-invite-loc {
   font-size: 0.9em;
   opacity: 0.82;
@@ -398,6 +489,27 @@ button.hato-invite-btn {
 }
 button.hato-invite-btn:hover {
   background-color: mix(@view_bg_color, @accent_bg_color, 0.14);
+}
+
+.hato-compact .hato-toolbar-pill {
+  padding: 2px;
+}
+.hato-compact .hato-toolbar-pill button {
+  min-width: 28px;
+}
+.hato-compact .hato-reader {
+  padding: 16px 12px 12px;
+}
+.hato-compact .hato-message-card,
+.hato-compact .hato-invite-card {
+  padding: 12px;
+}
+.hato-compact button.hato-invite-open {
+  padding: 5px 9px;
+}
+.hato-compact .hato-invite-actions button {
+  padding: 6px 10px;
+  min-width: 0;
 }
 
 /* Add Account provider cards (Board 2) */
@@ -447,6 +559,9 @@ button.hato-invite-btn:hover {
   font-weight: 800;
   letter-spacing: 0.03em;
 }
+window.hato:not(.hato-light) .hato-vip-badge {
+  color: #f8e45c;
+}
 list.hato-list row:selected .hato-vip-badge {
   background-color: alpha(@accent_fg_color, 0.24);
   color: @accent_fg_color;
@@ -456,5 +571,3 @@ list.hato-list row:selected .hato-vip-badge {
   outline-offset: -4px;
   border-radius: 16px;
 }
-
-

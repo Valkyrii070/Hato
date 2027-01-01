@@ -229,17 +229,51 @@ impl Ui {
             who(m)
         };
         let avatar = adw::Avatar::new(36, Some(avatar_label), true);
-        avatar.set_valign(gtk::Align::Center);
+        // Anchor the unread dot and avatar to the first two lines even when
+        // the preview wraps. Account identity travels with the avatar.
+        let leading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        leading.set_valign(gtk::Align::Start);
+        leading.append(&dot);
+        if show_acct_dot {
+            let portrait = gtk::Overlay::new();
+            portrait.set_child(Some(&avatar));
+            let account = account_dot(&m.account);
+            account.set_halign(gtk::Align::End);
+            account.set_valign(gtk::Align::End);
+            portrait.add_overlay(&account);
+            leading.append(&portrait);
+        } else {
+            leading.append(&avatar);
+        }
 
         let sender = gtk::Label::builder()
             .label(&display_who)
+            .tooltip_text(&display_who)
             .xalign(0.0)
             .hexpand(true)
+            .single_line_mode(true)
             .ellipsize(pango::EllipsizeMode::End)
             .css_classes(if g.unread { vec!["hato-sender"] } else { vec!["hato-sender", "read"] })
             .build();
+        if g.unread {
+            sender.update_property(&[gtk::accessible::Property::Description("Unread")]);
+        }
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         top.append(&sender);
+        top.append(&gtk::Label::builder().label(clock(m.date, now)).css_classes(["hato-time"]).build());
+
+        let subject = if m.subject.trim().is_empty() { "No subject" } else { m.subject.as_str() };
+        let subject_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        subject_line.append(
+            &gtk::Label::builder()
+                .label(subject)
+                .tooltip_text(subject)
+                .xalign(0.0)
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build(),
+        );
         if is_vip && !from_me {
             let vip = gtk::Label::builder()
                 .label("VIP")
@@ -247,53 +281,53 @@ impl Ui {
                 .tooltip_text("VIP sender")
                 .css_classes(["hato-vip-badge"])
                 .build();
-            top.append(&vip);
+            subject_line.append(&vip);
         }
         if g.count > 1 {
+            let description = format!("{} messages in this conversation", g.count);
             let count = gtk::Label::builder()
                 .label(g.count.to_string())
-                .tooltip_text(format!("{} messages in this conversation", g.count))
+                .tooltip_text(&description)
+                .valign(gtk::Align::Center)
                 .css_classes(["hato-thread-count", "numeric"])
                 .build();
-            top.append(&count);
+            count.update_property(&[gtk::accessible::Property::Label(&description)]);
+            subject_line.append(&count);
         }
+
+        let preview_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        preview_line.append(
+            &gtk::Label::builder()
+                .label(&m.preview)
+                .xalign(0.0)
+                .hexpand(true)
+                .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
+                .lines(2)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["hato-dim"])
+                .build(),
+        );
         if g.has_attachments {
             let clip = gtk::Image::from_icon_name("mail-attachment-symbolic");
             clip.add_css_class("dim-label");
             clip.set_tooltip_text(Some("Has attachments"));
-            top.append(&clip);
+            clip.set_valign(gtk::Align::End);
+            preview_line.append(&clip);
         }
         if g.flagged {
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("hato-star");
             star.set_tooltip_text(Some("Flagged"));
-            top.append(&star);
+            star.set_valign(gtk::Align::End);
+            preview_line.append(&star);
         }
-        if show_acct_dot {
-            top.append(&account_dot(&m.account));
-        }
-        top.append(&gtk::Label::builder().label(clock(m.date, now)).css_classes(["hato-time"]).build());
-
-        let subject = gtk::Label::builder()
-            .label(&m.subject)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .build();
-        let preview = gtk::Label::builder()
-            .label(&m.preview)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(pango::WrapMode::WordChar)
-            .lines(2)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hato-dim"])
-            .build();
 
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         text.append(&top);
-        text.append(&subject);
-        text.append(&preview);
+        text.append(&subject_line);
+        text.append(&preview_line);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         if self.select_mode.get() {
             let key = msg_key(m);
@@ -301,6 +335,7 @@ impl Ui {
                 .active(self.selected.borrow().contains(&key))
                 .valign(gtk::Align::Center)
                 .build();
+            check.update_property(&[gtk::accessible::Property::Label(&format!("Select {display_who}, {subject}"))]);
             let ui = self.clone();
             check.connect_toggled(move |c| {
                 if ui.busy.get() {
@@ -315,8 +350,7 @@ impl Ui {
             });
             row.append(&check);
         }
-        row.append(&dot);
-        row.append(&avatar);
+        row.append(&leading);
         row.append(&text);
         row
     }
