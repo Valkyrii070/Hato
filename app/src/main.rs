@@ -59,19 +59,19 @@ pub(crate) struct Group {
     pub(crate) has_attachments: bool,
 }
 
-/// Unique key for a message row in the list (`account`, `folder`, `uid`).
-pub(crate) type MsgKey = (String, String, u32);
+/// A mailbox reset can reuse the same UID for a different message.
+/// Use the same stable fields as the store's check before applying edits.
+pub(crate) type MsgKey = (String, String, u32, Option<String>, String, i64, String, u32);
 
 pub(crate) fn msg_key(m: &MessageSummary) -> MsgKey {
-    (m.account.clone(), m.folder.clone(), m.uid)
+    (
+        m.account.clone(), m.folder.clone(), m.uid, m.message_id.clone(),
+        m.from_addr.clone(), m.date, m.subject.clone(), m.size,
+    )
 }
 
-// A mailbox reset can reuse UIDs. Do not move unfinished text to a different sender.
-pub(crate) type QuickKey = (MsgKey, Option<String>, String, i64);
-
-pub(crate) fn quick_key(m: &MessageSummary) -> QuickKey {
-    (msg_key(m), m.message_id.clone(), m.from_addr.clone(), m.date)
-}
+pub(crate) use msg_key as quick_key;
+pub(crate) type QuickKey = MsgKey;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 
@@ -155,6 +155,7 @@ pub(crate) struct Ui {
     pub(crate) busy: Cell<bool>,
     pub(crate) syncing: Cell<bool>,
     pub(crate) sync_requested: Cell<bool>,
+    pub(crate) folder_sync_requested: Cell<bool>,
     /// Maximum messages loaded into the list view; grows as Load Older Mail fetches more.
     pub(crate) list_limit: Cell<u32>,
     pub(crate) last_check: Cell<i64>,
@@ -1126,6 +1127,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         busy: Cell::new(false),
         syncing: Cell::new(false),
         sync_requested: Cell::new(false),
+        folder_sync_requested: Cell::new(false),
         list_limit: Cell::new(1000),
         last_check: Cell::new(0),
         pictures_allowed: Cell::new(false),
@@ -1272,7 +1274,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
                 let elsewhere = at.checked_sub(local).and_then(|i| ui.server_drafts.borrow().get(i).cloned());
                 list.unselect_all();
                 if let Some(d) = draft {
-                    match ui.store.draft_attachments(d.id) {
+                    match ui.store.draft_files_for_edit(&d) {
                         Ok(files) => compose::open(&ui, compose::Start::Draft(d, files)),
                         Err(e) => ui.toast(&format!("Could not open the draft attachments: {e}")),
                     }

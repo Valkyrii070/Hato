@@ -79,6 +79,7 @@ async fn remove_account_cleans_undo_stash_draft_gone_and_lightweight_counts() {
     store.queue(&a, Action::Delete { uid: 1 }).unwrap();
     let mut draft = Draft {
         id: 0,
+        revision: 0,
         account: "test".into(),
         to: "sam@example.test".into(),
         cc: String::new(),

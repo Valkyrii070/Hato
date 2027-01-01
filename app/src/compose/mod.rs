@@ -12,8 +12,8 @@ pub(crate) use reply::InlineReply;
 pub use send::send_quick_reply;
 
 use format::{
-    apply_quote_dimming, buffer_to_html, forwarded, is_safe_link_url, load_html_into_buffer, quoted, signature_block,
-    signature_replacement, toggle_bullet_list, LinkMark,
+    apply_quote_dimming, buffer_to_html, forwarded, insert_link, is_safe_link_url, load_html_into_buffer, quoted,
+    signature_block, signature_replacement, toggle_bullet_list,
 };
 
 use crate::{format_schedule_time, human_size, schedule_presets, Ui, View};
@@ -350,6 +350,18 @@ fn sender_identities(store: &hato_engine::Store, accounts: &[hato_engine::Accoun
     Ok(identities)
 }
 
+// Old drafts without an address use the primary sender. A stored address
+// must still belong to this account, including when it was the primary.
+fn saved_sender_index(ids: &[SenderIdentity], account: &str, addr: Option<&str>) -> Option<usize> {
+    let target = addr.map(str::trim).filter(|s| !s.is_empty());
+    ids.iter().position(|id| {
+        id.account.name == account && match target {
+            Some(address) => id.from_addr.eq_ignore_ascii_case(address),
+            None => !id.is_alias,
+        }
+    })
+}
+
 // The user may have changed Preferences while a composer or a sign-in
 // prompt was open. An account name on its own is not a stable identity.
 pub(crate) fn check_sender(
@@ -418,7 +430,7 @@ pub(crate) fn original_files(
         }
     } else {
         for part in remote {
-            let data = store.cached_part_data(&account, &message.folder, message.uid, &part.section)?
+            let data = store.cached_part_of(message, &part.section)?
                 .ok_or_else(missing)?;
             files.push(Attachment { name: part.name, mime: part.mime, data });
         }
@@ -429,7 +441,7 @@ pub(crate) fn original_files(
     Ok(files)
 }
 
-pub fn open(ui: &Rc<Ui>, start: Start) {
+pub fn open(ui: &Rc<Ui>, mut start: Start) {
     let accounts = ui.store.accounts().unwrap_or_default();
     if accounts.is_empty() {
         ui.toast("Add an account before writing mail");
@@ -449,15 +461,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             return;
         }
     }
-    let paused_here = if let Start::Outbox(item) = &start {
+    let paused_here = if let Start::Outbox(item) = &mut start {
         if ui.pending_sends.borrow().contains(&item.id) || ui.editing_outbox.borrow().contains(&item.id) {
             ui.toast("This message is already being edited or waiting for Undo Send");
             return;
         }
-        if let Err(e) = ui.store.pause_outgoing_edit(item, crate::unix_now()) {
-            ui.toast(&e.to_string());
-            ui.refresh();
-            return;
+        match ui.store.pause_outgoing_edit(item, crate::unix_now()) {
+            Ok(id) => item.id = id,
+            Err(e) => {
+                ui.toast(&e.to_string());
+                ui.refresh();
+                return;
+            }
         }
         ui.editing_outbox.borrow_mut().insert(item.id);
         item.error.is_none()
@@ -601,17 +616,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         text.buffer().create_tag(Some("italic"), &[("style", &gtk::pango::Style::Italic)]).expect("a new tag"),
         text.buffer().create_tag(Some("underline"), &[("underline", &gtk::pango::Underline::Single)]).expect("a new tag"),
     ];
-    let link_tag = text
-        .buffer()
-        .create_tag(
-            Some("link"),
-            &[
-                ("foreground", &"#1c71d8"),
-                ("underline", &gtk::pango::Underline::Single),
-            ],
-        )
-        .expect("a new tag");
-    let link_marks: Rc<RefCell<Vec<LinkMark>>> = Rc::new(RefCell::new(Vec::new()));
     let dim_tag = text
         .buffer()
         .create_tag(Some("dim-quote"), &[("foreground", &"#77767b")])
@@ -640,22 +644,15 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         }
     };
     let pick_identity = |account_name: &str, addr: Option<&str>| {
-        if let Some(target) = addr.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(i) = identities
-                .iter()
-                .position(|id| id.account.name == account_name && id.from_addr.eq_ignore_ascii_case(target))
-            {
-                from.set_selected(i as u32);
-                return;
-            }
-            // Removed aliases require an explicit new selection, never a silent fallback.
+        if let Some(i) = saved_sender_index(&identities, account_name, addr) {
+            from.set_selected(i as u32);
+        } else {
             require_sender();
-            return;
         }
-        pick_account(account_name);
     };
     let attached: Rc<RefCell<Vec<Attachment>>> = Rc::new(RefCell::new(Vec::new()));
     let draft_id = Rc::new(Cell::new(0i64));
+    let draft_revision = Rc::new(Cell::new(0i64));
     let outbox_id = Rc::new(Cell::new(0i64));
     // True when closing must always ask, because the text exists nowhere else.
     let mut unsaved = false;
@@ -740,6 +737,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             // must prompt before discarding on close.
             unsaved = d.id == 0;
             draft_id.set(d.id);
+            draft_revision.set(d.revision);
             pick_identity(&d.account, d.from_addr.as_deref());
             to.set_text(&d.to);
             cc.set_text(&d.cc);
@@ -1059,8 +1057,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let text = text.clone();
         let window = window.clone();
         let toasts = toasts.clone();
-        let link_tag = link_tag.clone();
-        let link_marks = link_marks.clone();
         Rc::new(move || {
             let buffer = text.buffer();
             let selected = buffer
@@ -1097,8 +1093,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
 
             let buffer = buffer.clone();
             let toasts = toasts.clone();
-            let link_tag = link_tag.clone();
-            let link_marks = link_marks.clone();
             ask.connect_response(None, move |_, response| {
                 if response != "insert" {
                     return;
@@ -1113,31 +1107,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     toasts.add_toast(adw::Toast::new("Enter a valid https://, http://, or mailto: link"));
                     return;
                 }
-                let display = {
-                    let t = label_entry.text().trim().to_string();
-                    if t.is_empty() { url.clone() } else { t }
-                };
-                buffer.begin_user_action();
-                let mut at = match buffer.selection_bounds() {
-                    Some((mut s, mut e)) => {
-                        buffer.delete(&mut s, &mut e);
-                        s
-                    }
-                    None => buffer.iter_at_offset(buffer.cursor_position()),
-                };
-                let start_off = at.offset();
-                buffer.insert(&mut at, &display);
-                let start_iter = buffer.iter_at_offset(start_off);
-                let end_iter = buffer.iter_at_offset(start_off + display.chars().count() as i32);
-                buffer.apply_tag(&link_tag, &start_iter, &end_iter);
-                let start_mark = buffer.create_mark(None, &start_iter, true);
-                let end_mark = buffer.create_mark(None, &end_iter, false);
-                link_marks.borrow_mut().push(LinkMark {
-                    start: start_mark,
-                    end: end_mark,
-                    url,
-                });
-                buffer.end_user_action();
+                insert_link(&buffer, &label_entry.text(), &url);
             });
             ask.present(Some(&window));
         })
@@ -1270,16 +1240,17 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let (from, to, cc, subject, text) = (from.clone(), to.clone(), cc.clone(), subject.clone(), text.clone());
         let bcc = bcc.clone();
         let format_tags = format_tags.clone();
-        let link_marks = link_marks.clone();
         let origin = origin.clone();
         let identities = identities.clone();
         let draft_id = draft_id.clone();
+        let draft_revision = draft_revision.clone();
         let in_reply_to = in_reply_to.clone();
         let references = references.clone();
         Rc::new(move || {
             let b = text.buffer();
             Draft {
                 id: draft_id.get(),
+                revision: draft_revision.get(),
                 account: identities.get(from.selected() as usize)
                     .map(|id| id.account.name.clone()).unwrap_or_else(|| original_sender.0.clone()),
                 from_addr: identities.get(from.selected() as usize)
@@ -1292,7 +1263,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     .is_none_or(|id| id.account.name == original_sender.0)),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
-                html: buffer_to_html(&b, &format_tags, &link_marks.borrow()),
+                html: buffer_to_html(&b, &format_tags),
                 in_reply_to: in_reply_to.clone(),
                 references: references.clone(),
                 updated: 0,
@@ -1309,7 +1280,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             text.clone(),
         );
         let format_tags = format_tags.clone();
-        let link_marks = link_marks.clone();
         let identities = identities.clone();
         let in_reply_to = in_reply_to.clone();
         let references = references.clone();
@@ -1320,7 +1290,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 to: hato_engine::split_addresses(&to.text()),
                 cc: hato_engine::split_addresses(&cc.text()),
                 bcc: hato_engine::split_addresses(&bcc.text()),
-                html: buffer_to_html(&b, &format_tags, &link_marks.borrow()),
+                html: buffer_to_html(&b, &format_tags),
                 subject: subject.text().to_string(),
                 body: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
                 in_reply_to: in_reply_to.clone(),
@@ -1378,6 +1348,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if finished.get() || !win.is_visible() {
                 return glib::ControlFlow::Break;
             }
+            // A close dialog already holds a snapshot. Do not auto-save a
+            // second copy (or advance its revision) while awaiting a choice.
+            if win.visible_dialog().is_some() {
+                return glib::ControlFlow::Continue;
+            }
             let now = snapshot();
             let cur_files = file_revision.get();
             let has_content = !now.to.trim().is_empty()
@@ -1400,6 +1375,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     draft_id.set(id);
                     let mut saved_snap = now;
                     saved_snap.id = id;
+                    if !was_new {
+                        saved_snap.revision += 1;
+                        draft_revision.set(saved_snap.revision);
+                    }
                     *last_saved.borrow_mut() = (saved_snap, cur_files);
                     draft_status.set_label("✓  Draft saved");
                     if was_new {
@@ -1440,21 +1419,38 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             if finished.get() || ui.db.is_none() {
                 return release_editor();
             }
-            let now = snapshot();
+            let mut now = snapshot();
             let cur_files = file_revision.get();
             let oid = outbox_id.get();
-            if oid != 0 {
-                let attachments_changed = cur_files != 0;
-                if now == initial && !attachments_changed {
-                    if paused_here {
-                        if let Err(e) = ui.store.resume_outgoing_edit(oid) {
-                            toasts.add_toast(adw::Toast::new(&e.to_string()));
-                            return glib::Propagation::Stop;
-                        }
+            let unchanged = {
+                let prev = last_saved.borrow();
+                prev.0 == now && prev.1 == cur_files
+            };
+            if unchanged && !(unsaved && draft_id.get() == 0) {
+                if oid != 0 && paused_here {
+                    if let Err(e) = ui.store.resume_outgoing_edit(oid) {
+                        ui.toast(&e.to_string());
                     }
-                    ui.refresh();
-                    return release_editor();
                 }
+                if oid != 0 || draft_id.get() != 0 {
+                    ui.rebuild_nav();
+                    ui.refresh();
+                }
+                return release_editor();
+            }
+            let current = if oid != 0 {
+                ui.store.outgoing_edit_is_current(oid)
+            } else {
+                ui.store.draft_is_current(&now)
+            };
+            let conflict = match current {
+                Ok(current) => !current,
+                Err(e) => {
+                    toasts.add_toast(adw::Toast::new(&e.to_string()));
+                    return glib::Propagation::Stop;
+                }
+            };
+            if oid != 0 && !conflict {
                 let dialog = adw::AlertDialog::builder()
                     .heading("Update Queued Message?")
                     .body("Delivery is paused while you edit. Updating resumes delivery at the scheduled time or as soon as possible.")
@@ -1510,20 +1506,18 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 dialog.present(Some(window));
                 return glib::Propagation::Stop;
             }
-            let unchanged = {
-                let prev = last_saved.borrow();
-                prev.0 == now && prev.1 == cur_files
-            };
-            if unchanged && !(unsaved && draft_id.get() == 0) {
-                if draft_id.get() != 0 {
-                    ui.rebuild_nav();
-                    ui.refresh();
-                }
-                return release_editor();
+            if conflict {
+                // Neither Save nor Discard may touch the other editor's copy.
+                now.id = 0;
+                now.revision = 0;
+                now.origin_id = None;
+                now.remote_id = None;
             }
             let dialog = adw::AlertDialog::builder()
-                .heading("Save This Draft?")
-                .body(if attached.borrow().is_empty() {
+                .heading(if conflict { "Save a Separate Draft?" } else { "Save This Draft?" })
+                .body(if conflict {
+                    "The original message changed or was removed. You can keep your edits and attachments in a new draft."
+                } else if attached.borrow().is_empty() {
                     "You can pick it up again from Drafts."
                 } else {
                     "You can pick it up again from Drafts, including attached files."
@@ -1532,8 +1526,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 .close_response("back")
                 .build();
             dialog.add_response("back", "Keep Writing");
-            dialog.add_response("discard", "Discard");
-            dialog.add_response("save", "Save");
+            dialog.add_response("discard", if conflict { "Discard My Edits" } else { "Discard" });
+            dialog.add_response("save", if conflict { "Save a Copy" } else { "Save" });
             dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
             dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
             let ui = ui.clone();
@@ -1556,7 +1550,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     }
                     "discard" => {
                         if now.id != 0 {
-                            if let Err(e) = ui.store.delete_draft(now.id) {
+                            if let Err(e) = ui.store.discard_draft(&now) {
                                 toasts.add_toast(adw::Toast::new(&e.to_string()));
                                 return;
                             }
@@ -1838,6 +1832,28 @@ mod identity_tests {
         }
         store.add_alias("personal", "club@example.test", "Club", "answers@example.test").unwrap();
         sender_identities(&store, &store.accounts().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn queued_primary_and_alias_reopen_with_the_exact_saved_sender() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_account("work", "127.0.0.1", 143, "me", Security::PlainLocalOnly).unwrap();
+        let account = store.set_smtp("work", "127.0.0.1", 25, hato_engine::SmtpSecurity::PlainLocalOnly,
+            "me@example.test", "Me").unwrap();
+        store.add_alias("work", "club@example.test", "Club", "answers@example.test").unwrap();
+        let ids = sender_identities(&store, &[account]).unwrap();
+        for id in &ids {
+            let mut out = Outgoing::default();
+            id.apply_to(&mut out);
+            store.queue_outgoing("work", &out, 10).unwrap();
+        }
+        for (i, item) in store.outbox().unwrap().iter().enumerate() {
+            let addr = item.message.from_addr.as_deref();
+            assert_eq!(addr, Some(ids[i].from_addr.as_str()));
+            assert_eq!(saved_sender_index(&ids, "work", addr), Some(i));
+        }
+        assert_eq!(saved_sender_index(&ids, "work", None), Some(0));
+        assert_eq!(saved_sender_index(&ids, "work", Some("removed@example.test")), None);
     }
 
     #[test]

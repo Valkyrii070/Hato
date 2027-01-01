@@ -436,9 +436,17 @@ async fn flush_queue(
         // A claim covers SMTP and the subsequent IMAP copy. Expiry permits
         // manual recovery only. It does not trigger a second automatic send.
         let until = now + 2 * crate::imap::time_limit().as_secs() as i64 + 300;
-        let Some(item) = store.claim_outgoing(id, account, now, until, manual)? else {
-            report.waiting += 1;
-            continue;
+        use crate::store::OutboxClaim;
+        let item = match store.claim_outgoing(id, account, now, until, manual)? {
+            OutboxClaim::Ready(item) => item,
+            OutboxClaim::Waiting => {
+                report.waiting += 1;
+                continue;
+            }
+            OutboxClaim::SenderChanged => {
+                report.refused += 1;
+                continue;
+            }
         };
         match send_message(account, password, &item.message).await {
             Ok(sent) => {

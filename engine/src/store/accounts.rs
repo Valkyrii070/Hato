@@ -51,10 +51,7 @@ impl Store {
                 "INSERT INTO account(id, name, host, port, username, security) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![account_id, name, host, port, username, sec],
             )?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, 'INBOX')",
-                params![account_id],
-            )?;
+            self.mailbox_id(account_id, "INBOX")?;
             self.account(name)?.ok_or_else(|| Error::Other("account was not saved".into()))
         })
     }
@@ -245,15 +242,33 @@ impl Store {
     }
 
     pub(crate) fn mailbox_id(&self, account_id: i64, name: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO mailbox(account_id, name) VALUES (?1, ?2)",
-            params![account_id, name],
-        )?;
-        Ok(self.conn.query_row(
-            "SELECT id FROM mailbox WHERE account_id=?1 AND name=?2",
-            params![account_id, name],
-            |r| r.get(0),
-        )?)
+        if let Some(id) = self.find_mailbox_id(account_id, name)? {
+            return Ok(id);
+        }
+        self.in_transaction(|| {
+            if let Some(id) = self.find_mailbox_id(account_id, name)? {
+                return Ok(id);
+            }
+            // Previous releases could leave actions and reminders behind
+            // after forgetting a folder. They have no valid UID scope now.
+            self.clear_pending_in(account_id, name)?;
+            self.conn.execute(
+                "DELETE FROM reminder WHERE account=(SELECT name FROM account WHERE id=?1) AND folder=?2",
+                params![account_id, name],
+            )?;
+            // Distinct folders can report identical UIDVALIDITY. Never
+            // recycle the local ID while a fetch may still own its snapshot.
+            let id: i64 = self.conn.query_row(
+                "UPDATE mailbox_sequence SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM mailbox), 0))+1
+                 WHERE singleton=1 RETURNING last_id",
+                [], |r| r.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT INTO mailbox(id, account_id, name) VALUES (?1, ?2, ?3)",
+                params![id, account_id, name],
+            )?;
+            Ok(id)
+        })
     }
 
     pub(crate) fn uid_validity(&self, mailbox_id: i64) -> Result<Option<u32>> {
@@ -270,6 +285,14 @@ impl Store {
             params![mailbox_id, v],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn has_synced(&self, mailbox_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT last_sync IS NOT NULL FROM mailbox WHERE id=?1",
+            [mailbox_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub(crate) fn mark_synced(&self, mailbox_id: i64, when: i64) -> Result<()> {
@@ -294,6 +317,13 @@ impl Store {
 
     pub(crate) fn clear_mailbox(&self, mailbox_id: i64) -> Result<()> {
         self.in_transaction(|| {
+            self.conn.execute("UPDATE mailbox SET last_sync=NULL WHERE id=?1", [mailbox_id])?;
+            self.conn.execute(
+                "DELETE FROM reminder WHERE (account, folder) = (
+                     SELECT a.name, b.name FROM mailbox b JOIN account a ON a.id=b.account_id WHERE b.id=?1
+                 )",
+                [mailbox_id],
+            )?;
             self.conn.execute(
                 "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message WHERE mailbox_id=?1)",
                 params![mailbox_id],
@@ -361,6 +391,13 @@ impl Store {
                 "UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2",
                 params![account_id, from, to],
             )?;
+            // Carry reminders along with hidden messages too. A reminder
+            // left at the destination by an older version is obsolete.
+            self.conn.execute(
+                "UPDATE OR REPLACE reminder SET folder=?3
+                 WHERE account=(SELECT name FROM account WHERE id=?1) AND folder=?2",
+                params![account_id, from, to],
+            )?;
             self.conn.execute(
                 "UPDATE pending SET mailbox=?3 WHERE account_id=?1 AND mailbox=?2",
                 params![account_id, from, to],
@@ -408,8 +445,10 @@ impl Store {
 
     /// Records the folders the server has. Folders that are gone from the
     /// server are dropped here with their local copies.
-    pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<()> {
+    /// Returns the number of queued changes invalidated by a vanished source folder.
+    pub(crate) fn set_folders(&self, account_id: i64, folders: &[(String, Role)]) -> Result<u32> {
         self.in_transaction(|| {
+            let mut invalidated = 0;
             for (name, role) in folders {
                 let id = self.mailbox_id(account_id, name)?;
                 self.conn.execute(
@@ -424,11 +463,14 @@ impl Store {
             drop(st);
             for (id, name) in have {
                 if name != "INBOX" && !folders.iter().any(|f| f.0 == name) {
+                    // A later folder with this name can assign these UIDs
+                    // to unrelated messages. Invalidate the tickets as well.
+                    invalidated += self.clear_pending_in(account_id, &name)?;
                     self.clear_mailbox(id)?;
                     self.conn.execute("DELETE FROM mailbox WHERE id=?1", params![id])?;
                 }
             }
-            Ok(())
+            Ok(invalidated)
         })
     }
 

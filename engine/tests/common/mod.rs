@@ -32,6 +32,13 @@ pub struct Folder {
     pub messages: Vec<Msg>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ListFault {
+    Refuse,
+    RejectStatus,
+    Disconnect,
+}
+
 pub struct Server {
     pub uid_validity: u32,
     pub folders: Vec<Folder>,
@@ -67,6 +74,10 @@ pub struct Server {
     /// Reject writes or targeted deletions despite advertising the command.
     pub refuse_uid_store: bool,
     pub refuse_uid_expunge: bool,
+    /// Interrupt LIST after one row, with NO or a dropped connection.
+    pub list_fault: Option<ListFault>,
+    /// Return a plausible UID before rejecting a search.
+    pub partial_search: bool,
     /// Return only one matching FETCH row and then a tagged NO in INBOX.
     pub partial_uid_fetch: Option<&'static str>,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
@@ -280,6 +291,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
         let tag = parts.next().unwrap_or("").to_string();
         let rest = parts.next().unwrap_or("").to_string();
         let upper = rest.to_uppercase();
+        let mut disconnect = false;
         let mut out: Vec<u8> = Vec::new();
 
         if upper.starts_with("APPEND") {
@@ -388,6 +400,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             if want_status {
                 s.list_status_calls += 1;
             }
+            let fault = s.list_fault.filter(|&fault| fault != ListFault::RejectStatus || want_status);
             for f in &s.folders {
                 out.extend(
                     format!(
@@ -409,8 +422,16 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                         .bytes(),
                     );
                 }
+                if fault.is_some() {
+                    break;
+                }
             }
-            out.extend(format!("{tag} OK list done\r\n").bytes());
+            match fault {
+                None => out.extend(format!("{tag} OK list done\r\n").bytes()),
+                Some(ListFault::Disconnect) => disconnect = true,
+                Some(ListFault::Refuse) => out.extend(format!("{tag} NO list interrupted\r\n").bytes()),
+                Some(ListFault::RejectStatus) => out.extend(format!("{tag} BAD status unavailable\r\n").bytes()),
+            }
         } else if upper.starts_with("STATUS") {
             let name = unquote(rest[6..].split('(').next().unwrap_or(""));
             let mut s = state.lock().unwrap();
@@ -425,6 +446,9 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 }
                 None => out.extend(format!("{tag} NO no such folder\r\n").bytes()),
             }
+        } else if upper.starts_with("UID SEARCH") && state.lock().unwrap().partial_search {
+            let uid = state.lock().unwrap().folder(&selected).messages[0].uid;
+            out.extend(format!("* SEARCH {uid}\r\n{tag} NO search incomplete\r\n").bytes());
         } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID") {
             let s = state.lock().unwrap();
             if s.refuse_message_id_search {
@@ -745,7 +769,7 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
         } else {
             out.extend(format!("{tag} OK done\r\n").bytes());
         }
-        if wr.write_all(&out).await.is_err() || wr.flush().await.is_err() {
+        if wr.write_all(&out).await.is_err() || wr.flush().await.is_err() || disconnect {
             return;
         }
     }
@@ -772,6 +796,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         refuse_message_id_search: false,
         refuse_uid_store: false,
         refuse_uid_expunge: false,
+        list_fault: None,
+        partial_search: false,
         partial_uid_fetch: None,
         changedsince_fetches: 0,
         qresync_fetches: 0,

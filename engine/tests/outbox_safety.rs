@@ -197,8 +197,10 @@ async fn unknown_delivery_is_held_but_temporary_failures_back_off() {
         assert_eq!(store.due_outbox_count(now()).unwrap(), 0);
         let item = store.outbox().unwrap().pop().unwrap();
         let (port, mailbox) = start_smtp().await;
-        let mut recovered = account;
-        recovered.smtp.as_mut().unwrap().port = port;
+        // Workers now reject settings that differ from the saved account.
+        let recovered = store
+            .set_smtp("test", "127.0.0.1", port, SmtpSecurity::PlainLocalOnly, "you@example.test", "You")
+            .unwrap();
         assert_eq!(
             flush_outbox_due(&store, &recovered, TEST_PASSWORD).await.unwrap().sent,
             0

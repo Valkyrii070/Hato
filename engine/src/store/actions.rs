@@ -44,10 +44,7 @@ impl Store {
             let changed = || Error::Other("The mailbox changed. Select the messages again.".into());
             for (m, edit) in edits {
                 let account = self.account(&m.account)?.ok_or_else(changed)?;
-                let current = self.message_in(&account, &m.folder, m.uid)?.ok_or_else(changed)?;
-                if current.message_id != m.message_id || current.from_addr != m.from_addr
-                    || current.date != m.date || current.subject != m.subject || current.size != m.size
-                {
+                if !self.is_current_message(m)? {
                     return Err(changed());
                 }
                 let uid = match edit {
@@ -64,6 +61,20 @@ impl Store {
                 });
             }
             Ok(tickets)
+        })
+    }
+
+    /// A reminder dialog can outlive a sync. Check the target and apply
+    /// the change atomically, including when clearing a reminder.
+    pub fn update_reminder(&self, m: &MessageSummary, when: Option<i64>) -> Result<()> {
+        self.in_transaction(|| {
+            if !self.is_current_message(m)? {
+                return Err(Error::Other("The mailbox changed. Select the message again.".into()));
+            }
+            match when {
+                Some(ts) => self.set_reminder(&m.account, &m.folder, m.uid, ts),
+                None => self.clear_reminder(&m.account, &m.folder, m.uid),
+            }
         })
     }
 
@@ -112,7 +123,7 @@ impl Store {
             )?;
             if remove {
                 self.stash(ticket, mailbox_id, uid)?;
-                self.remove_message(mailbox_id, uid)?;
+                self.hide_message(mailbox_id, uid)?;
             } else if kind == "seen" {
                 self.set_flags(mailbox_id, uid, value, flagged)?;
             } else {
@@ -143,7 +154,7 @@ impl Store {
                 params![account.id, uid, folder, to, ticket],
             )?;
             self.stash(ticket, mailbox_id, uid)?;
-            self.remove_message(mailbox_id, uid)?;
+            self.hide_message(mailbox_id, uid)?;
             Ok(ticket)
         })
     }
@@ -184,24 +195,49 @@ impl Store {
                  WHERE p.token=?1",
             )?;
             let mut rows: Vec<(i64, String, u32, bool, i64)> = Vec::new();
-            // Newest first, so a message changed twice ends as it began.
-            for ticket in tickets.iter().rev() {
+            for ticket in tickets {
                 rows.extend(
                     st.query_map(params![ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                         .collect::<std::result::Result<Vec<_>, _>>()?,
                 );
             }
             drop(st);
+            // Ticket order and duplicates are caller-controlled. Roll back
+            // each pending row once, newest first, using its database order.
+            rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+            rows.dedup_by_key(|row| row.0);
             let mut undone = 0;
             for (id, kind, uid, previous, mailbox_id) in rows {
                 match kind.as_str() {
                     "seen" | "flagged" => {
-                        if let Some((seen, flagged)) = self.local_flags(mailbox_id, uid)? {
-                            if kind == "seen" {
-                                self.set_flags(mailbox_id, uid, previous, flagged)?;
-                            } else {
-                                self.set_flags(mailbox_id, uid, seen, previous)?;
-                            }
+                        // If a newer edit supersedes this one, leave the visible
+                        // flag alone and link its Undo to the earlier baseline.
+                        let newer = self.conn.execute(
+                            "UPDATE pending SET previous_value=?2 WHERE id=(
+                                 SELECT n.id FROM pending p JOIN pending n
+                                   ON n.account_id=p.account_id AND n.mailbox=p.mailbox
+                                  AND n.uid=p.uid AND n.kind=p.kind
+                                 WHERE p.id=?1 AND n.id>p.id ORDER BY n.id LIMIT 1
+                             )",
+                            params![id, previous],
+                        )?;
+                        if newer == 0 {
+                            // The message can already be hidden by a move.
+                            // A later Undo of that move must see this change.
+                            self.conn.execute(
+                                "UPDATE undo_stash SET
+                                    seen=CASE WHEN ?3='seen' THEN ?4 ELSE seen END,
+                                    flagged=CASE WHEN ?3='flagged' THEN ?4 ELSE flagged END
+                                 WHERE mailbox_id=?1 AND uid=?2",
+                                params![mailbox_id, uid, kind, previous],
+                            )?;
+                            self.conn.execute(
+                                "UPDATE message SET
+                                    seen=CASE WHEN ?3='seen' THEN ?4 ELSE seen END,
+                                    flagged=CASE WHEN ?3='flagged' THEN ?4 ELSE flagged END
+                                 WHERE mailbox_id=?1 AND uid=?2",
+                                params![mailbox_id, uid, kind, previous],
+                            )?;
                         }
                     }
                     _ => {
@@ -373,6 +409,17 @@ impl Store {
 
     pub(crate) fn clear_pending(&self, id: i64) -> Result<()> {
         self.in_transaction(|| {
+            // A refused or undone move already restored its message. Only
+            // retire the reminder when the source really is gone.
+            self.conn.execute(
+                "DELETE FROM reminder WHERE (account, folder, uid) = (
+                    SELECT a.name, p.mailbox, p.uid FROM pending p JOIN account a ON a.id=p.account_id
+                    JOIN mailbox b ON b.account_id=p.account_id AND b.name=p.mailbox
+                    WHERE p.id=?1 AND p.kind IN ('archive','delete','junk','move')
+                    AND NOT EXISTS (SELECT 1 FROM message WHERE mailbox_id=b.id AND uid=p.uid)
+                 )",
+                [id],
+            )?;
             self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
             self.conn.execute("DELETE FROM undo_stash WHERE pending_id=?1", params![id])?;
             Ok(())
@@ -412,8 +459,9 @@ impl Store {
                 "DELETE FROM pending WHERE account_id=?1 AND mailbox=?2",
                 params![account_id, folder],
             )? as u32;
-            self.conn
-                .execute("DELETE FROM undo_stash WHERE pending_id NOT IN (SELECT id FROM pending)", [])?;
+            if n > 0 {
+                self.conn.execute("DELETE FROM undo_stash WHERE pending_id NOT IN (SELECT id FROM pending)", [])?;
+            }
             Ok(n)
         })
     }
@@ -480,6 +528,142 @@ mod tests {
         assert_eq!(stashed()?, 0);
         assert_eq!(store.undo(&[deleted])?, 0);
         assert!(store.message_parts(&a, "INBOX", 2)?.is_empty());
+        Ok(())
+    }
+
+    fn mail() -> Result<(Store, crate::Account, i64)> {
+        let store = Store::open_in_memory()?;
+        let a = store.add_account("test", "127.0.0.1", 12345, "you", Security::PlainLocalOnly)?;
+        let id = store.mailbox_id(a.id, "Work")?;
+        store.set_uid_validity(id, 4)?;
+        store.insert_message(id, 1, "Trip", "", "", 0, false, false, 50, None, "trip", "")?;
+        Ok((store, a, id))
+    }
+
+    #[test]
+    fn recreated_folder_cannot_inherit_queued_deletion_or_undo() -> Result<()> {
+        let (s, a, _) = mail()?;
+        let stale = s.queue_in(&a, "Work", Action::Delete { uid: 1 })?;
+        s.set_folders(a.id, &[])?;
+        let new = s.mailbox_id(a.id, "Work")?;
+        s.set_uid_validity(new, 5)?;
+        s.insert_message(new, 1, "Invoice", "", "", 0, false, false, 50, None, "invoice", "")?;
+        assert_eq!(s.pending_count(&a)?, 0);
+        assert_eq!(s.undo(&[stale])?, 0);
+        assert_eq!(s.message_in(&a, "Work", 1)?.unwrap().subject, "Invoice");
+        Ok(())
+    }
+
+    #[test]
+    fn reminders_do_not_follow_recycled_uids() -> Result<()> {
+        let (s, a, id) = mail()?;
+        s.set_reminder(&a.name, "Work", 1, 10)?;
+        s.clear_mailbox(id)?;
+        s.set_uid_validity(id, 5)?;
+        s.insert_message(id, 1, "Invoice", "", "", 0, false, false, 50, None, "invoice", "")?;
+        assert!(s.take_due_reminders(11)?.is_empty());
+        assert_eq!(s.reminder_total()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reminders_survive_rename_and_undo_but_retire_on_expunge() -> Result<()> {
+        let (s, a, id) = mail()?;
+        s.set_reminder(&a.name, "Work", 1, 10)?;
+        let ticket = s.queue_in(&a, "Work", Action::Archive { uid: 1 })?;
+        s.rename_mailbox(a.id, "Work", "Trips")?;
+        assert_eq!(s.undo(&[ticket])?, 1);
+        assert_eq!(s.reminder_for(&a.name, "Trips", 1)?, Some(10));
+        assert_eq!(s.reminder_for(&a.name, "Work", 1)?, None);
+        s.remove_message(id, 1)?;
+        assert_eq!(s.reminder_for(&a.name, "Trips", 1)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_move_does_not_leave_an_orphan_reminder() -> Result<()> {
+        let (s, a, _) = mail()?;
+        s.set_reminder(&a.name, "Work", 1, 10)?;
+        s.queue_move(&a, "Work", 1, "Trips")?;
+        s.clear_pending(s.pending(a.id)?[0].0)?;
+        assert_eq!(s.reminder_for(&a.name, "Work", 1)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_older_flag_preserves_later_edit_and_rebases_its_undo() -> Result<()> {
+        let (s, a, _) = mail()?;
+        let edit = Action::SetSeen { uid: 1, seen: true };
+        let first = s.queue_in(&a, "Work", edit)?;
+        let second = s.queue_in(&a, "Work", edit)?;
+        assert_eq!(s.undo(&[first])?, 1);
+        assert!(s.message_in(&a, "Work", 1)?.unwrap().seen);
+        assert_eq!(s.undo(&[second])?, 1);
+        assert!(!s.message_in(&a, "Work", 1)?.unwrap().seen);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_flag_hidden_by_pending_move_updates_stashed_copy() -> Result<()> {
+        let (s, a, _) = mail()?;
+        let flag = s.queue_in(&a, "Work", Action::SetFlagged { uid: 1, flagged: true })?;
+        let mv = s.queue_move(&a, "Work", 1, "Trips")?;
+        assert_eq!(s.undo(&[flag])?, 1);
+        assert_eq!(s.undo(&[mv])?, 1);
+        assert!(!s.message_in(&a, "Work", 1)?.unwrap().flagged);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_tickets_are_order_independent_and_idempotent() -> Result<()> {
+        let (s, a, _) = mail()?;
+        let on = s.queue_in(&a, "Work", Action::SetSeen { uid: 1, seen: true })?;
+        let off = s.queue_in(&a, "Work", Action::SetSeen { uid: 1, seen: false })?;
+        assert_eq!(s.undo(&[off, on, off])?, 2);
+        assert!(!s.message_in(&a, "Work", 1)?.unwrap().seen);
+        assert_eq!(s.undo(&[on, off])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_dialog_cannot_set_or_clear_another_messages_reminder() -> Result<()> {
+        let (s, a, id) = mail()?;
+        let expired = s.message_in(&a, "Work", 1)?.unwrap();
+        s.clear_mailbox(id)?;
+        s.insert_message(id, 1, "Invoice", "", "", 0, false, false, 50, None, "invoice", "")?;
+        let current = s.message_in(&a, "Work", 1)?.unwrap();
+        s.update_reminder(&current, Some(50))?;
+        assert!(s.update_reminder(&expired, Some(20)).is_err());
+        assert!(s.update_reminder(&expired, None).is_err());
+        assert_eq!(s.reminder_for(&a.name, "Work", 1)?, Some(50));
+        Ok(())
+    }
+
+    #[test]
+    fn in_flight_mailbox_id_cannot_become_a_different_folder() -> Result<()> {
+        let (s, a, prior) = mail()?;
+        s.set_folders(a.id, &[])?;
+        let next = s.mailbox_id(a.id, "Other")?;
+        s.set_uid_validity(next, 4)?;
+        assert_ne!(prior, next, "a stale fetch can still pass its UIDVALIDITY check");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_reader_cannot_save_a_replacement_attachment() -> Result<()> {
+        let (s, a, id) = mail()?;
+        let expired = s.message_in(&a, "Work", 1)?.unwrap();
+        s.clear_mailbox(id)?;
+        s.insert_message(id, 1, "Invoice", "", "", 0, false, false, 50, None, "invoice", "")?;
+        let part = RemoteAttachment {
+            section: "2".into(), name: "file.txt".into(), size: 3,
+            mime: "text/plain".into(), encoding: "7bit".into(),
+        };
+        s.save_light_body(id, 1, "Files", None, b"", &[part])?;
+        s.save_part_data(id, 1, "2", b"new")?;
+        let current = s.message_in(&a, "Work", 1)?.unwrap();
+        assert_eq!(s.cached_part_of(&current, "2")?, Some(b"new".to_vec()));
+        assert_eq!(s.cached_part_of(&expired, "2")?, None);
         Ok(())
     }
 }

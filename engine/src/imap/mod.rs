@@ -15,7 +15,7 @@ pub use pool::{close_all_pooled_sessions, close_pooled_sessions};
 pub use transport::set_time_limit;
 pub(crate) use transport::{sign_in_limit, time_limit};
 
-use bodystructure::{decode_transfer_encoding, fetch_body_session, parse_header_fetch, parse_section_nums};
+use bodystructure::{decode_transfer_encoding, fetch_body_session, parse_section_nums};
 use pool::{checkout_session, connect_fresh_session, return_session};
 use sync::{
     idle_once, list_folders, list_folders_with_status, move_session, push_drafts, set_flag_session, special_folder,
@@ -25,6 +25,7 @@ use transport::{plain_stream, sign_in, sign_in_starttls, stalled, tls_stream};
 
 use crate::error::{Error, Result};
 use crate::store::{Account, MessageBody, Role, Security, Store};
+use async_imap::error::Error as ImapError;
 use async_imap::imap_proto::SectionPath;
 use futures::TryStreamExt;
 
@@ -172,7 +173,7 @@ impl UidScope {
 pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Result<SyncReport> {
     with_session!(account, password, |s, qresync| {
         let (folders, mut status_counts) = list_folders_with_status(&mut s).await?;
-        store.set_folders(account.id, &folders)?;
+        let invalidated = store.set_folders(account.id, &folders)?;
         // Folders with changes waiting go first, so that mail moved into
         // the inbox from elsewhere is there when the inbox is read.
         let sent: Vec<String> = folders.iter().filter(|f| f.1 == Role::Sent).map(|f| f.0.clone()).collect();
@@ -184,7 +185,7 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
                 waiting.push(folder);
             }
         }
-        let mut previous = SyncReport::default();
+        let mut previous = SyncReport { actions_failed: invalidated, ..SyncReport::default() };
         for folder in waiting {
             // Another folder failing does not stop the inbox. A dropped
             // connection shows at the next step.
@@ -520,85 +521,68 @@ pub async fn search_server(
         let mut found = None;
         if has_gmail {
             if let Some(ref raw_criteria) = gmail_criteria {
-                if let Ok(uids) = s.uid_search(raw_criteria).await {
-                    found = Some(uids);
+                match sync::search_uids(&mut s, raw_criteria).await {
+                    Ok(uids) => found = Some(uids),
+                    Err(ImapError::Bad(_) | ImapError::No(_)) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
         let found = match found {
             Some(uids) => uids,
-            None => match imap_criteria {
-                Some(ref criteria) => {
-                    let uids = s.uid_search(criteria).await?;
-                    // The IMAP library reports a refused search as "nothing found". Text
-                    // beyond plain ASCII is sent as UTF-8, which strict servers refuse,
-                    // so an empty result for such text is asked about once more in a
-                    // way that shows the refusal, to say so plainly.
-                    if uids.is_empty() && criteria.starts_with("CHARSET ") {
-                        let refused = matches!(
-                            s.run_command_and_check_ok(format!("UID SEARCH {criteria}")).await,
-                            Err(async_imap::error::Error::Bad(_)) | Err(async_imap::error::Error::No(_))
-                        );
-                        if refused {
-                            return Err(Error::Other(
-                                "this mail server cannot search for accented or non-English text; \
-                                 the mail already on this computer can still be searched"
-                                    .into(),
-                            ));
-                        }
+            None => {
+                let Some(criteria) = imap_criteria else { return Ok(Vec::new()) };
+                match sync::search_uids(&mut s, &criteria).await {
+                    Err(ImapError::Bad(_) | ImapError::No(_)) if criteria.starts_with("CHARSET ") => {
+                        return Err(Error::Other(
+                            "this mail server cannot search for accented or non-English text; \
+                             the mail already on this computer can still be searched"
+                                .into(),
+                        ));
                     }
-                    uids
+                    result => result?,
                 }
-                None => return Ok(Vec::new()),
-            },
+            }
         };
-        let mut uids: Vec<u32> = found.into_iter().collect();
+        let hidden = sync::hidden_uids(store, account, folder)?;
+        let mut uids: Vec<u32> = found.into_iter().filter(|uid| !hidden.contains(uid)).collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(limit as usize);
-        let mut results = Vec::with_capacity(uids.len());
         let mut uncached = Vec::new();
-        for uid in uids {
-            if let Some(local) = store.message_in(account, folder, uid)? {
-                results.push(local);
-            } else {
+        for &uid in &uids {
+            if store.message_in(account, folder, uid)?.is_none() {
                 uncached.push(uid);
             }
         }
+        let mut headers = Vec::with_capacity(uncached.len());
         for chunk in uncached.chunks(100) {
-            let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            let fetches: Vec<_> = s
-                .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
-                .await?
-                .try_collect()
-                .await?;
-            for f in &fetches {
-                let Some(uid) = f.uid else { continue };
-                let p = parse_header_fetch(f);
-                let thread_key = p
-                    .root
-                    .or_else(|| p.message_id.clone())
-                    .unwrap_or_else(|| format!("remote:{}:{folder}:{uid}", account.id));
-                results.push(crate::store::MessageSummary {
-                    uid,
-                    subject: p.subject,
-                    from_name: p.from_name,
-                    from_addr: p.from_addr,
-                    date: p.date,
-                    seen: p.seen,
-                    flagged: p.flagged,
-                    size: p.size,
-                    has_body: false,
-                    message_id: p.message_id,
-                    account: account.name.clone(),
-                    thread_key,
-                    preview: String::new(),
-                    folder: folder.to_string(),
-                    to: p.recipients,
-                    has_attachments: false,
-                });
-            }
+            headers.extend(sync::fetch_headers(&mut s, chunk).await?);
         }
-        scope.check(store)?;
+        // Body downloads update an existing row. Publish only complete
+        // batches, rechecking moves and concurrent syncs after network I/O.
+        let mut results = scope.write(store, || {
+            store.check_account(account)?;
+            let hidden = sync::hidden_uids(store, account, folder)?;
+            let mut inserted = false;
+            for (uid, header) in headers {
+                if !hidden.contains(&uid) && store.message_in(account, folder, uid)?.is_none() {
+                    sync::cache_header(store, account, scope.id, uid, header)?;
+                    inserted = true;
+                }
+            }
+            if inserted {
+                // A newer search hit can leave gaps below the highest UID.
+                // Reconcile the loaded range before trusting a change counter.
+                store.set_seen_state(scope.id, None)?;
+            }
+            let mut results = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(hit) = store.message_in(account, folder, uid)? {
+                    results.push(hit);
+                }
+            }
+            Ok(results)
+        })?;
         results.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.uid.cmp(&a.uid)));
         results.truncate(limit as usize);
         Ok(results)

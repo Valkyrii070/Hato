@@ -18,6 +18,12 @@ impl Ui {
     /// Coalesce those notifications and check again after updating the UI.
     pub(crate) fn finish_sync(self: &Rc<Self>) {
         self.syncing.set(false);
+        // Folder navigation is independent of background inbox checks. Only
+        // fetch the final selection if the user moved through several folders.
+        if self.folder_sync_requested.replace(false) {
+            let ui = self.clone();
+            gtk::glib::idle_add_local_once(move || ui.sync_open_folder());
+        }
         if self.sync_requested.replace(false) {
             let ui = self.clone();
             gtk::glib::idle_add_local_once(move || ui.sync_with(false));
@@ -412,10 +418,11 @@ impl Ui {
 
     /// Brings the folder being looked at in step with the server.
     pub(crate) fn sync_open_folder(self: &Rc<Self>) {
+        let View::Folder(name, folder) = self.view.borrow().clone() else { return };
         if self.syncing.get() {
+            self.folder_sync_requested.set(true);
             return;
         }
-        let View::Folder(name, folder) = self.view.borrow().clone() else { return };
         let (Some(db), Ok(Some(account))) = (self.db.clone(), self.store.account(&name)) else { return };
         self.syncing.set(true);
         let ui = self.clone();
@@ -738,17 +745,18 @@ impl Ui {
                     rt.block_on(hato_engine::fetch_body_in(store, &account, &secret, &folder, uid)).map(|_| ()).map_err(|e| plain(&e))
                 },
                 move |result| {
-                    let same = ui2
-                        .current
-                        .borrow()
-                        .as_ref()
-                        .map(|c| c.uid == m.uid && c.folder == m.folder && c.account == m.account)
-                        .unwrap_or(false);
+                    let same = ui2.current.borrow().as_ref()
+                        .is_some_and(|c| crate::msg_key(c) == crate::msg_key(&m));
                     if !same {
                         return;
                     }
                     match result {
-                        Ok(Ok(())) => ui2.show_message(),
+                        // Never recursively refetch a vanished or replaced hit.
+                        Ok(Ok(())) if ui2.body_of(&m).is_some() => ui2.show_message(),
+                        Ok(Ok(())) => {
+                            ui2.body.set_label("This message changed. Check for mail and reopen it.");
+                            ui2.refresh();
+                        }
                         Ok(Err(why)) | Err(why) => ui2.body.set_label(&format!("This message could not be downloaded. {why}.")),
                     }
                 },
@@ -789,14 +797,13 @@ impl Ui {
             self.toast("That attachment could not be downloaded");
             return;
         };
-        if let Ok(Some(cached)) = self.store.cached_part_data(&account, &m.folder, m.uid, section) {
+        if let Ok(Some(cached)) = self.store.cached_part_of(m, section) {
             self.present_save_dialog(name, cached);
             return;
         }
         let ui = self.clone();
-        let folder = m.folder.clone();
-        let uid = m.uid;
         let section = section.to_string();
+        let message = m.clone();
         let name = name.to_string();
         self.credential(&account.clone(), false, None, move |secret| {
             let Some(secret) = secret else {
@@ -808,12 +815,7 @@ impl Ui {
             let save_name = name.clone();
             worker::run(
                 db,
-                move |store, rt| {
-                    rt.block_on(hato_engine::fetch_attachment_in(
-                        store, &account, &secret, &folder, uid, &section,
-                    ))
-                    .map_err(|e| plain(&e))
-                },
+                move |store, rt| rt.block_on(download_part(store, &account, &secret, &message, &section)),
                 move |result| match result {
                     Ok(Ok(data)) => ui2.present_save_dialog(&save_name, data),
                     Ok(Err(why)) | Err(why) => ui2.toast(&format!("{save_name} could not be downloaded: {why}")),
@@ -825,20 +827,18 @@ impl Ui {
     /// Saves every attachment of `m` (either already in `body.raw` or deferred
     /// via `BODYSTRUCTURE`) into a user-selected folder with collision-safe names.
     pub(crate) fn save_all_attachments(self: &Rc<Self>, m: &MessageSummary) {
-        let body = self.body_of(m);
-        let inline_files: Vec<(String, Vec<u8>)> = body
-            .as_ref()
-            .map(|b| {
-                hato_engine::attachments(&b.raw)
-                    .into_iter()
-                    .filter_map(|info| {
-                        hato_engine::attachment_data(&b.raw, info.index).map(|data| (info.name, data))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if !inline_files.is_empty() {
+        let Some(body) = self.body_of(m) else {
+            self.toast("Reopen the message before saving attachments");
+            return;
+        };
+        // Give deferred sections precedence over the header-only MIME shell.
+        // Save cached bytes without prompting for credentials or using IMAP.
+        if let Ok(files) = crate::compose::original_files(&self.store, m, &body.raw) {
+            if files.is_empty() {
+                self.toast("This message has no attachments to save");
+                return;
+            }
+            let files: Vec<_> = files.into_iter().map(|file| (file.name, file.data)).collect();
             let dialog = gtk::FileDialog::builder()
                 .title("Save All Attachments")
                 .modal(true)
@@ -846,7 +846,7 @@ impl Ui {
             let ui = self.clone();
             dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
                 let Ok(dir) = result else { return };
-                let (saved, failed) = write_files_to_folder(&dir, &inline_files);
+                let (saved, failed) = write_files_to_folder(&dir, &files);
                 report_bulk_save(&ui, saved, failed);
             });
             return;
@@ -862,7 +862,7 @@ impl Ui {
             .message_parts(&account, &m.folder, m.uid)
             .unwrap_or_default();
         if remote_parts.is_empty() {
-            self.toast("This message has no attachments to save");
+            self.toast("Attachments could not be read from this message");
             return;
         }
         let dialog = gtk::FileDialog::builder()
@@ -870,14 +870,11 @@ impl Ui {
             .modal(true)
             .build();
         let ui = self.clone();
-        let folder = m.folder.clone();
-        let uid = m.uid;
+        let message = m.clone();
         dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
             let Ok(dir) = result else { return };
             let ui2 = ui.clone();
-            let account2 = account.clone();
-            let folder2 = folder.clone();
-            let parts = remote_parts.clone();
+            let parts = remote_parts;
             ui.credential(&account.clone(), false, None, move |secret| {
                 let Some(secret) = secret else {
                     ui2.toast("Sign in first to download attachments");
@@ -885,24 +882,19 @@ impl Ui {
                 };
                 ui2.toast(&format!("Downloading {} attachments…", parts.len()));
                 let ui3 = ui2.clone();
-                let dir2 = dir.clone();
                 worker::run(
-                    db.clone(),
+                    db,
                     move |store, rt| {
                         let mut out = Vec::with_capacity(parts.len());
-                        for p in &parts {
-                            let data = rt
-                                .block_on(hato_engine::fetch_attachment_in(
-                                    store, &account2, &secret, &folder2, uid, &p.section,
-                                ))
-                                .map_err(|e| plain(&e))?;
-                            out.push((p.name.clone(), data));
+                        for p in parts {
+                            let data = rt.block_on(download_part(store, &account, &secret, &message, &p.section))?;
+                            out.push((p.name, data));
                         }
                         Ok::<_, String>(out)
                     },
                     move |res| match res {
                         Ok(Ok(files)) => {
-                            let (saved, failed) = write_files_to_folder(&dir2, &files);
+                            let (saved, failed) = write_files_to_folder(&dir, &files);
                             report_bulk_save(&ui3, saved, failed);
                         }
                         Ok(Err(why)) | Err(why) => {
@@ -913,6 +905,29 @@ impl Ui {
             });
         });
     }
+}
+
+/// The message may change during either the folder chooser or the download.
+async fn download_part(
+    store: &hato_engine::Store,
+    account: &Account,
+    secret: &str,
+    message: &MessageSummary,
+    section: &str,
+) -> Result<Vec<u8>, String> {
+    let check = || {
+        if store.is_current_message(message).map_err(|e| plain(&e))? {
+            Ok(())
+        } else {
+            Err("The message changed. Reopen it and try again.".to_string())
+        }
+    };
+    check()?;
+    let data = hato_engine::fetch_attachment_in(
+        store, account, secret, &message.folder, message.uid, section,
+    ).await.map_err(|e| plain(&e))?;
+    check()?;
+    Ok(data)
 }
 
 /// Produces a safe, unique filename inside a folder, appending ` (2)`, ` (3)`
@@ -951,25 +966,27 @@ fn write_files_to_folder(dir: &gio::File, files: &[(String, Vec<u8>)]) -> (usize
     let mut saved = 0usize;
     let mut failed = 0usize;
     for (name, data) in files {
-        let mut target_name = unique_file_name(&mut used, name);
-        let mut dest = dir.child(&target_name);
-        while dest.query_exists(gio::Cancellable::NONE) {
-            target_name = unique_file_name(&mut used, name);
-            dest = dir.child(&target_name);
-        }
-        if dest
-            .replace_contents(
-                data,
-                None,
-                false,
-                gio::FileCreateFlags::REPLACE_DESTINATION,
-                gio::Cancellable::NONE,
-            )
-            .is_ok()
-        {
-            saved += 1;
-        } else {
-            failed += 1;
+        // Reserve the name with exclusive creation. A separate existence
+        // check lets simultaneous Save All operations overwrite one another.
+        loop {
+            let dest = dir.child(unique_file_name(&mut used, name));
+            let stream = match dest.create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE) {
+                Ok(stream) => stream,
+                Err(e) if e.matches(gio::IOErrorEnum::Exists) => continue,
+                Err(_) => {
+                    failed += 1;
+                    break;
+                }
+            };
+            let written = stream.write_all(data, gio::Cancellable::NONE);
+            let closed = stream.close(gio::Cancellable::NONE);
+            if matches!(written, Ok((n, None)) if n == data.len()) && closed.is_ok() {
+                saved += 1;
+            } else {
+                let _ = dest.delete(gio::Cancellable::NONE);
+                failed += 1;
+            }
+            break;
         }
     }
     (saved, failed)
@@ -999,5 +1016,34 @@ mod tests {
         assert_eq!(unique_file_name(&mut used, "README"), "README");
         assert_eq!(unique_file_name(&mut used, "README"), "README (2)");
         assert_eq!(unique_file_name(&mut used, "..."), "attachment");
+    }
+
+    #[test]
+    fn simultaneous_bulk_exports_never_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("hato-save-{}", gtk::glib::uuid_string_random()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Notes.txt"), b"original").unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8u8 {
+                let sync = &barrier;
+                let path = &dir;
+                threads.spawn(move || {
+                    let out = gtk::gio::File::for_path(path);
+                    sync.wait();
+                    let files = [("Notes.txt".into(), vec![n; 1024])];
+                    assert_eq!(super::write_files_to_folder(&out, &files), (1, 0));
+                });
+            }
+        });
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        files.sort();
+        let mut expected: Vec<_> = (0..8u8).map(|n| vec![n; 1024]).collect();
+        expected.push(b"original".to_vec());
+        assert_eq!(files.len(), expected.len());
+        assert_eq!(files, expected);
     }
 }

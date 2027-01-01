@@ -29,6 +29,7 @@ pub fn draft_from_message(summary: &MessageSummary, body: &MessageBody) -> Draft
         .or_else(|| references.last().cloned());
     Draft {
         id: 0,
+        revision: 0,
         account: summary.account.clone(),
         from_addr: (!summary.from_addr.is_empty()).then(|| summary.from_addr.clone()),
         to: sent_to.to.join(", "),

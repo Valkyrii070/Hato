@@ -365,7 +365,7 @@ impl Ui {
             let ui = self.clone();
             let m = m.clone();
             clear.connect_clicked(move |_| {
-                if let Err(e) = ui.store.clear_reminder(&m.account, &m.folder, m.uid) {
+                if let Err(e) = ui.store.update_reminder(&m, None) {
                     ui.toast(&e.to_string());
                     return;
                 }
@@ -415,7 +415,7 @@ impl Ui {
             let dialog = dialog.clone();
             btn.connect_clicked(move |_| {
                 dialog.force_close();
-                if let Err(e) = ui.store.set_reminder(&m.account, &m.folder, m.uid, ts) {
+                if let Err(e) = ui.store.update_reminder(&m, Some(ts)) {
                     ui.toast(&e.to_string());
                     return;
                 }
@@ -431,7 +431,7 @@ impl Ui {
             let m = m.clone();
             dialog.connect_response(None, move |_, response| {
                 if response == "clear" {
-                    if let Err(e) = ui.store.clear_reminder(&m.account, &m.folder, m.uid) {
+                    if let Err(e) = ui.store.update_reminder(&m, None) {
                         ui.toast(&e.to_string());
                         return;
                     }
@@ -581,6 +581,12 @@ impl Ui {
 
     pub(crate) fn open(ui: &Rc<Ui>, index: usize) {
         let Some(m) = ui.messages.borrow().get(index).cloned() else { return };
+        if !ui.store.is_current_message(&m).unwrap_or(false) {
+            ui.toast("The mailbox changed. Select the message again.");
+            let ui = ui.clone();
+            glib::idle_add_local_once(move || ui.refresh());
+            return;
+        }
         let together = ui.settings.borrow().conversations;
         let mut thread = if together {
             ui.store

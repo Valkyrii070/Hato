@@ -6,21 +6,60 @@ use gtk::glib;
 use gtk::prelude::*;
 use hato_engine::MessageSummary;
 
-/// Tracks a hyperlink range inside a GTK `TextBuffer` using gravity-aware marks.
-pub(super) struct LinkMark {
-    pub start: gtk::TextMark,
-    pub end: gtk::TextMark,
-    pub url: String,
+// Keep the destination on the same tag that paints the link. GTK then handles
+// insertions at the edges, split ranges and deletions just like other formatting.
+const LINK_PREFIX: &str = "hato-link:";
+
+fn apply_link(buffer: &gtk::TextBuffer, start: &gtk::TextIter, end: &gtk::TextIter, url: &str) {
+    let name = format!("{LINK_PREFIX}{url}");
+    let tag = buffer.tag_table().lookup(&name).unwrap_or_else(|| {
+        buffer
+            .create_tag(
+                Some(&name),
+                &[("foreground", &"#1c71d8"), ("underline", &gtk::pango::Underline::Single)],
+            )
+            .expect("new link tag")
+    });
+    buffer.apply_tag(&tag, start, end);
+}
+
+pub(super) fn insert_link(buffer: &gtk::TextBuffer, label: &str, url: &str) {
+    if !is_safe_link_url(url) {
+        return;
+    }
+    let display = if label.trim().is_empty() { url } else { label };
+    buffer.begin_user_action();
+    let (mut start, mut end) = buffer.selection_bounds().unwrap_or_else(|| {
+        let at = buffer.iter_at_offset(buffer.cursor_position());
+        (at, at)
+    });
+    // Relinking a selection should preserve the formatting within its label.
+    if buffer.text(&start, &end, false).as_str() != display {
+        let offset = start.offset();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut end, display);
+        start = buffer.iter_at_offset(offset);
+    }
+    buffer.tag_table().foreach(|tag| {
+        if tag.name().is_some_and(|name| name.starts_with(LINK_PREFIX)) {
+            buffer.remove_tag(tag, &start, &end);
+        }
+    });
+    apply_link(buffer, &start, &end, url);
+    buffer.place_cursor(&end);
+    buffer.end_user_action();
 }
 
 /// Accepts only safe link schemes (`https:`, `http:`, `mailto:`) without whitespace or control chars.
 pub(super) fn is_safe_link_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) {
+        return !rest.is_empty() && !rest.starts_with(['/', '?', '#']);
+    }
+    lower.strip_prefix("mailto:").is_some_and(|rest| !rest.is_empty())
 }
 
 fn escape_html_attr(s: &str) -> String {
@@ -79,9 +118,10 @@ pub(super) fn render_formatted_html(
     };
 
     let link_at = |pos: usize| -> Option<&str> {
+        // Links come from the buffer in ascending, non-overlapping ranges.
         links
-            .iter()
-            .find(|(s, e, _)| pos >= *s && pos < *e)
+            .get(links.partition_point(|(_, end, _)| *end <= pos))
+            .filter(|(start, _, _)| *start <= pos)
             .map(|(_, _, u)| u.as_str())
     };
 
@@ -132,6 +172,10 @@ pub(super) fn render_formatted_html(
             }
             out.push_str("<li>");
             emit_span(&mut out, s + 2, e);
+            // Distinguish a final empty line from the end of the list itself.
+            if idx + 2 == total_lines && lines[idx + 1].0 == chars.len() {
+                out.push_str("<br>");
+            }
             out.push_str("</li>");
         } else {
             if in_list {
@@ -153,11 +197,7 @@ pub(super) fn render_formatted_html(
 
 /// The text with its bold, italic, underline, links, and bullet lists as HTML,
 /// or `None` when nothing is formatted and the message can go as plain text.
-pub(super) fn buffer_to_html(
-    buffer: &gtk::TextBuffer,
-    tags: &[gtk::TextTag; 3],
-    link_marks: &[LinkMark],
-) -> Option<String> {
+pub(super) fn buffer_to_html(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3]) -> Option<String> {
     let mut chars: Vec<char> = Vec::new();
     let mut masks: Vec<u8> = Vec::new();
     let mut at = buffer.start_iter();
@@ -177,14 +217,19 @@ pub(super) fn buffer_to_html(
         at.forward_char();
     }
     let mut links: Vec<(usize, usize, String)> = Vec::new();
-    for lm in link_marks {
-        if lm.start.is_deleted() || lm.end.is_deleted() {
-            continue;
-        }
-        let s = buffer.iter_at_mark(&lm.start).offset().max(0) as usize;
-        let e = buffer.iter_at_mark(&lm.end).offset().max(0) as usize;
-        if s < e && e <= chars.len() && is_safe_link_url(&lm.url) {
-            links.push((s, e, lm.url.clone()));
+    let mut at = buffer.start_iter();
+    while !at.is_end() {
+        let link = at.tags().into_iter().find_map(|tag| {
+            let name = tag.name()?;
+            let url = name.strip_prefix(LINK_PREFIX)?;
+            is_safe_link_url(url).then(|| (tag, url.to_owned()))
+        });
+        if let Some((tag, url)) = link {
+            let start = at.offset() as usize;
+            at.forward_to_tag_toggle(Some(&tag));
+            links.push((start, at.offset() as usize, url));
+        } else {
+            at.forward_to_tag_toggle(gtk::TextTag::NONE);
         }
     }
     render_formatted_html(&chars, &masks, &links)
@@ -240,10 +285,60 @@ pub(super) fn toggle_bullet_list(buffer: &gtk::TextBuffer) {
     buffer.end_user_action();
 }
 
-/// Parses simple formatting HTML (`<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<li>`,
-/// `<br>`, `</p>`/`</div>`, and common entities) into plain text plus
-/// `(char_start, char_end, tag_idx)` ranges where `0 = bold`, `1 = italic`, `2 = underline`.
-pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize)>) {
+fn entity_at(input: &str) -> Option<(char, usize)> {
+    let semi = input.as_bytes().iter().take(11).position(|b| *b == b';')?;
+    let decoded = match &input[1..semi] {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        s if s.starts_with("#x") || s.starts_with("#X") => char::from_u32(u32::from_str_radix(&s[2..], 16).ok()?)?,
+        s => char::from_u32(s.strip_prefix('#')?.parse().ok()?)?,
+    };
+    Some((decoded, semi + 1))
+}
+
+/// Read the href attribute, skipping lookalikes in names and quoted values.
+fn anchor_url(mut attrs: &str) -> Option<String> {
+    while !attrs.is_empty() {
+        attrs = attrs.trim_start();
+        let n = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
+        let name = &attrs[..n];
+        attrs = attrs[n..].trim_start();
+        let Some(value) = attrs.strip_prefix('=') else { continue };
+        let value = value.trim_start();
+        let (mut raw, rest) = match value.chars().next()? {
+            q @ ('"' | '\'') => value[1..].split_once(q)?,
+            _ => value.split_at(value.find(|c: char| c.is_ascii_whitespace()).unwrap_or(value.len())),
+        };
+        attrs = rest;
+        if name.eq_ignore_ascii_case("href") {
+            let mut url = String::with_capacity(raw.len());
+            while let Some(pos) = raw.find('&') {
+                url.push_str(&raw[..pos]);
+                let (ch, len) = entity_at(&raw[pos..]).unwrap_or(('&', 1));
+                url.push(ch);
+                raw = &raw[pos + len..];
+            }
+            url.push_str(raw);
+            return is_safe_link_url(&url).then_some(url);
+        }
+    }
+    None
+}
+
+struct ParsedHtml {
+    text: String,
+    spans: Vec<(usize, usize, usize)>,
+    links: Vec<(usize, usize, String)>,
+}
+
+/// Recover styles (0 = bold, 1 = italic, 2 = underline) and links in GTK character offsets.
+fn parse_simple_html(html: &str) -> ParsedHtml {
+    let mut links = Vec::new();
+    let mut anchor: Option<(usize, String)> = None;
     let mut text = String::new();
     let mut char_pos: usize = 0;
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -272,7 +367,7 @@ pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize
     };
 
     let push_char = |text: &mut String, char_pos: &mut usize, c: char| {
-        text.push(c);
+        text.push(if c == '\0' { '\u{fffd}' } else { c });
         *char_pos += 1;
     };
 
@@ -306,6 +401,17 @@ pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
+            if name == "a" {
+                if let Some((start, url)) = anchor.take() {
+                    if start < char_pos {
+                        links.push((start, char_pos, url));
+                    }
+                }
+                if !closing {
+                    anchor = anchor_url(&trimmed[1..]).map(|url| (char_pos, url));
+                }
+                continue;
+            }
             if !closing {
                 match name.as_str() {
                     "style" => {
@@ -375,29 +481,11 @@ pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize
             continue;
         }
         if bytes[i] == b'&' {
-            if let Some(semi) = html[i..].find(';') {
-                if semi <= 10 {
-                    let entity = &html[i + 1..i + semi];
-                    let decoded = match entity {
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "amp" => Some('&'),
-                        "quot" => Some('"'),
-                        "#39" | "apos" => Some('\''),
-                        "nbsp" => Some(' '),
-                        s if s.starts_with("#x") || s.starts_with("#X") => {
-                            u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
-                        }
-                        s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
-                        _ => None,
-                    };
-                    if let Some(c) = decoded {
-                        push_char(&mut text, &mut char_pos, c);
-                        auto_trailing_nl = false;
-                        i += semi + 1;
-                        continue;
-                    }
-                }
+            if let Some((c, len)) = entity_at(&html[i..]) {
+                push_char(&mut text, &mut char_pos, c);
+                auto_trailing_nl = false;
+                i += len;
+                continue;
             }
         }
         let ch = html[i..].chars().next().unwrap();
@@ -416,17 +504,21 @@ pub(super) fn parse_simple_html(html: &str) -> (String, Vec<(usize, usize, usize
     if auto_trailing_nl && text.ends_with('\n') {
         let new_len = text.len() - 1;
         text.truncate(new_len);
-        let max_chars = char_pos.saturating_sub(1);
+        char_pos -= 1;
         for s in &mut spans {
-            s.1 = s.1.min(max_chars);
+            s.1 = s.1.min(char_pos);
         }
         spans.retain(|s| s.0 < s.1);
+        for link in &mut links {
+            link.1 = link.1.min(char_pos);
+        }
+        links.retain(|link| link.0 < link.1);
     }
-    (text, spans)
+    ParsedHtml { text, spans, links }
 }
 
 pub(super) fn load_html_into_buffer(buffer: &gtk::TextBuffer, tags: &[gtk::TextTag; 3], html: &str, fallback_plain: &str) {
-    let (plain, spans) = parse_simple_html(html);
+    let ParsedHtml { text: plain, spans, links } = parse_simple_html(html);
     if plain.is_empty() && !fallback_plain.is_empty() {
         buffer.set_text(fallback_plain);
         return;
@@ -436,6 +528,11 @@ pub(super) fn load_html_into_buffer(buffer: &gtk::TextBuffer, tags: &[gtk::TextT
         let s = buffer.iter_at_offset(start as i32);
         let e = buffer.iter_at_offset(end as i32);
         buffer.apply_tag(&tags[k], &s, &e);
+    }
+    for (start, end, url) in links {
+        let s = buffer.iter_at_offset(start as i32);
+        let e = buffer.iter_at_offset(end as i32);
+        apply_link(buffer, &s, &e, &url);
     }
 }
 
@@ -559,7 +656,7 @@ mod tests {
         let html = "<!doctype html><html><head><style>body{color:red;}</style></head><body>\
             <div>Hello <b>bold &amp; <i>both</i></b><br><u>under</u> line</div>\
             <div>Second</div></body></html>";
-        let (text, spans) = parse_simple_html(html);
+        let ParsedHtml { text, spans, .. } = parse_simple_html(html);
         assert_eq!(text, "Hello bold & both\nunder line\nSecond");
         assert!(spans.contains(&(6, 17, 0)), "bold span missing: {spans:?}");
         assert!(spans.contains(&(13, 17, 1)), "italic span missing: {spans:?}");
@@ -573,7 +670,7 @@ mod tests {
             <script>var s = '€';</script></head>\
             <body><!-- secret comment -->\
             <div title=\"a > b\">Hi &#x1F44B; &#65;<br></div></body></html>";
-        let (text, _spans) = parse_simple_html(html);
+        let text = parse_simple_html(html).text;
         assert_eq!(text, "Hi 👋 A\n");
     }
 
@@ -621,9 +718,95 @@ mod tests {
             "{html}"
         );
 
-        let (plain_back, _) = parse_simple_html(&html);
-        assert!(plain_back.contains("• First item"), "{plain_back}");
-        assert!(plain_back.contains("• Visit Hato now"), "{plain_back}");
+        let parsed = parse_simple_html(&html);
+        assert_eq!(parsed.text, text);
+        assert_eq!(parsed.links, links);
+    }
+
+    #[test]
+    fn restore_links_decodes_only_href_and_keeps_unsafe_labels_as_plain_text() {
+        let html = concat!(
+            r#"<a data-href="https://other.test" title="href='https://other.test' >" HREF = 'mailto:a@example.test'>🎉</a>"#,
+            r#"<a href=https://choose.test>二</a><a href="javascript:alert(1)">A</a>"#,
+            r#"<a href='https://bad.test/&#10;'>B</a><a data-href="https://other.test">C</a>"#,
+            r#"<a href="https://bad.test/&#0;">D</a>"#,
+        );
+        let parsed = parse_simple_html(html);
+        assert_eq!(parsed.text, "🎉二ABCD");
+        assert_eq!(parsed.links, [(0, 1, "mailto:a@example.test".into()), (1, 2, "https://choose.test".into())]);
+    }
+
+    #[test]
+    fn styled_unicode_link_round_trips_across_style_boundaries() {
+        let chars: Vec<_> = "前🐦e\u{301}✉️後".chars().collect();
+        let masks = [0, 1, 3, 3, 7, 7, 4];
+        let links = [(1, 6, "https://example.test/🐾?x=\"<&y=&amp;".to_string())];
+        let html = render_formatted_html(&chars, &masks, &links).unwrap();
+        let parsed = parse_simple_html(&html);
+        assert_eq!(parsed.text.chars().collect::<Vec<_>>(), chars);
+        assert_eq!(parsed.links, links);
+        let mut restored = [0u8; 7];
+        for (start, end, k) in parsed.spans {
+            for m in &mut restored[start..end] {
+                *m |= 1 << k;
+            }
+        }
+        assert_eq!(restored, masks);
+        assert_eq!(render_formatted_html(&chars, &restored, &parsed.links), Some(html));
+    }
+
+    #[test]
+    fn list_round_trip_preserves_trailing_breaks() {
+        for body in ["• One\n", "• One\n\n", "• ⚡\n• 二\n", "Hello\n• One\n\nBye"] {
+            let chars: Vec<_> = body.chars().collect();
+            let html = render_formatted_html(&chars, &vec![0; chars.len()], &[]).unwrap();
+            assert_eq!(parse_simple_html(&html).text, body, "{html}");
+        }
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a GTK display"]
+    fn gtk_reopening_and_editing_a_link_in_a_formatted_list() {
+        let buffer = gtk::TextBuffer::default();
+        let tags = ["bold", "italic", "underline"].map(|name| buffer.create_tag(Some(name), &[]).unwrap());
+        let html = concat!(
+            r#"<div style="font-family:sans-serif"><ul><li>✉️ "#,
+            r#"<a href="https://example.test/?a=1&amp;b=2"><b>猫🐾</b></a></li></ul></div>"#,
+        );
+        load_html_into_buffer(&buffer, &tags, html, "");
+        assert_eq!(buffer_to_html(&buffer, &tags).as_deref(), Some(html));
+        toggle_bullet_list(&buffer);
+        toggle_bullet_list(&buffer);
+        assert_eq!(buffer_to_html(&buffer, &tags).as_deref(), Some(html));
+
+        // Change the target, then type before, inside and after the label.
+        buffer.select_range(&buffer.iter_at_offset(5), &buffer.end_iter());
+        insert_link(&buffer, "猫🐾", "mailto:cat@example.test");
+        buffer.insert(&mut buffer.end_iter(), "!");
+        buffer.insert(&mut buffer.iter_at_offset(6), "犬");
+        buffer.insert(&mut buffer.iter_at_offset(5), "→");
+        let edited = buffer_to_html(&buffer, &tags).unwrap();
+        assert!(edited.contains(r#"→<a href="mailto:cat@example.test"><b>猫犬🐾</b></a>!"#), "{edited}");
+
+        // Deleting the entire link must not attach its URL to replacement text.
+        buffer.delete(&mut buffer.iter_at_offset(6), &mut buffer.iter_at_offset(9));
+        buffer.insert(&mut buffer.iter_at_offset(6), "new");
+        let edited = buffer_to_html(&buffer, &tags).unwrap();
+        assert!(!edited.contains("href="), "{edited}");
+        assert_eq!(parse_simple_html(&edited).text, "• ✉️ →new!");
+
+        // A new link inserted into a link must split the original target.
+        buffer.set_text("");
+        insert_link(&buffer, "αβ", "https://one.test");
+        buffer.place_cursor(&buffer.iter_at_offset(1));
+        insert_link(&buffer, "📩", "https://two.test");
+        let split = parse_simple_html(&buffer_to_html(&buffer, &tags).unwrap());
+        assert_eq!(split.text, "α📩β");
+        assert_eq!(split.links, [
+            (0, 1, "https://one.test".into()),
+            (1, 2, "https://two.test".into()),
+            (2, 3, "https://one.test".into()),
+        ]);
     }
 
     #[test]
@@ -635,5 +818,7 @@ mod tests {
         assert!(!is_safe_link_url("file:///etc/passwd"));
         assert!(!is_safe_link_url("https://example.test/bad url"));
         assert!(!is_safe_link_url(""));
+        assert!(!is_safe_link_url("https://"));
+        assert!(!is_safe_link_url("mailto:"));
     }
 }

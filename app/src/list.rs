@@ -135,7 +135,9 @@ impl Ui {
                     .map(|m| (m.account.clone(), m.folder.clone(), m.uid))
                     .collect();
                 for m in &remote.1 {
-                    if have.insert((m.account.clone(), m.folder.clone(), m.uid)) {
+                    if have.insert((m.account.clone(), m.folder.clone(), m.uid))
+                        && self.store.is_current_message(m).unwrap_or(false)
+                    {
                         all.push(m.clone());
                     }
                 }
@@ -487,38 +489,26 @@ impl Ui {
             let is_vip = !m.from_addr.is_empty() && vip_addrs.contains(&m.from_addr.to_ascii_lowercase());
             self.list.append(&self.row(m, *g, &now, &sent_folders, show_acct_dot, is_vip));
         }
+        // A reused UID (or a surviving sibling in the same conversation)
+        // must not keep an obsolete sender and body in the reading pane.
+        let still_exists = self.current.borrow().as_ref()
+            .is_some_and(|c| self.store.is_current_message(c).unwrap_or(false));
         let keep = self.current.borrow().as_ref().and_then(|c| {
-            messages
-                .iter()
-                .position(|m| m.account == c.account && ((m.uid == c.uid && m.folder == c.folder) || m.thread_key == c.thread_key))
+            messages.iter().position(|m| {
+                m.account == c.account && ((m.uid == c.uid && m.folder == c.folder)
+                    || (self.settings.borrow().conversations && m.thread_key == c.thread_key))
+            })
         });
         *self.messages.borrow_mut() = messages;
         *self.groups.borrow_mut() = groups;
-        if !self.select_mode.get() {
-            match keep {
-                Some(i) => self.list.select_row(self.list.row_at_index(i as i32).as_ref()),
-                None => {
-                    // Keep the open message in the reading pane if it still exists in the
-                    // store (for example, after opening an unread message in the Unread view
-                    // or unflagging in Flagged); only clear when the message was actually
-                    // removed, moved, or closed.
-                    let still_exists = self.current.borrow().as_ref().is_some_and(|c| {
-                        self.store
-                            .account(&c.account)
-                            .ok()
-                            .flatten()
-                            .and_then(|a| self.store.message_in(&a, &c.folder, c.uid).ok().flatten())
-                            .is_some()
-                    });
-                    if still_exists {
-                        self.list.unselect_all();
-                    } else {
-                        *self.current.borrow_mut() = None;
-                        self.thread.borrow_mut().clear();
-                        self.show_current();
-                    }
-                }
-            }
+        if !still_exists {
+            *self.current.borrow_mut() = None;
+            self.thread.borrow_mut().clear();
+            self.show_current();
+        } else if !self.select_mode.get() {
+            // Keep reading when the message just left a filtered view
+            // (for example, opening an unread message in Unread).
+            self.list.select_row(keep.and_then(|i| self.list.row_at_index(i as i32)).as_ref());
         }
         self.busy.set(false);
         self.update_select_bar();
@@ -1223,5 +1213,21 @@ mod tests {
         assert_eq!(folder_label(&mk("[Google Mail]/Receipts", Role::Other)), "Receipts");
         assert_eq!(folder_label(&mk("[Gmail]/All Mail", Role::Archive)), "Archive");
         assert_eq!(folder_label(&mk("Work", Role::Other)), "Work");
+    }
+
+    #[test]
+    fn selected_rows_and_quick_replies_do_not_follow_recycled_uids() {
+        let store = hato_engine::Store::open_in_memory().unwrap();
+        store.fill_with_demo_mail(1_800_000_000).unwrap();
+        let mut row = store.all_inboxes(1).unwrap().pop().unwrap();
+        row.message_id = None;
+        let key = crate::msg_key(&row);
+        row.seen = !row.seen;
+        row.flagged = !row.flagged;
+        row.has_body = !row.has_body;
+        assert_eq!(key, crate::msg_key(&row));
+        row.subject.push_str(" replacement");
+        assert_ne!(key, crate::msg_key(&row));
+        assert_ne!(key, crate::quick_key(&row));
     }
 }

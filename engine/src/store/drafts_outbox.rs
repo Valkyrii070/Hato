@@ -1,13 +1,47 @@
 //! Local drafts, draft attachments, server-draft cleanup queue, and the offline Outbox.
 
-use super::{Account, Draft, MessageSummary, OutboxItem, Role, Store};
+use super::{Account, Draft, MessageSummary, OutboxClaim, OutboxItem, Role, Store};
 use crate::error::Result;
 use rusqlite::{params, OptionalExtension};
 
 impl Store {
     // ----- drafts -----
 
+    /// Detect a stale editor before presenting recovery options. Writes check
+    /// again inside their own transactions so this preview need not hold a lock.
+    pub fn draft_is_current(&self, d: &Draft) -> Result<bool> {
+        if d.id != 0 {
+            return Ok(self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM draft WHERE id=?1 AND revision=?2)",
+                params![d.id, d.revision], |r| r.get(0),
+            )?);
+        }
+        // Two windows may open the same server draft before its first auto-save.
+        // Once sync retires its deletion record the original must still exist
+        // in this account's Drafts folder. Standalone offline stores have none.
+        let Some(origin) = &d.origin_id else { return Ok(true) };
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM draft WHERE account=?1 AND (origin_id=?2 OR remote_id=?2))
+             AND NOT EXISTS(SELECT 1 FROM draft_gone WHERE account=?1 AND message_id=?2)
+             AND ((SELECT last_id FROM account_sequence WHERE singleton=1)=0 OR EXISTS(
+                 SELECT 1 FROM account a JOIN mailbox b ON b.account_id=a.id
+                 JOIN message m ON m.mailbox_id=b.id
+                 WHERE a.name=?1 AND b.role=?3 AND m.message_id=?2))",
+            params![d.account, origin, Role::Drafts.as_str()], |r| r.get(0),
+        )?)
+    }
+
+    pub(super) fn check_draft(&self, d: &Draft) -> Result<()> {
+        if !self.draft_is_current(d)? {
+            return Err(crate::Error::Other(
+                "Draft changed or removed. Close this window to save your changes as a copy.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Saves a draft and returns its id. A draft with id 0 is saved as new.
+    /// For another edit, reload the draft or increment its revision after an update.
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
         self.in_transaction(|| {
             self.check_mail_owner(&d.account)?;
@@ -25,6 +59,7 @@ impl Store {
                 )?;
                 return Ok(id);
             }
+            self.check_draft(d)?;
             // Moving a draft changes the account responsible for uploading it.
             // Only the old account can clean up the engine's prior upload.
             // Leave the original written by another device on its own server.
@@ -54,6 +89,9 @@ impl Store {
         now: i64,
     ) -> Result<i64> {
         self.in_transaction(|| {
+            if d.id == 0 {
+                self.check_draft(d)?;
+            }
             let id = self.save_draft(d, now)?;
             self.conn.execute("DELETE FROM draft_file WHERE draft_id=?1", params![id])?;
             for (i, a) in attachments.iter().enumerate() {
@@ -63,6 +101,22 @@ impl Store {
                 )?;
             }
             Ok(id)
+        })
+    }
+
+    /// Never load new attachments into a composer displaying an older draft.
+    pub fn draft_files_for_edit(&self, d: &Draft) -> Result<Vec<crate::Attachment>> {
+        self.in_transaction(|| {
+            self.check_draft(d)?;
+            self.draft_attachments(d.id)
+        })
+    }
+
+    /// Discard only the copy still owned by this editor.
+    pub fn discard_draft(&self, d: &Draft) -> Result<()> {
+        self.in_transaction(|| {
+            self.check_draft(d)?;
+            self.delete_draft(d.id)
         })
     }
 
@@ -193,6 +247,7 @@ impl Store {
         let rows = st.query_map(params![only_changed_of], |r| {
             let draft = Draft {
                 id: r.get(0)?,
+                revision: r.get(14)?,
                 account: r.get(1)?,
                 to: r.get(2)?,
                 cc: r.get(3)?,
@@ -212,7 +267,8 @@ impl Store {
                 origin_id: r.get(10)?,
                 bcc: r.get(11)?,
             };
-            Ok((draft, r.get(14)?))
+            let revision = draft.revision;
+            Ok((draft, revision))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -266,9 +322,12 @@ impl Store {
         if out.to.iter().chain(&out.cc).chain(&out.bcc).any(|a| a.contains(['\r', '\n'])) {
             return Err(crate::Error::Other("An email address contains a line break.".into()));
         }
+        // Freeze the primary sender as well as aliases. Otherwise a scheduled
+        // message silently follows a later change to the account's From address.
         self.conn.execute(
             "INSERT INTO outbox(id, account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at, from_addr, from_name, reply_to)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+                     COALESCE(?13, (SELECT from_addr FROM account WHERE name=?2)),?14,?15)",
             params![
                 id,
                 account_name,
@@ -422,9 +481,17 @@ impl Store {
         now: i64,
         until: i64,
         manual: bool,
-    ) -> Result<Option<OutboxItem>> {
+    ) -> Result<OutboxClaim> {
         self.in_transaction(|| {
-            self.check_account(account)?;
+            // A worker may have been started before a settings change. Leave
+            // the queue untouched for the worker with the current credentials.
+            if !self.account(&account.name)?.is_some_and(|current| {
+                current.id == account.id && current.smtp == account.smtp
+                    && current.username == account.username && current.oauth == account.oauth
+                    && current.goa == account.goa
+            }) {
+                return Err(crate::Error::Other("Sending settings changed. Check the Outbox.".into()));
+            }
             let changed = self.conn.execute(
                 "UPDATE outbox SET claim_until=?4, error='Delivery in progress or interrupted. Check Sent before retrying.'
                  WHERE id=?1 AND account=?2 AND error IS NULL AND claim_until IS NULL
@@ -432,9 +499,20 @@ impl Store {
                 params![id, account.name, now, until, manual],
             )?;
             if changed == 0 {
-                return Ok(None);
+                return Ok(OutboxClaim::Waiting);
             }
-            Ok(self.load_outgoing(Some(id))?.pop())
+            let Some(item) = self.load_outgoing(Some(id))?.pop() else { return Ok(OutboxClaim::Waiting) };
+            if let Some(from) = &item.message.from_addr {
+                let primary = account.smtp.as_ref().is_some_and(|smtp| smtp.from_addr.eq_ignore_ascii_case(from));
+                if !primary && !self.aliases(&account.name)?.iter().any(|alias| {
+                    alias.address.eq_ignore_ascii_case(from)
+                        && alias.reply_to.trim() == item.message.reply_to.as_deref().unwrap_or("").trim()
+                }) {
+                    self.refuse_outgoing(id, until, "Sender changed. Review the From address before sending.")?;
+                    return Ok(OutboxClaim::SenderChanged);
+                }
+            }
+            Ok(OutboxClaim::Ready(Box::new(item)))
         })
     }
 

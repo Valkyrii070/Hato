@@ -35,7 +35,7 @@ pub enum SmtpSecurity {
 }
 
 /// Where and as whom this account sends mail.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Smtp {
     pub host: String,
     pub port: u16,
@@ -171,6 +171,13 @@ pub struct OutboxItem {
     pub error: Option<String>,
 }
 
+/// A blocked sender needs review, unlike an item waiting for its schedule.
+pub(crate) enum OutboxClaim {
+    Ready(Box<OutboxItem>),
+    Waiting,
+    SenderChanged,
+}
+
 /// A change queued for the server, with the folder it applies to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
@@ -185,6 +192,9 @@ pub struct Draft {
     pub from_addr: Option<String>,
     /// 0 for a draft that has not been saved yet.
     pub id: i64,
+    /// Local edit generation, including attachment-only changes. Starts at
+    /// zero on insert and advances by one on each successful update.
+    pub revision: i64,
     pub account: String,
     pub to: String,
     pub cc: String,
@@ -309,6 +319,11 @@ CREATE TABLE IF NOT EXISTS mailbox (
   last_sync INTEGER,
   UNIQUE(account_id, name)
 );
+CREATE TABLE IF NOT EXISTS mailbox_sequence (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  last_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO mailbox_sequence(singleton,last_id) SELECT 1,COALESCE(MAX(id),0) FROM mailbox;
 CREATE TABLE IF NOT EXISTS message (
   mailbox_id INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
   uid INTEGER NOT NULL,
@@ -599,6 +614,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         "UPDATE message SET thread_key = COALESCE(message_id, 'uid:' || mailbox_id || ':' || uid)
          WHERE thread_key IS NULL;
          CREATE INDEX IF NOT EXISTS pending_by_token ON pending(token);
+         CREATE INDEX IF NOT EXISTS pending_by_message ON pending(account_id, mailbox, uid, kind);
+         CREATE INDEX IF NOT EXISTS stash_by_message ON undo_stash(mailbox_id, uid);
+         CREATE INDEX IF NOT EXISTS stash_by_pending ON undo_stash(pending_id);
          CREATE INDEX IF NOT EXISTS message_by_thread ON message(mailbox_id, thread_key);",
     )?;
     // Version 2 keys message_fts.rowid to message.rowid for O(log N) updates/deletes.

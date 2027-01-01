@@ -76,6 +76,20 @@ impl Store {
 
     pub(crate) fn remove_message(&self, mailbox_id: i64, uid: u32) -> Result<()> {
         self.in_transaction(|| {
+            self.conn.execute(
+                "DELETE FROM reminder WHERE uid=?2 AND (account, folder) = (
+                     SELECT a.name, b.name FROM mailbox b JOIN account a ON a.id=b.account_id WHERE b.id=?1
+                 )",
+                params![mailbox_id, uid],
+            )?;
+            self.hide_message(mailbox_id, uid)
+        })
+    }
+
+    /// A queued move hides the message but keeps its reminder until the
+    /// server confirms the move. Undo or a refusal can still restore it.
+    pub(super) fn hide_message(&self, mailbox_id: i64, uid: u32) -> Result<()> {
+        self.in_transaction(|| {
             let rowid: Option<i64> = self
                 .conn
                 .query_row(
@@ -224,6 +238,21 @@ impl Store {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Read only the part belonging to the displayed message. The user may
+    /// have opened a save dialog just before the server replaced this UID.
+    pub fn cached_part_of(&self, m: &MessageSummary, section: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn.query_row(
+            "SELECT p.data FROM message_part p
+             JOIN message m ON m.mailbox_id=p.mailbox_id AND m.uid=p.uid
+             JOIN mailbox b ON m.mailbox_id=b.id JOIN account a ON b.account_id=a.id
+             WHERE a.name=?1 AND b.name=?2 AND m.uid=?3
+               AND m.message_id IS ?4 AND m.from_addr=?5 AND m.date=?6
+               AND m.subject=?7 AND m.size=?8 AND p.section=?9 AND p.data IS NOT NULL",
+            params![m.account, m.folder, m.uid, m.message_id, m.from_addr, m.date, m.subject, m.size, section],
+            |r| r.get(0),
+        ).optional()?)
     }
 
     pub(crate) fn part_info(
@@ -548,6 +577,20 @@ impl Store {
     /// The saved copy of a message body, if it has been downloaded.
     pub fn body(&self, account: &Account, uid: u32) -> Result<Option<MessageBody>> {
         self.body_in(account, "INBOX", uid)
+    }
+
+    /// True while this selection still identifies the same message. Flags
+    /// and cached body state may change without invalidating the selection.
+    pub fn is_current_message(&self, m: &MessageSummary) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message m
+             JOIN mailbox b ON m.mailbox_id=b.id JOIN account a ON b.account_id=a.id
+             WHERE a.name=?1 AND b.name=?2 AND m.uid=?3
+               AND m.message_id IS ?4 AND m.from_addr=?5 AND m.date=?6
+               AND m.subject=?7 AND m.size=?8)",
+            params![m.account, m.folder, m.uid, m.message_id, m.from_addr, m.date, m.subject, m.size],
+            |r| r.get(0),
+        )?)
     }
 
     /// The saved body of the message a summary stands for.

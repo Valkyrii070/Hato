@@ -11,7 +11,8 @@ const UNDO: &str = "Delivery paused for Undo Send. Review before sending.";
 impl Store {
     /// Pause before opening a queued message. A sync that already claimed the
     /// row wins. Never let a stale list selection edit another revision.
-    pub fn pause_outgoing_edit(&self, item: &OutboxItem, now: i64) -> Result<()> {
+    /// Use the returned id for all further operations on this edit.
+    pub fn pause_outgoing_edit(&self, item: &OutboxItem, now: i64) -> Result<i64> {
         self.in_transaction(|| {
             let current = self.load_outgoing(Some(item.id))?.pop();
             if !current.is_some_and(|i| {
@@ -33,8 +34,26 @@ impl Store {
             if changed != 1 {
                 return Err(Error::Other("Delivery is already in progress.".into()));
             }
-            Ok(())
+            let Some(reason) = &item.error else { return Ok(item.id) };
+            // Reopening a held message takes over from an old editor or Undo
+            // timer, possibly in another process. Retire their handle before
+            // they can resume, discard or replace this revision.
+            let id = self.queue_outgoing_at(&item.account, &item.message, item.created, item.send_at)?;
+            self.conn.execute(
+                "UPDATE outbox SET error=?1 WHERE id=?2",
+                params![if reason == UNDO { EDITING } else { reason.as_str() }, id],
+            )?;
+            self.remove_outgoing(item.id)?;
+            Ok(id)
         })
+    }
+
+    /// Recovered rows have a new id, so an old editor can offer Save Copy.
+    pub fn outgoing_edit_is_current(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND error IS NOT NULL)",
+            [id], |r| r.get(0),
+        )?)
     }
 
     /// Only resume messages that this edit paused. Refused or interrupted
@@ -68,6 +87,7 @@ impl Store {
         undo: bool,
     ) -> Result<i64> {
         self.in_transaction(|| {
+            self.check_draft(draft)?;
             let id = match editing {
                 Some(id) => self.replace_outgoing_at(id, &draft.account, message, now, send_at)?,
                 None => self.queue_outgoing_at(&draft.account, message, now, send_at)?,
@@ -77,15 +97,6 @@ impl Store {
                     .execute("UPDATE outbox SET error=?1 WHERE id=?2", params![UNDO, id])?;
             }
             if draft.id != 0 {
-                if !self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM draft WHERE id=?1)",
-                    [draft.id],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    return Err(Error::Other(
-                        "Draft already sent or removed. Check the Outbox.".into(),
-                    ));
-                }
                 self.draft_sent(draft.id)?;
             } else if draft.origin_id.is_some() {
                 self.draft_sent(self.save_draft(draft, now)?)?;

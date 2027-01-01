@@ -2,16 +2,17 @@
 //! IMAP `IDLE`, folder classification, draft upload, and batched pending actions.
 
 use super::bodystructure::{
-    expand_vanished_in, format_seen_state, parse_body, parse_header_fetch, parse_seen_state,
+    expand_vanished_in, format_seen_state, parse_body, parse_header_fetch, parse_seen_state, ParsedHeaders,
 };
 use super::transport::{idle_step_limit, stalled};
 use super::{Session, SyncReport, UidScope, BODY_DOWNLOAD_MAX_BYTES, BODY_DOWNLOAD_MAX_COUNT, FIRST_SYNC_WINDOW};
 use crate::error::{Error, Result};
 use crate::store::{Account, Action, Pending, Role, Store};
-use async_imap::imap_proto::{AttributeValue, Response, Status, StatusAttribute};
-use async_imap::types::{NameAttribute, UnsolicitedResponse};
+use async_imap::error::Error as ImapError;
+use async_imap::imap_proto::{AttributeValue, MailboxDatum, MailboxListData, Response, Status, StatusAttribute};
+use async_imap::types::NameAttribute;
 use futures::TryStreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -121,11 +122,8 @@ where
     }
     s.select(folder).await?;
     let query = format!("HEADER Message-ID \"<{message_id}>\"");
-    let found = s.uid_search(&query).await?;
+    let found = search_uids(s, &query).await?;
     if found.is_empty() {
-        // async-imap returns an empty set for a refused UID SEARCH; confirm
-        // the server accepted the search before treating the draft copy as gone.
-        s.run_command_and_check_ok(format!("UID SEARCH {query}")).await?;
         return Ok(());
     }
     if !uidplus {
@@ -139,7 +137,78 @@ where
     delete_uids(s, &set).await
 }
 
+/// async-imap's LIST and SEARCH readers stop on any completion or EOF.
+/// These results can trigger local mailbox removal or remote draft deletion,
+/// so keep all rows provisional until the server confirms the matching tag.
+async fn mailbox_data<S>(
+    s: &mut Session<S>,
+    command: String,
+    mut collect: impl FnMut(&MailboxDatum<'_>),
+) -> async_imap::error::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let tag = s.run_command(command).await?;
+    while let Some(response) = s.read_response().await? {
+        match response.parsed() {
+            Response::Done { tag: received, status, outcome } if received == &tag => {
+                let reason = || outcome.information.as_deref().unwrap_or("command refused").to_string();
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No => Err(ImapError::No(reason())),
+                    Status::Bad => Err(ImapError::Bad(reason())),
+                    _ => Err(ImapError::ConnectionLost),
+                };
+            }
+            Response::Done { .. } | Response::Data { status: Status::Bye, .. } => break,
+            Response::MailboxData(row) => collect(row),
+            _ => {}
+        }
+    }
+    Err(ImapError::ConnectionLost)
+}
+
+pub(super) async fn search_uids<S>(s: &mut Session<S>, query: &str) -> async_imap::error::Result<HashSet<u32>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let mut found = HashSet::new();
+    mailbox_data(s, format!("UID SEARCH {query}"), |row| {
+        if let MailboxDatum::Search(uids) = row {
+            found.extend(uids.iter().copied());
+        }
+    }).await?;
+    Ok(found)
+}
+
 type Special = Role;
+type FolderListing = (Vec<(String, Role)>, HashMap<String, (u32, u32)>);
+
+async fn folder_listing<S>(s: &mut Session<S>, suffix: &str) -> async_imap::error::Result<FolderListing>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let mut names = Vec::new();
+    let mut counts = HashMap::new();
+    mailbox_data(s, format!("LIST \"\" \"*\"{suffix}"), |row| match row {
+        MailboxDatum::List(name) => names.push(name.clone().into_owned()),
+        MailboxDatum::Status { mailbox, status } => {
+            let (mut exists, mut unseen) = (None, None);
+            for attr in status {
+                match attr {
+                    StatusAttribute::Messages(n) => exists = Some(*n),
+                    StatusAttribute::Unseen(n) => unseen = Some(*n),
+                    _ => {}
+                }
+            }
+            if let (Some(total), Some(unread)) = (exists, unseen) {
+                counts.insert(mailbox.to_string(), (total, unread));
+            }
+        }
+        _ => {}
+    }).await?;
+    Ok((classify_folders(&names), counts))
+}
 
 /// The folders on the server and what each is for: by the role the server
 /// reports, or failing that by the names servers commonly use.
@@ -147,75 +216,49 @@ pub(super) async fn list_folders<S>(s: &mut Session<S>) -> Result<Vec<(String, R
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
-    Ok(classify_folders(&names))
+    Ok(folder_listing(s, "").await?.0)
 }
 
 /// Like `list_folders`, also returning `(MESSAGES, UNSEEN)` counts for every
 /// folder in a single round-trip when the server advertises RFC 5819 `LIST-STATUS`.
-pub(super) async fn list_folders_with_status<S>(s: &mut Session<S>) -> Result<(Vec<(String, Role)>, HashMap<String, (u32, u32)>)>
+pub(super) async fn list_folders_with_status<S>(s: &mut Session<S>) -> Result<FolderListing>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    let caps = s.capabilities().await.ok();
-    let has_list_status = caps.as_ref().map(|c| c.has_str("LIST-STATUS")).unwrap_or(false);
-    if has_list_status {
-        let pattern = if caps.as_ref().map(|c| c.has_str("SPECIAL-USE")).unwrap_or(false) {
-            "\"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))"
-        } else {
-            "\"*\" RETURN (STATUS (MESSAGES UNSEEN))"
-        };
-        while s.unsolicited_responses.try_recv().is_ok() {}
-        let listed: Option<Vec<_>> = match s.list(Some(""), Some(pattern)).await {
-            Ok(stream) => stream.try_collect().await.ok(),
-            Err(_) => None,
-        };
-        if let Some(names) = listed {
-            let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
-            while let Ok(unsol) = s.unsolicited_responses.try_recv() {
-                if let UnsolicitedResponse::Status { mailbox, attributes } = unsol {
-                    let mut exists: Option<u32> = None;
-                    let mut unseen: u32 = 0;
-                    for attr in attributes {
-                        match attr {
-                            StatusAttribute::Messages(n) => exists = Some(n),
-                            StatusAttribute::Unseen(n) => unseen = n,
-                            _ => {}
-                        }
-                    }
-                    if let Some(total) = exists {
-                        let key = if mailbox.eq_ignore_ascii_case("INBOX") {
-                            "INBOX".to_string()
-                        } else {
-                            mailbox
-                        };
-                        counts.insert(key, (total, unseen));
-                    }
-                }
+    if let Ok(caps) = s.capabilities().await {
+        if caps.has_str("LIST-STATUS") {
+            let suffix = if caps.has_str("SPECIAL-USE") {
+                " RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))"
+            } else {
+                " RETURN (STATUS (MESSAGES UNSEEN))"
+            };
+            // A server may advertise LIST-STATUS yet reject this combination.
+            // Only retry on a clean refusal, never on a broken connection.
+            match folder_listing(s, suffix).await {
+                Err(ImapError::No(_) | ImapError::Bad(_)) => {}
+                other => return Ok(other?),
             }
-            return Ok((classify_folders(&names), counts));
         }
     }
-    let folders = list_folders(s).await?;
-    Ok((folders, HashMap::new()))
+    Ok(folder_listing(s, "").await?)
 }
 
-fn classify_folders(names: &[async_imap::types::Name]) -> Vec<(String, Role)> {
+fn classify_folders(names: &[MailboxListData<'_>]) -> Vec<(String, Role)> {
     let mut out: Vec<(String, Role)> = Vec::new();
     let mut all_mail_idx: Option<usize> = None;
     for n in names {
-        if n.attributes().iter().any(|a| match a {
+        if n.name_attributes.iter().any(|a| match a {
             NameAttribute::NoSelect | NameAttribute::Flagged => true,
             NameAttribute::Extension(c) => c.eq_ignore_ascii_case("\\NonExistent"),
             _ => false,
         }) {
             continue;
         }
-        let name = n.name().to_string();
+        let name = n.name.to_string();
         let role = if name.eq_ignore_ascii_case("INBOX") {
             Role::Inbox
         } else {
-            n.attributes()
+            n.name_attributes
                 .iter()
                 .find_map(|a| match a {
                     NameAttribute::Archive => Some(Role::Archive),
@@ -227,7 +270,7 @@ fn classify_folders(names: &[async_imap::types::Name]) -> Vec<(String, Role)> {
                 })
                 .unwrap_or(Role::Other)
         };
-        if role == Role::Other && n.attributes().iter().any(|a| matches!(a, NameAttribute::All)) {
+        if role == Role::Other && n.name_attributes.iter().any(|a| matches!(a, NameAttribute::All)) {
             all_mail_idx = Some(out.len());
         }
         out.push((if role == Role::Inbox { "INBOX".to_string() } else { name }, role));
@@ -645,6 +688,76 @@ fn incomplete_fetch() -> Error {
     Error::Other("The mail server returned an incomplete response. Sync again to retry.".into())
 }
 
+/// A search result must use the same identity and threading rules as synced
+/// mail. Call within the transaction that checked the mailbox generation.
+pub(super) fn cache_header(
+    store: &Store,
+    account: &Account,
+    mailbox_id: i64,
+    uid: u32,
+    p: ParsedHeaders,
+) -> Result<()> {
+    // A reply whose References were cut short still names its parent:
+    // follow the parent into the conversation it belongs to.
+    let thread_key = match p.root {
+        Some(root) => store.thread_of(account.id, &root)?.unwrap_or(root),
+        None => p.message_id.clone().unwrap_or_else(|| format!("uid:{mailbox_id}:{uid}")),
+    };
+    store.insert_message(
+        mailbox_id,
+        uid,
+        &p.subject,
+        &p.from_name,
+        &p.from_addr,
+        p.date,
+        p.seen,
+        p.flagged,
+        p.size,
+        p.message_id.as_deref(),
+        &thread_key,
+        &p.recipients,
+    )?;
+    if let Some(id) = &p.message_id {
+        store.adopt_thread(account.id, id, &thread_key)?;
+    }
+    Ok(())
+}
+
+/// A queued move removes its local row immediately. The server can still
+/// report the UID until the next sync sends the operation.
+pub(super) fn hidden_uids(store: &Store, account: &Account, folder: &str) -> Result<HashSet<u32>> {
+    Ok(store.pending(account.id)?.into_iter()
+        .filter(|(_, name, _)| name == folder)
+        .filter_map(|(_, _, action)| match action {
+            Pending::Move { uid, .. }
+            | Pending::Act(Action::Archive { uid } | Action::Junk { uid } | Action::Delete { uid }) => Some(uid),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Both sync and remote search request explicit UID sets. Ignore unsolicited
+/// flag updates and require a header for each UID before publishing a batch.
+pub(super) async fn fetch_headers<S>(s: &mut Session<S>, uids: &[u32]) -> Result<Vec<(u32, ParsedHeaders)>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    let set = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+    let fetches: Vec<_> = s
+        .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+        .await?
+        .try_collect()
+        .await?;
+    let headers: HashMap<_, _> = fetches.iter()
+        .filter(|f| f.header().is_some())
+        .filter_map(|f| Some((f.uid?, f)))
+        .collect();
+    uids.iter().map(|&uid| {
+        let f = headers.get(&uid).ok_or_else(incomplete_fetch)?;
+        Ok((uid, parse_header_fetch(f)))
+    }).collect()
+}
+
 /// async-imap 0.12's FETCH stream stops at *any* matching completion,
 /// including NO/BAD. Never infer deleted mail or advance a change counter
 /// from a partial index. Read through the matching OK before publishing it.
@@ -787,8 +900,11 @@ where
     // 1. Discover loaded range and list any newly arrived UIDs first.
     let known = store.uids(mailbox_id)?;
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
-    // A large folder seen for the first time: take only its newest part.
-    if known.is_empty() && mailbox.exists > FIRST_SYNC_WINDOW && store.floor_uid(mailbox_id)? <= 1 {
+    // A few remote search hits can predate the first sync. They do not
+    // mean the rest of this folder has been loaded.
+    if mailbox.exists > FIRST_SYNC_WINDOW && current_floor <= 1
+        && (known.is_empty() || !store.has_synced(mailbox_id)?)
+    {
         let position = mailbox.exists - FIRST_SYNC_WINDOW + 1;
         let uid = uid_at_position(s, position).await?;
         scope.write(store, || store.set_floor_uid(mailbox_id, uid))?;
@@ -848,14 +964,27 @@ where
     // Messages the server has in the known range that the local copy lacks,
     // for example after a queued archive or delete was refused.
     let mut missing: Vec<u32> = Vec::new();
-    if max_uid >= floor && max_uid > 0 {
+    if !known.is_empty() {
         let modifier = match diff_mode {
             DiffMode::Qresync(since) => format!(" (CHANGEDSINCE {since} VANISHED)"),
             DiffMode::ChangedSince(since) => format!(" (CHANGEDSINCE {since})"),
             DiffMode::FullScan => String::new(),
         };
         let full = matches!(diff_mode, DiffMode::FullScan);
-        let index = fetch_index(s, format!("UID FETCH {floor}:{max_uid} (UID FLAGS){modifier}")).await?;
+        let mut index = if max_uid >= floor {
+            fetch_index(s, format!("UID FETCH {floor}:{max_uid} (UID FLAGS){modifier}")).await?
+        } else {
+            MailboxIndex::default()
+        };
+        // Search can cache individual older messages without loading the
+        // gap. Check only those UIDs for flag changes and remote expunges.
+        let older: Vec<_> = known.iter().filter(|(uid, _, _)| *uid < floor).map(|row| row.0).collect();
+        for chunk in older.chunks(100) {
+            let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            let extra = fetch_index(s, format!("UID FETCH {set} (UID FLAGS)")).await?;
+            index.positions.extend(extra.positions);
+            index.flags.extend(extra.flags);
+        }
         if index.positions.iter().any(|(_, uid)| !index.flags.contains_key(uid)) {
             return Err(incomplete_fetch());
         }
@@ -869,7 +998,7 @@ where
         }
         scope.write(store, || {
             for (uid, old_flags) in local {
-                if vanished.binary_search(&uid).is_ok() || (full && !index.flags.contains_key(&uid)) {
+                if vanished.binary_search(&uid).is_ok() || ((full || uid < floor) && !index.flags.contains_key(&uid)) {
                     store.remove_message(mailbox_id, uid)?;
                     report.removed += 1;
                 } else if let Some(&flags) = index.flags.get(&uid) {
@@ -886,47 +1015,12 @@ where
     // 3. Download headers for newly arrived and missing messages in 200-UID chunks.
     let mut new_uids: Vec<(u32, u32)> = Vec::new();
     for chunk in fresh.chunks(200).chain(missing.chunks(200)) {
-        let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-        let fetches: Vec<_> = s
-            .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
-            .await?
-            .try_collect()
-            .await?;
-        // These batches have explicit UID sets. Require a payload for each
-        // requested UID and ignore unrelated, unsolicited flag updates.
-        let headers: HashMap<_, _> = fetches.iter()
-            .filter(|f| f.header().is_some())
-            .filter_map(|f| Some((f.uid?, f)))
-            .collect();
+        let headers = fetch_headers(s, chunk).await?;
         scope.write(store, || {
-            for &uid in chunk {
-                let f = headers.get(&uid).ok_or_else(incomplete_fetch)?;
-                let p = parse_header_fetch(f);
-                // A reply whose References were cut short still names its parent:
-                // follow the parent into the conversation it belongs to.
-                let thread_key = match p.root {
-                    Some(root) => store.thread_of(account.id, &root)?.unwrap_or(root),
-                    None => p.message_id.clone().unwrap_or_else(|| format!("uid:{mailbox_id}:{uid}")),
-                };
-                store.insert_message(
-                    mailbox_id,
-                    uid,
-                    &p.subject,
-                    &p.from_name,
-                    &p.from_addr,
-                    p.date,
-                    p.seen,
-                    p.flagged,
-                    p.size,
-                    p.message_id.as_deref(),
-                    &thread_key,
-                    &p.recipients,
-                )?;
-                if let Some(id) = &p.message_id {
-                    store.adopt_thread(account.id, id, &thread_key)?;
-                }
-                report.added += 1;
+            for (uid, p) in headers {
                 new_uids.push((uid, p.size));
+                cache_header(store, account, mailbox_id, uid, p)?;
+                report.added += 1;
             }
             Ok(())
         })?;
