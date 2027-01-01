@@ -1,0 +1,55 @@
+name: Hato loopback endurance
+on:
+  push:
+    branches: [codex/hato-hybrid-ui]
+    paths:
+      - .github/workflows/endurance.yml
+      - engine/tests/endurance.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hato-endurance
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    # Opt in explicitly. Routine development pushes must never start a soak.
+    if: github.repository == 'Valkyrii070/Hato' && startsWith(github.event.head_commit.message, '[hato-soak] ')
+    name: 'Endurance ${{ matrix.segment }} of 15'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 335
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        segment: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify reconnects and competing writers
+        run: cargo test --locked --test editor_races --test reconnect_stress --test interaction_stress
+      - name: Exercise one engine process for 4 hours 48 minutes
+        env:
+          HATO_SOAK_SECONDS: '17280'
+        run: |
+          set -o pipefail
+          cargo test --locked --test endurance -- --ignored --exact endurance --nocapture 2>&1 | tee "$RUNNER_TEMP/soak.log"
+          grep -Eq "^soak complete elapsed_s=[0-9]+ cycles=[1-9][0-9]* " "$RUNNER_TEMP/soak.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/soak.log"
+      - name: Summarize this segment
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/soak.log" ]]; then
+            echo '    Segment log (last 12 lines)' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 12 "$RUNNER_TEMP/soak.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          fi
