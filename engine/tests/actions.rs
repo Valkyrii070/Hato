@@ -64,7 +64,7 @@ async fn archive_moves_the_message_to_the_archive_folder() {
 }
 
 #[tokio::test]
-async fn delete_goes_to_trash_even_on_servers_without_move() {
+async fn delete_without_move_requires_uidplus_before_copying_to_trash() {
     for uidplus in [true, false] {
         let (port, server) = start().await;
         {
@@ -74,7 +74,17 @@ async fn delete_goes_to_trash_even_on_servers_without_move() {
         }
         let (store, account) = synced(port).await;
 
-        let folder = delete(&store, &account, TEST_PASSWORD, 2).await.unwrap();
+        let result = delete(&store, &account, TEST_PASSWORD, 2).await;
+        if !uidplus {
+            assert!(result.unwrap_err().to_string().contains("UIDPLUS"));
+            let s = server.lock().unwrap();
+            assert_eq!(s.folder("INBOX").messages.len(), 3);
+            assert!(s.folder("INBOX").messages.iter().all(|m| !m.has("\\Deleted")));
+            assert!(s.folder("Deleted Messages").messages.is_empty());
+            assert!(store.message(&account, 2).unwrap().is_some());
+            continue;
+        }
+        let folder = result.unwrap();
         assert_eq!(folder, "Deleted Messages", "found by name when the server reports no role");
         {
             let s = server.lock().unwrap();

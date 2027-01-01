@@ -32,7 +32,7 @@ pub use parts::{
     attachment_data, attachments, html_with_inline_images, recipients, reply_address, split_addresses,
     unsubscribe_info, AttachmentInfo, Recipients, UnsubscribeInfo,
 };
-pub use send::{flush_outbox, send_message, Attachment, OutboxReport, Outgoing, SendReport};
+pub use send::{flush_outbox, flush_outbox_due, flush_outbox_item, send_message, Attachment, OutboxReport, Outgoing, SendReport};
 pub use store::{
     Account, Action, Alias, Contact, Conversation, Draft, Folder, MessageBody, MessageSummary, OutboxItem,
     RemoteAttachment, Role, Security, Smtp, SmtpSecurity, Store, Vip,

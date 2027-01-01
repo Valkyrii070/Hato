@@ -164,9 +164,13 @@ async fn new_mail_is_announced_while_waiting() {
     assert!(started.elapsed() >= Duration::from_millis(280));
 
     // Mail arrives during the wait: it returns at once, long before the limit.
+    // Under load a fixed delay could inject mail before the server entered
+    // IDLE, making the new message part of the initial snapshot.
+    let (ready, idling) = tokio::sync::oneshot::channel();
+    server.lock().unwrap().idle_ready = Some(ready);
     let server2 = server.clone();
     let arrive = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        idling.await.unwrap();
         let mut s = server2.lock().unwrap();
         let uid = s.next_uid;
         s.next_uid += 1;

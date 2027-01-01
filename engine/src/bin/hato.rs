@@ -237,26 +237,33 @@ async fn run(args: Vec<String>) -> Result<()> {
                 let password = password_for(&account)?;
                 // One account failing does not stop the others.
                 match sync_inbox(&store, &account, &password).await {
-                    Ok(r) => println!(
-                        "{}: in step. {} on server, {} new ({} downloaded), {} removed, {} flag changes{}{}{}",
-                        account.name,
-                        r.total_on_server,
-                        r.added,
-                        r.bodies_downloaded,
-                        r.removed,
-                        r.flags_changed,
-                        if r.rebuilt { " (local copy rebuilt)" } else { "" },
-                        if r.actions_sent > 0 {
-                            format!(", {} offline actions carried out", r.actions_sent)
-                        } else {
-                            String::new()
-                        },
-                        if r.actions_failed > 0 {
-                            format!(", {} offline actions refused and undone", r.actions_failed)
-                        } else {
-                            String::new()
+                    Ok(r) => {
+                        println!(
+                            "{}: {} on server, {} new ({} downloaded), {} removed, {} flag changes{}{}{}",
+                            account.name,
+                            r.total_on_server,
+                            r.added,
+                            r.bodies_downloaded,
+                            r.removed,
+                            r.flags_changed,
+                            if r.rebuilt { " (local copy rebuilt)" } else { "" },
+                            if r.actions_sent > 0 {
+                                format!(", {} offline actions carried out", r.actions_sent)
+                            } else {
+                                String::new()
+                            },
+                            if r.actions_failed > 0 {
+                                format!(", {} offline actions not applied", r.actions_failed)
+                            } else {
+                                String::new()
+                            }
+                        );
+                        for warning in r.warnings {
+                            eprintln!("{}: {warning}", account.name);
+                            failed = true;
                         }
-                    ),
+                        failed |= r.actions_failed > 0;
+                    }
                     Err(e) => {
                         failed = true;
                         eprintln!("{}: {e}", account.name);

@@ -85,6 +85,7 @@ async fn remove_account_cleans_undo_stash_draft_gone_and_lightweight_counts() {
         bcc: String::new(),
         remote_id: None,
         origin_id: None,
+        from_addr: None,
         subject: "Draft".into(),
         body: "Hello".into(),
         html: None,

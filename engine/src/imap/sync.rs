@@ -5,7 +5,7 @@ use super::bodystructure::{
     expand_vanished_in, flags_of, format_seen_state, parse_body, parse_header_fetch, parse_seen_state,
 };
 use super::transport::{idle_step_limit, stalled};
-use super::{Session, SyncReport, BODY_DOWNLOAD_MAX_BYTES, BODY_DOWNLOAD_MAX_COUNT, FIRST_SYNC_WINDOW};
+use super::{Session, SyncReport, UidScope, BODY_DOWNLOAD_MAX_BYTES, BODY_DOWNLOAD_MAX_COUNT, FIRST_SYNC_WINDOW};
 use crate::error::{Error, Result};
 use crate::store::{Account, Action, Pending, Role, Store};
 use async_imap::imap_proto::{Response, StatusAttribute};
@@ -73,25 +73,23 @@ where
 {
     let caps = s.capabilities().await?;
     let uidplus = caps.has_str("UIDPLUS");
-    for gone in store.drafts_gone(&account.name)? {
-        remove_by_message_id(s, folder, &gone, uidplus).await?;
-        store.draft_gone_done(&account.name, &gone)?;
-    }
-    for draft in store.changed_drafts(&account.name)? {
+    for (draft, revision) in store.changed_drafts(&account.name)? {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let copy_id = crate::drafts::new_copy_id(account, &draft, now.as_nanos());
-        let files = store.draft_attachments(draft.id)?;
+        let Some(files) = store.upload_files(draft.id, revision)? else { continue };
         let raw = crate::drafts::draft_raw(account, &draft, &files, &copy_id, now.as_secs() as i64);
         s.append(folder, Some("(\\Draft \\Seen)"), None, &raw).await?;
         // Record the new remote copy and queue old copy cleanup atomically so
         // an interrupted delete never leaks an orphan copy on the server.
-        store.draft_uploaded_replacing(draft.id, &copy_id, draft.updated, &account.name, draft.remote_id.as_deref())?;
-        if let Some(old) = &draft.remote_id {
-            remove_by_message_id(s, folder, old, uidplus).await?;
-            store.draft_gone_done(&account.name, old)?;
-        }
+        store.draft_uploaded_replacing(&draft, revision, &copy_id)?;
+    }
+    // Upload new drafts even if cleanup is blocked. Replacements have queued
+    // their old IDs above. Leave them queued if removal is unsafe or fails.
+    for gone in store.drafts_gone(&account.name)? {
+        remove_by_message_id(s, folder, &gone, uidplus).await?;
+        store.draft_gone_done(&account.name, &gone)?;
     }
     Ok(())
 }
@@ -114,16 +112,15 @@ where
         s.run_command_and_check_ok(format!("UID SEARCH {query}")).await?;
         return Ok(());
     }
+    if !uidplus {
+        return Err(Error::Other(
+            "The server lacks UIDPLUS. Remove old draft copies in webmail.".into(),
+        ));
+    }
     let mut uids: Vec<u32> = found.into_iter().collect();
     uids.sort_unstable();
     let set = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-    let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
-    if uidplus {
-        let _: Vec<_> = s.uid_expunge(&set).await?.try_collect().await?;
-    } else {
-        let _: Vec<_> = s.expunge().await?.try_collect().await?;
-    }
-    Ok(())
+    delete_uids(s, &set).await
 }
 
 type Special = Role;
@@ -296,7 +293,7 @@ fn find_special(folders: &[(String, Role)], which: Special) -> Result<String> {
 
 pub(super) async fn set_flag_session<S>(
     store: &Store,
-    account: &Account,
+    scope: UidScope,
     s: &mut Session<S>,
     uid: u32,
     flag: &str,
@@ -305,20 +302,20 @@ pub(super) async fn set_flag_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    let mailbox_id = scope.id;
     let Some((_, seen, flagged)) = store.uids(mailbox_id)?.into_iter().find(|k| k.0 == uid) else {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     };
-    s.select("INBOX").await?;
+    scope.select(store, s, "INBOX").await?;
     server_set_flag_selected(s, &uid.to_string(), flag, on).await?;
     let (seen, flagged) = if flag == "\\Seen" { (on, flagged) } else { (seen, on) };
-    store.set_flags(mailbox_id, uid, seen, flagged)?;
+    scope.write(store, || store.set_flags(mailbox_id, uid, seen, flagged))?;
     Ok(())
 }
 
 pub(super) async fn move_session<S>(
     store: &Store,
-    account: &Account,
+    scope: UidScope,
     s: &mut Session<S>,
     uid: u32,
     to: Special,
@@ -326,15 +323,15 @@ pub(super) async fn move_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    let mailbox_id = store.mailbox_id(account.id, "INBOX")?;
+    let mailbox_id = scope.id;
     if !store.uids(mailbox_id)?.iter().any(|k| k.0 == uid) {
         return Err(Error::Other(format!("message {uid} is not in the inbox")));
     }
     let folder = special_folder(s, to).await?;
     let caps = s.capabilities().await?;
-    s.select("INBOX").await?;
+    scope.select(store, s, "INBOX").await?;
     server_move_selected(s, &uid.to_string(), &folder, caps.has_str("MOVE"), caps.has_str("UIDPLUS")).await?;
-    store.remove_message(mailbox_id, uid)?;
+    scope.write(store, || store.remove_message(mailbox_id, uid))?;
     Ok(folder)
 }
 
@@ -344,7 +341,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
     let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
-    let _: Vec<_> = s.uid_store(set, query).await?.try_collect().await?;
+    // async-imap's UID STORE/EXPUNGE streams discard tagged NO and BAD
+    // responses. We only need completion here, so require an explicit OK.
+    s.run_command_and_check_ok(format!("UID STORE {set} {query}")).await?;
+    Ok(())
+}
+
+/// Requires UIDPLUS. Plain EXPUNGE could permanently delete mail marked
+/// by another client, even if we checked its flags a moment earlier.
+async fn delete_uids<S>(s: &mut Session<S>, set: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+{
+    server_set_flag_selected(s, set, "\\Deleted", true).await?;
+    s.run_command_and_check_ok(format!("UID EXPUNGE {set}")).await?;
     Ok(())
 }
 
@@ -358,6 +368,11 @@ async fn server_expunge_selected<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
+    if !uidplus {
+        return Err(Error::Other(
+            "The server lacks UIDPLUS. Permanently delete these messages in webmail.".into(),
+        ));
+    }
     let set = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
     let found: Vec<_> = s.uid_fetch(&set, "(UID)").await?.try_collect().await?;
     let present: std::collections::HashSet<u32> = found.iter().filter_map(|f| f.uid).collect();
@@ -367,13 +382,7 @@ where
     if present.len() < uids.len() {
         return Err(Error::Other(format!("some messages are no longer in {folder}")));
     }
-    let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
-    if uidplus {
-        let _: Vec<_> = s.uid_expunge(&set).await?.try_collect().await?;
-    } else {
-        let _: Vec<_> = s.expunge().await?.try_collect().await?;
-    }
-    Ok(())
+    delete_uids(s, &set).await
 }
 
 /// Moves messages in `set` from the currently selected folder to `folder`.
@@ -389,20 +398,18 @@ where
 {
     if has_move {
         s.uid_mv(set, folder).await?;
-    } else {
-        // Older servers: copy, mark the originals deleted, then remove them.
+    } else if has_uidplus {
         s.uid_copy(set, folder).await?;
-        let _: Vec<_> = s
-            .uid_store(set, "+FLAGS.SILENT (\\Deleted)")
-            .await?
-            .try_collect()
-            .await?;
-        if has_uidplus {
-            // Removes only these messages.
-            let _: Vec<_> = s.uid_expunge(set).await?.try_collect().await?;
-        } else {
-            let _: Vec<_> = s.expunge().await?.try_collect().await?;
-        }
+        // Once COPY succeeded, retrying the move could create duplicates.
+        // Surface the partial result and leave reconciliation to the sync.
+        delete_uids(s, set).await.map_err(|e| Error::Other(format!(
+            "Copied to {folder}. Check the originals in webmail because removal was not confirmed ({e})."
+        )))?;
+    } else {
+        // Refuse before COPY too: otherwise retries create duplicate copies.
+        return Err(Error::Other(
+            "The server lacks MOVE and UIDPLUS. Move these messages in webmail.".into(),
+        ));
     }
     Ok(())
 }
@@ -492,6 +499,7 @@ async fn send_pending<S>(
     account: &Account,
     s: &mut Session<S>,
     folder: &str,
+    scope: UidScope,
     report: &mut SyncReport,
 ) -> Result<()>
 where
@@ -521,7 +529,8 @@ where
     } else {
         None
     };
-    s.select(folder).await?;
+    // Keep sync_mailbox's verified selection. CAPABILITY and LIST do not
+    // select a new generation. Selecting again here would discard that guard.
 
     // Group consecutive identical actions into batches of up to 100 UIDs.
     let mut batches: Vec<(BatchKind, Vec<(i64, u32)>)> = Vec::new();
@@ -535,11 +544,15 @@ where
         batches.push((kind, vec![(id, uid)]));
     }
 
+    let in_trash = folders.as_ref().is_some_and(|list| {
+        list.iter().find(|(_, role)| *role == Role::Trash).is_some_and(|(name, _)| name == folder)
+    });
     for (kind, entries) in batches {
+        scope.check(store)?;
         let uids: Vec<u32> = entries.iter().map(|(_, u)| *u).collect();
         match run_pending_batch(s, folder, &kind, &uids, has_move, has_uidplus, &folders).await {
             Ok(()) => {
-                store.in_transaction(|| {
+                scope.write(store, || {
                     for (id, _) in &entries {
                         store.clear_pending(*id)?;
                     }
@@ -547,17 +560,24 @@ where
                 })?;
                 report.actions_sent += entries.len() as u32;
             }
-            Err(e) if refused(&e) && entries.len() > 1 => {
-                // One refused UID in a batch should not discard the valid ones:
-                // fall back to one-by-one for this batch.
+            // Retry server refusals and missing Trash UIDs individually.
+            // Never repeat a partial COPY or an unsupported operation.
+            Err(e) if refused(&e) && entries.len() > 1
+                && (matches!(e, Error::Imap(_)) || (kind == BatchKind::Delete && in_trash && has_uidplus)) =>
+            {
                 for (id, uid) in entries {
+                    scope.check(store)?;
                     match run_pending_batch(s, folder, &kind, &[uid], has_move, has_uidplus, &folders).await {
                         Ok(()) => {
-                            store.clear_pending(id)?;
+                            scope.write(store, || store.clear_pending(id))?;
                             report.actions_sent += 1;
                         }
                         Err(err) if refused(&err) => {
-                            store.clear_pending(id)?;
+                            report.warn(folder, &err);
+                            scope.write(store, || {
+                                store.set_seen_state(scope.id, None)?;
+                                store.reject_pending(id)
+                            })?;
                             report.actions_failed += 1;
                         }
                         Err(err) => return Err(err),
@@ -565,9 +585,13 @@ where
                 }
             }
             Err(e) if refused(&e) => {
-                store.in_transaction(|| {
+                report.warn(folder, &e);
+                scope.write(store, || {
+                    // A disconnect before the next SELECT must not permit an
+                    // unchanged-modseq shortcut to skip reconciliation.
+                    store.set_seen_state(scope.id, None)?;
                     for (id, _) in &entries {
-                        store.clear_pending(*id)?;
+                        store.reject_pending(*id)?;
                     }
                     Ok(())
                 })?;
@@ -609,29 +633,36 @@ where
 
     // A changed UIDVALIDITY voids every stored message number, including
     // the ones queued actions refer to, so check it before sending those.
+    let previous = store.uid_validity(mailbox_id)?;
     let first = select_folder_best(s, folder, has_condstore).await?;
-    if let (Some(v), Some(old)) = (first.uid_validity, store.uid_validity(mailbox_id)?) {
-        if old != v {
-            report.actions_failed += store.clear_pending_in(account.id, folder)?;
-        }
-    }
-
-    // 0. Carry out what was done offline, so the steps below see the result.
-    send_pending(store, account, s, folder, &mut report).await?;
-
-    let mailbox = select_folder_best(s, folder, has_condstore).await?;
+    let selected = first.uid_validity.ok_or_else(UidScope::changed)?;
+    let mailbox = if previous == Some(selected) {
+        let scope = UidScope { id: mailbox_id, validity: selected };
+        send_pending(store, account, s, folder, scope, &mut report).await?;
+        select_folder_best(s, folder, has_condstore).await?
+    } else {
+        first
+    };
     report.total_on_server = mailbox.exists;
+    let validity = mailbox.uid_validity.ok_or_else(UidScope::changed)?;
+    let scope = UidScope { id: mailbox_id, validity };
 
-    // A changed UIDVALIDITY means every stored message number is void.
-    if let Some(v) = mailbox.uid_validity {
-        match store.uid_validity(mailbox_id)? {
-            Some(old) if old != v => {
+    // Publish the replacement generation and invalidate the old cache as a
+    // single write. A competing sync may have installed a newer one already.
+    if previous != Some(validity) {
+        store.in_transaction(|| {
+            if store.uid_validity(mailbox_id)? != previous {
+                return Err(UidScope::changed());
+            }
+            if previous.is_some() {
+                report.actions_failed += store.clear_pending_in(account.id, folder)?;
                 store.clear_mailbox(mailbox_id)?;
+                // Reset the loaded range and invalidate the old change counter.
+                store.set_floor_uid(mailbox_id, 1)?;
                 report.rebuilt = true;
             }
-            _ => {}
-        }
-        store.set_uid_validity(mailbox_id, v)?;
+            store.set_uid_validity(mailbox_id, validity)
+        })?;
     }
 
     // Where the server keeps a change counter, an unchanged counter means
@@ -648,20 +679,17 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        store.mark_synced(mailbox_id, now)?;
+        scope.write(store, || store.mark_synced(mailbox_id, now))?;
         report.not_loaded = mailbox.exists.saturating_sub(store.uids(mailbox_id)?.len() as u32);
         return Ok(report);
     }
     // Until this sync has finished, the stored state proves nothing.
-    store.set_seen_state(mailbox_id, None)?;
+    scope.write(store, || store.set_seen_state(mailbox_id, None))?;
 
     // 1. Discover loaded range and list any newly arrived UIDs first.
     let known = store.uids(mailbox_id)?;
     let max_uid = known.iter().map(|k| k.0).max().unwrap_or(0);
     // A large folder seen for the first time: take only its newest part.
-    if known.is_empty() && report.rebuilt {
-        store.set_floor_uid(mailbox_id, 1)?;
-    }
     if known.is_empty() && mailbox.exists > FIRST_SYNC_WINDOW && store.floor_uid(mailbox_id)? <= 1 {
         let first: Vec<_> = s
             .fetch((mailbox.exists - FIRST_SYNC_WINDOW + 1).to_string(), "(UID)")
@@ -669,7 +697,7 @@ where
             .try_collect()
             .await?;
         if let Some(uid) = first.iter().find_map(|f| f.uid) {
-            store.set_floor_uid(mailbox_id, uid)?;
+            scope.write(store, || store.set_floor_uid(mailbox_id, uid))?;
         }
     }
     let floor = store.floor_uid(mailbox_id)?;
@@ -755,7 +783,7 @@ where
             let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
             let vanished = expand_vanished_in(&vanished_ranges, &local_flags);
             let vanished_set: std::collections::HashSet<u32> = vanished.iter().copied().collect();
-            store.in_transaction(|| {
+            scope.write(store, || {
                 for uid in &vanished {
                     store.remove_message(mailbox_id, *uid)?;
                     report.removed += 1;
@@ -787,7 +815,7 @@ where
                 .try_collect()
                 .await?;
             let local_flags: HashMap<u32, (bool, bool)> = known.into_iter().map(|(u, s, f)| (u, (s, f))).collect();
-            store.in_transaction(|| {
+            scope.write(store, || {
                 for f in &fetches {
                     if let Some(uid) = f.uid {
                         let (s_seen, s_flagged) = flags_of(f);
@@ -817,7 +845,7 @@ where
             let have: std::collections::HashSet<u32> = known.iter().map(|k| k.0).collect();
             missing = server.keys().copied().filter(|u| !have.contains(u)).collect();
             missing.sort_unstable();
-            store.in_transaction(|| {
+            scope.write(store, || {
                 for (uid, seen, flagged) in known {
                     match server.get(&uid) {
                         None => {
@@ -852,7 +880,7 @@ where
             .await?
             .try_collect()
             .await?;
-        store.in_transaction(|| {
+        scope.write(store, || {
             for f in &fetches {
                 let Some(uid) = f.uid else { continue };
                 // "n:*" always includes the newest message, even when it is older than n.
@@ -908,7 +936,7 @@ where
             .await?
             .try_collect()
             .await?;
-        store.in_transaction(|| {
+        scope.write(store, || {
             for f in &fetches {
                 if let (Some(uid), Some(raw)) = (f.uid, f.body()) {
                     let (text, html) = parse_body(raw);
@@ -924,7 +952,7 @@ where
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    store.mark_synced(mailbox_id, now)?;
+    scope.write(store, || store.mark_synced(mailbox_id, now))?;
     report.not_loaded = mailbox.exists.saturating_sub(store.uids(mailbox_id)?.len() as u32);
     // Remember the server's state only when every message that could be
     // kept offline has been, so the short cut never leaves any behind.
@@ -932,7 +960,7 @@ where
         let final_state = mailbox.highest_modseq.map(|m| {
             format_seen_state(m, mailbox.exists, mailbox.uid_next.unwrap_or(0), mailbox.uid_validity, floor)
         });
-        store.set_seen_state(mailbox_id, final_state.as_deref())?;
+        scope.write(store, || store.set_seen_state(mailbox_id, final_state.as_deref()))?;
     }
     Ok(report)
 }

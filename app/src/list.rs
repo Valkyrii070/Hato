@@ -382,7 +382,7 @@ impl Ui {
             to: item.message.to.join(", "),
             subject: item.message.subject.clone(),
             body: match (&item.error, item.send_at) {
-                (Some(why), _) => format!("Not sent: {why}"),
+                (Some(why), _) => why.clone(),
                 (None, Some(ts)) => format!("Scheduled for {}", crate::format_schedule_time(ts)),
                 (None, None) => "Waiting for a connection".to_string(),
             },

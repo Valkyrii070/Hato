@@ -70,11 +70,38 @@ pub struct SyncReport {
     /// Queued actions the server refused. They are dropped, and the sync
     /// puts the local copy back in line with the server.
     pub actions_failed: u32,
+    /// Nonfatal failures, including other folders and draft uploads. The
+    /// inbox may have succeeded even though these operations need attention.
+    pub warnings: Vec<String>,
     /// Older messages on the server that have not been brought in yet.
     pub not_loaded: u32,
     /// True when the server showed that nothing had changed since the last
     /// sync, so nothing was read.
     pub unchanged: bool,
+}
+
+impl SyncReport {
+    fn warn(&mut self, folder: &str, error: &Error) {
+        let warning = format!("{folder}: {error}");
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
+    // Preserve the inbox's message counts for notifications. Report action
+    // failures from every folder, including moves initiated outside INBOX.
+    fn include_actions(&mut self, other: Self) {
+        self.actions_sent += other.actions_sent;
+        self.actions_failed += other.actions_failed;
+        self.warnings.extend(other.warnings);
+    }
+
+    fn include_folder(&mut self, folder: &str, result: Result<Self>) {
+        match result {
+            Ok(other) => self.include_actions(other),
+            Err(e) => self.warn(folder, &e),
+        }
+    }
 }
 
 /// Messages larger than this are downloaded when first opened, not during sync.
@@ -87,6 +114,51 @@ pub const BODY_DOWNLOAD_MAX_COUNT: usize = 200;
 pub const FIRST_SYNC_WINDOW: u32 = 1000;
 
 type Session<S> = async_imap::Session<S>;
+
+/// A UID is meaningful only in one mailbox generation. Snapshot before
+/// connecting, then recheck both SELECT and the local generation. Another
+/// worker can rebuild the cache while this connection waits for a response.
+#[derive(Clone, Copy)]
+struct UidScope {
+    id: i64,
+    validity: u32,
+}
+
+impl UidScope {
+    fn cached(store: &Store, account: &Account, folder: &str) -> Result<Self> {
+        let id = store.mailbox_id(account.id, folder)?;
+        let validity = store.uid_validity(id)?.ok_or_else(Self::changed)?;
+        Ok(Self { id, validity })
+    }
+
+    fn changed() -> Error {
+        Error::Other("The mailbox has changed. Sync it and open the message again.".into())
+    }
+
+    fn check(self, store: &Store) -> Result<()> {
+        if store.uid_validity(self.id)? != Some(self.validity) {
+            return Err(Self::changed());
+        }
+        Ok(())
+    }
+
+    async fn select<S>(self, store: &Store, s: &mut Session<S>, folder: &str) -> Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
+        if s.select(folder).await?.uid_validity != Some(self.validity) {
+            return Err(Self::changed());
+        }
+        self.check(store)
+    }
+
+    fn write<T>(self, store: &Store, save: impl FnOnce() -> Result<T>) -> Result<T> {
+        store.in_transaction(|| {
+            self.check(store)?;
+            save()
+        })
+    }
+}
 
 /// Brings the local copy of the inbox in step with the server.
 ///
@@ -112,21 +184,25 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
                 waiting.push(folder);
             }
         }
+        let mut previous = SyncReport::default();
         for folder in waiting {
             // Another folder failing does not stop the inbox. A dropped
             // connection shows at the next step.
-            let _ = sync_mailbox(store, account, &mut s, &folder, qresync).await;
+            previous.include_folder(&folder, sync_mailbox(store, account, &mut s, &folder, qresync).await);
         }
-        let report = sync_mailbox(store, account, &mut s, "INBOX", qresync).await?;
+        let mut report = sync_mailbox(store, account, &mut s, "INBOX", qresync).await?;
+        report.include_actions(previous);
         let mut synced: Vec<String> = vec!["INBOX".to_string()];
         for folder in sent {
-            let _ = sync_mailbox(store, account, &mut s, &folder, qresync).await;
+            report.include_folder(&folder, sync_mailbox(store, account, &mut s, &folder, qresync).await);
             synced.push(folder);
         }
         // Drafts: upload what changed here, then read what other devices left.
         if let Some(drafts) = folders.iter().find(|f| f.1 == Role::Drafts).map(|f| f.0.clone()) {
-            let _ = push_drafts(store, account, &mut s, &drafts).await;
-            let _ = sync_mailbox(store, account, &mut s, &drafts, qresync).await;
+            if let Err(e) = push_drafts(store, account, &mut s, &drafts).await {
+                report.warn(&drafts, &e);
+            }
+            report.include_folder(&drafts, sync_mailbox(store, account, &mut s, &drafts, qresync).await);
             synced.push(drafts);
         }
         // Pending moves/archives/deletes may have changed target folder counts
@@ -138,8 +214,11 @@ pub async fn sync_inbox(store: &Store, account: &Account, password: &str) -> Res
         for (name, _) in folders.iter().filter(|f| !synced.contains(&f.0)) {
             if let Some((exists, unseen)) = status_counts.remove(name) {
                 store.set_folder_counts(account.id, name, exists, unseen)?;
-            } else if let Ok(m) = s.status(name, "(MESSAGES UNSEEN)").await {
-                store.set_folder_counts(account.id, name, m.exists, m.unseen.unwrap_or(0))?;
+            } else {
+                match s.status(name, "(MESSAGES UNSEEN)").await {
+                    Ok(m) => store.set_folder_counts(account.id, name, m.exists, m.unseen.unwrap_or(0))?,
+                    Err(e) => report.warn(name, &e.into()),
+                }
             }
         }
         Ok(report)
@@ -216,7 +295,7 @@ pub async fn fetch_body(
     password: &str,
     uid: u32,
 ) -> Result<MessageBody> {
-    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, "INBOX", uid).await)
+    fetch_body_in(store, account, password, "INBOX", uid).await
 }
 
 /// Like `fetch_body`, for a message in any folder. For large messages with
@@ -229,7 +308,8 @@ pub async fn fetch_body_in(
     folder: &str,
     uid: u32,
 ) -> Result<MessageBody> {
-    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, folder, uid).await)
+    let scope = UidScope::cached(store, account, folder)?;
+    with_session!(account, password, |s| fetch_body_session(store, account, &mut s, folder, uid, scope).await)
 }
 
 /// Downloads one deferred attachment MIME section (`BODY.PEEK[<section>]`),
@@ -246,14 +326,17 @@ pub async fn fetch_attachment_in(
 ) -> Result<Vec<u8>> {
     let nums = parse_section_nums(section)
         .ok_or_else(|| Error::Other(format!("invalid MIME section \"{section}\"")))?;
-    let mailbox_id = store.mailbox_id(account.id, folder)?;
-    let encoding = match store.part_info(mailbox_id, uid, section)? {
-        Some((_, Some(cached))) => return Ok(cached),
+    let scope = UidScope::cached(store, account, folder)?;
+    let encoding = match store.part_info(scope.id, uid, section)? {
+        Some((_, Some(cached))) => {
+            scope.check(store)?;
+            return Ok(cached);
+        }
         Some((enc, None)) => enc,
         None => "7bit".to_string(),
     };
     let raw = with_session!(account, password, |s| {
-        s.select(folder).await?;
+        scope.select(store, &mut s, folder).await?;
         let fetches: Vec<_> = s
             .uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{section}])"))
             .await?
@@ -269,36 +352,41 @@ pub async fn fetch_attachment_in(
         Ok(bytes)
     })?;
     let decoded = decode_transfer_encoding(&raw, &encoding);
-    store.save_part_data(mailbox_id, uid, section, &decoded)?;
+    scope.write(store, || store.save_part_data(scope.id, uid, section, &decoded))?;
     Ok(decoded)
 }
 
 /// Marks a message read or unread, on the server and in the local copy.
 pub async fn set_seen(store: &Store, account: &Account, password: &str, uid: u32, seen: bool) -> Result<()> {
-    with_session!(account, password, |s| set_flag_session(store, account, &mut s, uid, "\\Seen", seen).await)
+    let scope = UidScope::cached(store, account, "INBOX")?;
+    with_session!(account, password, |s| set_flag_session(store, scope, &mut s, uid, "\\Seen", seen).await)
 }
 
 /// Flags or unflags a message, on the server and in the local copy.
 pub async fn set_flagged(store: &Store, account: &Account, password: &str, uid: u32, flagged: bool) -> Result<()> {
-    with_session!(account, password, |s| set_flag_session(store, account, &mut s, uid, "\\Flagged", flagged).await)
+    let scope = UidScope::cached(store, account, "INBOX")?;
+    with_session!(account, password, |s| set_flag_session(store, scope, &mut s, uid, "\\Flagged", flagged).await)
 }
 
 /// Moves a message out of the inbox into the account's Archive folder.
 /// Returns the folder it went to.
 pub async fn archive(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
-    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Archive).await)
+    let scope = UidScope::cached(store, account, "INBOX")?;
+    with_session!(account, password, |s| move_session(store, scope, &mut s, uid, Role::Archive).await)
 }
 
 /// Moves a message out of the inbox into the account's Junk / Spam folder.
 /// Returns the folder it went to.
 pub async fn junk(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
-    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Junk).await)
+    let scope = UidScope::cached(store, account, "INBOX")?;
+    with_session!(account, password, |s| move_session(store, scope, &mut s, uid, Role::Junk).await)
 }
 
 /// Moves a message to the account's Trash folder. Nothing is erased for good.
 /// Returns the folder it went to.
 pub async fn delete(store: &Store, account: &Account, password: &str, uid: u32) -> Result<String> {
-    with_session!(account, password, |s| move_session(store, account, &mut s, uid, Role::Trash).await)
+    let scope = UidScope::cached(store, account, "INBOX")?;
+    with_session!(account, password, |s| move_session(store, scope, &mut s, uid, Role::Trash).await)
 }
 
 /// Saves a copy of a sent message in the account's Sent folder, marked read.
@@ -369,17 +457,19 @@ fn ordinary_folder(store: &Store, account: &Account, name: &str) -> Result<()> {
 /// whose first sync took only the newest ones. Returns how many were added.
 pub async fn load_older(store: &Store, account: &Account, password: &str, folder: &str, count: u32) -> Result<u32> {
     let mailbox_id = store.mailbox_id(account.id, folder)?;
+    let Some(validity) = store.uid_validity(mailbox_id)? else { return Ok(0) };
+    let scope = UidScope { id: mailbox_id, validity };
     let floor = store.floor_uid(mailbox_id)?;
     if floor <= 1 || count == 0 {
         return Ok(0);
     }
     with_session!(account, password, |s, qresync| {
-        s.select(folder).await?;
+        scope.select(store, &mut s, folder).await?;
         // Where the oldest loaded message sits in the folder.
         let at: Vec<_> = s.uid_fetch(format!("{floor}:*"), "(UID)").await?.try_collect().await?;
         let Some(position) = at.iter().map(|f| f.message).min() else { return Ok(0) };
         if position <= 1 {
-            store.set_floor_uid(mailbox_id, 1)?;
+            scope.write(store, || store.set_floor_uid(mailbox_id, 1))?;
             return Ok(0);
         }
         let from = position.saturating_sub(count).max(1);
@@ -389,7 +479,7 @@ pub async fn load_older(store: &Store, account: &Account, password: &str, folder
             .try_collect()
             .await?;
         let Some(new_floor) = older.iter().filter_map(|f| f.uid).min() else { return Ok(0) };
-        store.set_floor_uid(mailbox_id, if from == 1 { 1 } else { new_floor })?;
+        scope.write(store, || store.set_floor_uid(mailbox_id, if from == 1 { 1 } else { new_floor }))?;
         // The sync fills in everything between the new floor and the old.
         Ok(sync_mailbox(store, account, &mut s, folder, qresync).await?.added)
     })
@@ -426,7 +516,16 @@ pub async fn search_server(
             .await
             .map(|c| c.has_str("X-GM-EXT-1"))
             .unwrap_or(false);
-        s.select(folder).await?;
+        // Searching can be the first access to a folder. Remember its
+        // generation so remote hits can later be opened safely.
+        let validity = s.select(folder).await?.uid_validity.ok_or_else(UidScope::changed)?;
+        let scope = UidScope { id: store.mailbox_id(account.id, folder)?, validity };
+        store.in_transaction(|| {
+            if store.uid_validity(scope.id)?.is_none() {
+                store.set_uid_validity(scope.id, validity)?;
+            }
+            scope.check(store)
+        })?;
 
         let mut found = None;
         if has_gmail {
@@ -509,6 +608,7 @@ pub async fn search_server(
                 });
             }
         }
+        scope.check(store)?;
         results.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.uid.cmp(&a.uid)));
         results.truncate(limit as usize);
         Ok(results)

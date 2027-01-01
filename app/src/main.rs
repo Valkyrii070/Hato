@@ -66,6 +66,13 @@ pub(crate) fn msg_key(m: &MessageSummary) -> MsgKey {
     (m.account.clone(), m.folder.clone(), m.uid)
 }
 
+// A mailbox reset can reuse UIDs. Do not move unfinished text to a different sender.
+pub(crate) type QuickKey = (MsgKey, Option<String>, String, i64);
+
+pub(crate) fn quick_key(m: &MessageSummary) -> QuickKey {
+    (msg_key(m), m.message_id.clone(), m.from_addr.clone(), m.date)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 
 pub(crate) enum ListFilter {
@@ -163,8 +170,10 @@ pub(crate) struct Ui {
     pub(crate) select_actions: gtk::Box,
     /// Monotonic token counter for pending sends and print operations.
     pub(crate) next_token: Cell<u64>,
-    /// Pending Undo-Send flush hooks so closing Hato saves them to Outbox.
-    pub(crate) pending_sends: RefCell<HashMap<u64, Rc<dyn Fn()>>>,
+    /// Persisted Outbox rows temporarily held by a live window or Undo toast.
+    pub(crate) pending_sends: RefCell<HashSet<i64>>,
+    pub(crate) editing_drafts: RefCell<HashSet<i64>>,
+    pub(crate) editing_outbox: RefCell<HashSet<i64>>,
     /// Offscreen WebViews kept alive while PrintOperations run.
     pub(crate) print_webs: RefCell<HashMap<u64, webkit::WebView>>,
     /// Session-local RSVP choices sent for calendar invitations.
@@ -200,7 +209,9 @@ pub(crate) struct Ui {
     pub(crate) web: webkit::WebView,
     pub(crate) quick_reply: gtk::Entry,
     pub(crate) quick_recipient: gtk::Label,
-    pub(crate) quick_message: RefCell<Option<MsgKey>>,
+    pub(crate) quick_message: RefCell<Option<QuickKey>>,
+    pub(crate) quick_drafts: RefCell<HashMap<QuickKey, String>>,
+    pub(crate) quick_sending: Cell<bool>,
     pub(crate) read_menu: gio::Menu,
     pub(crate) flag_button: gtk::Button,
     pub(crate) actions: gtk::Box,
@@ -348,20 +359,12 @@ impl Ui {
         token
     }
 
-    pub(crate) fn register_pending_send(&self, flush: Rc<dyn Fn()>) -> u64 {
-        let token = self.take_token();
-        self.pending_sends.borrow_mut().insert(token, flush);
-        token
-    }
-
-    pub(crate) fn unregister_pending_send(&self, token: u64) {
-        self.pending_sends.borrow_mut().remove(&token);
-    }
-
     pub(crate) fn flush_pending_sends(&self) {
-        let pending = std::mem::take(&mut *self.pending_sends.borrow_mut());
-        for (_, flush) in pending {
-            flush();
+        for id in self.pending_sends.borrow_mut().drain() {
+            // A failed release still leaves the full message paused on disk.
+            if let Err(e) = self.store.finish_send_delay(id) {
+                eprintln!("Hato: Outbox item {id} remains paused: {e}");
+            }
         }
     }
 
@@ -1133,7 +1136,9 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         select_count,
         select_actions,
         next_token: Cell::new(0),
-        pending_sends: RefCell::new(HashMap::new()),
+        pending_sends: RefCell::new(HashSet::new()),
+        editing_drafts: RefCell::new(HashSet::new()),
+        editing_outbox: RefCell::new(HashSet::new()),
         print_webs: RefCell::new(HashMap::new()),
         rsvp_states: RefCell::new(HashMap::new()),
         nav: nav.clone(),
@@ -1167,6 +1172,8 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         quick_reply: quick_reply.clone(),
         quick_recipient,
         quick_message: RefCell::new(None),
+        quick_drafts: RefCell::new(HashMap::new()),
+        quick_sending: Cell::new(false),
         read_menu,
         flag_button: flag_button.clone(),
         actions,
@@ -1264,21 +1271,18 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
                 let elsewhere = at.checked_sub(local).and_then(|i| ui.server_drafts.borrow().get(i).cloned());
                 list.unselect_all();
                 if let Some(d) = draft {
-                    let files = ui.store.draft_attachments(d.id).unwrap_or_default();
-                    compose::open(&ui, compose::Start::Draft(d, files));
+                    match ui.store.draft_attachments(d.id) {
+                        Ok(files) => compose::open(&ui, compose::Start::Draft(d, files)),
+                        Err(e) => ui.toast(&format!("Could not open the draft attachments: {e}")),
+                    }
                 } else if let Some(m) = elsewhere {
                     // Started on another device: open it with its files.
                     match ui.body_of(&m) {
                         Some(body) => {
-                            let files = hato_engine::attachments(&body.raw)
-                                .into_iter()
-                                .filter_map(|info| {
-                                    hato_engine::attachment_data(&body.raw, info.index).map(|data| {
-                                        hato_engine::Attachment { name: info.name, mime: info.mime, data }
-                                    })
-                                })
-                                .collect();
-                            compose::open(&ui, compose::Start::Draft(hato_engine::draft_from_message(&m, &body), files));
+                            match compose::original_files(&ui.store, &m, &body.raw) {
+                                Ok(files) => compose::open(&ui, compose::Start::Draft(hato_engine::draft_from_message(&m, &body), files)),
+                                Err(e) => ui.toast(&e.to_string()),
+                            }
                         }
                         None => ui.toast("This draft has not been downloaded yet. Check for mail, then open it again"),
                     }
@@ -1356,7 +1360,6 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         quick_reply_expand.connect_clicked(move |_| {
             if let Some(m) = ui.current.borrow().clone() {
                 let draft_text = ui.quick_reply.text().to_string();
-                ui.quick_reply.set_text("");
                 if draft_text.trim().is_empty() {
                     compose::open(&ui, compose::Start::Reply(m));
                 } else {
@@ -1680,7 +1683,7 @@ fn build(app: &adw::Application, demo: bool, open_first: bool) -> Option<Rc<Ui>>
         });
         window.add_controller(keys);
     }
-    // Persist any delayed Undo-Send messages into Outbox if the user closes Hato mid-countdown.
+    // Release queued Undo Send holds on normal shutdown. Interrupted holds require review.
     {
         let ui = ui.clone();
         window.connect_close_request(move |_| {

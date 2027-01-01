@@ -10,18 +10,29 @@ impl Store {
     /// Saves a draft and returns its id. A draft with id 0 is saved as new.
     pub fn save_draft(&self, d: &Draft, now: i64) -> Result<i64> {
         if d.id == 0 {
-            self.conn.execute(
-                "INSERT INTO draft(account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty, bcc, html)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11)",
-                params![d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc, d.html],
-            )?;
-            Ok(self.conn.last_insert_rowid())
+            self.in_transaction(|| {
+                // A late upload must never claim a different draft after deletion.
+                let id: i64 = self.conn.query_row(
+                    "UPDATE draft_sequence SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM draft), 0))+1
+                     WHERE singleton=1 RETURNING last_id",
+                    [], |r| r.get(0),
+                )?;
+                self.conn.execute(
+                    "INSERT INTO draft(id, account, recipients, cc, subject, body, in_reply_to, updated, refs, origin_id, dirty, bcc, html, from_addr)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
+                    params![id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.origin_id, d.bcc, d.html, d.from_addr],
+                )?;
+                Ok(id)
+            })
         } else {
-            self.conn.execute(
-                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, bcc=?10, html=?11
+            let changed = self.conn.execute(
+                "UPDATE draft SET account=?2, recipients=?3, cc=?4, subject=?5, body=?6, in_reply_to=?7, updated=?8, refs=?9, dirty=1, revision=revision+1, bcc=?10, html=?11, from_addr=?12
                  WHERE id=?1",
-                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc, d.html],
+                params![d.id, d.account, d.to, d.cc, d.subject, d.body, d.in_reply_to, now, d.references.join("\n"), d.bcc, d.html, d.from_addr],
             )?;
+            if changed == 0 {
+                return Err(crate::Error::Other("This draft no longer exists. Save a new copy.".into()));
+            }
             Ok(d.id)
         }
     }
@@ -59,37 +70,45 @@ impl Store {
 
     /// Saved drafts, most recently changed first.
     pub fn drafts(&self) -> Result<Vec<Draft>> {
-        self.drafts_where("")
+        Ok(self.drafts_where("")?.into_iter().map(|(draft, _)| draft).collect())
     }
 
     /// The account's drafts that have changed since they were last uploaded.
-    pub(crate) fn changed_drafts(&self, account_name: &str) -> Result<Vec<Draft>> {
+    pub(crate) fn changed_drafts(&self, account_name: &str) -> Result<Vec<(Draft, i64)>> {
         self.drafts_where(account_name)
     }
 
-    /// Records a newly uploaded draft copy and queues any previous remote copy
-    /// for removal atomically, so an interrupted cleanup never leaks orphans.
+    /// Never combine an earlier snapshot with files attached by a later edit.
+    pub(crate) fn upload_files(&self, id: i64, revision: i64) -> Result<Option<Vec<crate::Attachment>>> {
+        self.in_transaction(|| {
+            let current: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM draft WHERE id=?1 AND revision=?2 AND dirty=1)",
+                params![id, revision], |r| r.get(0),
+            )?;
+            current.then(|| self.draft_attachments(id)).transpose()
+        })
+    }
+
+    /// A late APPEND response can only mark the exact revision uploaded.
+    /// Keep any newer edit dirty, and clean up the obsolete upload instead.
     pub(crate) fn draft_uploaded_replacing(
         &self,
-        id: i64,
+        draft: &Draft,
+        revision: i64,
         remote_id: &str,
-        as_saved_at: i64,
-        account_name: &str,
-        previous_remote_id: Option<&str>,
     ) -> Result<()> {
         self.in_transaction(|| {
-            // Only mark clean if it has not been changed again in the meantime.
-            self.conn.execute(
-                "UPDATE draft SET remote_id=?2, dirty = CASE WHEN updated=?3 THEN 0 ELSE 1 END WHERE id=?1",
-                params![id, remote_id, as_saved_at],
+            let applied = self.conn.execute(
+                "UPDATE draft SET remote_id=?2, dirty=0
+                 WHERE id=?1 AND revision=?3 AND account=?4 AND dirty=1",
+                params![draft.id, remote_id, revision, draft.account],
             )?;
-            if let Some(old) = previous_remote_id {
-                if old != remote_id {
-                    self.conn.execute(
-                        "INSERT INTO draft_gone(account, message_id) VALUES (?1,?2)",
-                        params![account_name, old],
-                    )?;
-                }
+            let obsolete = if applied == 0 { Some(remote_id) } else { draft.remote_id.as_deref() };
+            if let Some(old) = obsolete {
+                self.conn.execute(
+                    "INSERT INTO draft_gone(account, message_id) VALUES (?1,?2)",
+                    params![draft.account, old],
+                )?;
             }
             Ok(())
         })
@@ -156,14 +175,14 @@ impl Store {
     }
 
 
-    fn drafts_where(&self, only_changed_of: &str) -> Result<Vec<Draft>> {
+    fn drafts_where(&self, only_changed_of: &str) -> Result<Vec<(Draft, i64)>> {
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, updated, COALESCE(refs, ''),
-                    remote_id, origin_id, COALESCE(bcc, ''), html
+                    remote_id, origin_id, COALESCE(bcc, ''), html, from_addr, revision
              FROM draft WHERE ?1 = '' OR (account = ?1 AND dirty = 1) ORDER BY updated DESC, id DESC",
         )?;
         let rows = st.query_map(params![only_changed_of], |r| {
-            Ok(Draft {
+            let draft = Draft {
                 id: r.get(0)?,
                 account: r.get(1)?,
                 to: r.get(2)?,
@@ -171,6 +190,7 @@ impl Store {
                 subject: r.get(4)?,
                 body: r.get(5)?,
                 html: r.get(12)?,
+                from_addr: r.get(13)?,
                 in_reply_to: r.get(6)?,
                 updated: r.get(7)?,
                 references: r
@@ -182,7 +202,8 @@ impl Store {
                 remote_id: r.get(9)?,
                 origin_id: r.get(10)?,
                 bcc: r.get(11)?,
-            })
+            };
+            Ok((draft, r.get(14)?))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -210,48 +231,79 @@ impl Store {
         send_at: Option<i64>,
     ) -> Result<i64> {
         self.in_transaction(|| {
-            self.conn.execute(
-                "INSERT INTO outbox(account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at, from_addr, from_name, reply_to)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                params![
-                    account_name,
-                    out.to.join("\n"),
-                    out.cc.join("\n"),
-                    out.subject,
-                    out.body,
-                    out.in_reply_to,
-                    now,
-                    out.references.join("\n"),
-                    out.bcc.join("\n"),
-                    out.html,
-                    send_at,
-                    out.from_addr,
-                    out.from_name,
-                    out.reply_to,
-                ],
+            // A normal SQLite rowid can be reused as soon as the queue drains.
+            // An older editor must never address a newer message by that id.
+            let id = self.conn.query_row(
+                "UPDATE outbox_sequence SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM outbox), 0))+1
+                 WHERE singleton=1 RETURNING last_id",
+                [],
+                |r| r.get(0),
             )?;
-            let id = self.conn.last_insert_rowid();
-            for (i, a) in out.attachments.iter().enumerate() {
-                self.conn.execute(
-                    "INSERT INTO outbox_file(outbox_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
-                    params![id, i as i64, a.name, a.mime, a.data],
-                )?;
-            }
-            Ok(id)
+            self.insert_outgoing(id, account_name, out, now, send_at)
         })
     }
 
-    /// Replaces an existing outbox item atomically with updated content and
-    /// attachments, clearing any previous refusal error.
+    fn insert_outgoing(
+        &self,
+        id: i64,
+        account_name: &str,
+        out: &crate::send::Outgoing,
+        now: i64,
+        send_at: Option<i64>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO outbox(id, account, recipients, cc, subject, body, in_reply_to, created, refs, bcc, html, send_at, from_addr, from_name, reply_to)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                id,
+                account_name,
+                out.to.join("\n"),
+                out.cc.join("\n"),
+                out.subject,
+                out.body,
+                out.in_reply_to,
+                now,
+                out.references.join("\n"),
+                out.bcc.join("\n"),
+                out.html,
+                send_at,
+                out.from_addr,
+                out.from_name,
+                out.reply_to,
+            ],
+        )?;
+        for (i, a) in out.attachments.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO outbox_file(outbox_id, position, name, mime, data) VALUES (?1,?2,?3,?4,?5)",
+                params![id, i as i64, a.name, a.mime, a.data],
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// Updates a waiting message without changing its scheduled time.
     pub fn replace_outgoing(&self, id: i64, account_name: &str, out: &crate::send::Outgoing, now: i64) -> Result<i64> {
         self.in_transaction(|| {
-            let prev_send_at: Option<i64> = self
-                .conn
-                .query_row("SELECT send_at FROM outbox WHERE id=?1", params![id], |r| r.get(0))
+            let previous = self.conn.query_row("SELECT send_at FROM outbox WHERE id=?1", [id], |r| r.get(0))
                 .optional()?
-                .flatten();
+                .ok_or_else(|| crate::Error::Other("This message has already left the Outbox".into()))?;
+            self.replace_outgoing_at(id, account_name, out, now, previous)
+        })
+    }
+
+    /// Replaces content, attachments and schedule atomically, clearing earlier failures.
+    /// An editor that lost the race to a delivery cannot recreate the old message.
+    pub fn replace_outgoing_at(
+        &self,
+        id: i64,
+        account_name: &str,
+        out: &crate::send::Outgoing,
+        now: i64,
+        send_at: Option<i64>,
+    ) -> Result<i64> {
+        self.in_transaction(|| {
             self.remove_outgoing(id)?;
-            self.queue_outgoing_at(account_name, out, now, prev_send_at)
+            self.insert_outgoing(id, account_name, out, now, send_at)
         })
     }
 
@@ -260,10 +312,11 @@ impl Store {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
-    /// How many outbox messages are ready to send right now (`send_at IS NULL OR send_at <= now`).
+    /// How many messages the automatic sender may try now.
     pub fn due_outbox_count(&self, now: i64) -> Result<u32> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE send_at IS NULL OR send_at <= ?1",
+            "SELECT COUNT(*) FROM outbox WHERE error IS NULL AND claim_until IS NULL
+             AND (retry_at IS NULL OR retry_at<=?1) AND (send_at IS NULL OR send_at<=?1)",
             params![now],
             |r| r.get(0),
         )?)
@@ -271,16 +324,20 @@ impl Store {
 
     /// Messages waiting to be sent, oldest first.
     pub fn outbox(&self) -> Result<Vec<OutboxItem>> {
+        self.load_outgoing(None)
+    }
+
+    pub(super) fn load_outgoing(&self, id: Option<i64>) -> Result<Vec<OutboxItem>> {
         let lines = |s: String| -> Vec<String> {
             s.split('\n').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
         };
         let mut st = self.conn.prepare(
             "SELECT id, account, recipients, cc, subject, body, in_reply_to, created, error,
                     COALESCE(refs, ''), COALESCE(bcc, ''), html, send_at, from_addr, from_name, reply_to
-             FROM outbox ORDER BY id",
+             FROM outbox WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
         )?;
         let mut items = st
-            .query_map([], |r| {
+            .query_map([id.unwrap_or(i64::MIN), id.unwrap_or(i64::MAX)], |r| {
                 Ok(OutboxItem {
                     id: r.get(0)?,
                     account: r.get(1)?,
@@ -317,18 +374,87 @@ impl Store {
         Ok(items)
     }
 
-    /// Takes a message out of the outbox without sending it.
+    /// Removes a message and its cascading attachments unless SMTP already owns it.
     pub fn remove_outgoing(&self, id: i64) -> Result<()> {
+        let changed = self.conn.execute(
+            "DELETE FROM outbox WHERE id=?1 AND (claim_until IS NULL OR claim_until<=unixepoch())",
+            [id],
+        )?;
+        if changed == 0 {
+            return Err(crate::Error::Other(
+                "This message is being sent or has already left the Outbox".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only snapshot ids. The content and schedule may change during an earlier send.
+    pub(crate) fn outgoing_ids(&self, account: &str, only: Option<i64>) -> Result<Vec<i64>> {
+        let mut query = self.conn.prepare(
+            "SELECT id FROM outbox WHERE account=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
+        )?;
+        let ids = query.query_map(params![account, only], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Take ownership and read the current content in the same transaction. Never hold
+    /// a DB lock across network I/O. An interrupted attempt may have been accepted by
+    /// SMTP, so even an expired claim requires manual review before another attempt.
+    pub(crate) fn claim_outgoing(
+        &self,
+        id: i64,
+        account: &str,
+        now: i64,
+        until: i64,
+        manual: bool,
+    ) -> Result<Option<OutboxItem>> {
         self.in_transaction(|| {
-            self.conn.execute("DELETE FROM outbox_file WHERE outbox_id=?1", params![id])?;
-            self.conn.execute("DELETE FROM outbox WHERE id=?1", params![id])?;
-            Ok(())
+            let changed = self.conn.execute(
+                "UPDATE outbox SET claim_until=?4, error='Delivery in progress or interrupted. Check Sent before retrying.'
+                 WHERE id=?1 AND account=?2 AND error IS NULL AND claim_until IS NULL
+                 AND (send_at IS NULL OR send_at<=?3) AND (?5 OR retry_at IS NULL OR retry_at<=?3)",
+                params![id, account, now, until, manual],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(self.load_outgoing(Some(id))?.pop())
         })
     }
 
-    pub(crate) fn set_outgoing_error(&self, id: i64, error: &str) -> Result<()> {
-        self.conn.execute("UPDATE outbox SET error=?2 WHERE id=?1", params![id, error])?;
+    pub(crate) fn complete_outgoing(&self, id: i64, until: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM outbox WHERE id=?1 AND claim_until=?2", [id, until])?;
         Ok(())
+    }
+
+    pub(crate) fn refuse_outgoing(&self, id: i64, until: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET error=?3, claim_until=NULL, retry_at=NULL WHERE id=?1 AND claim_until=?2",
+            params![id, until, error],
+        )?;
+        Ok(())
+    }
+
+    /// Back off the failed account's ready queue together. Otherwise the next
+    /// waiting message would wake the background timer again after 30 seconds.
+    pub(crate) fn defer_outgoing(&self, id: i64, until: i64, now: i64) -> Result<()> {
+        self.in_transaction(|| {
+            let deferred = self.conn.query_row(
+                "UPDATE outbox SET error=NULL, claim_until=NULL,
+                 retry_at=?3+MIN(3600, 60 << MIN(6,retry_count)), retry_count=MIN(6,retry_count+1)
+                 WHERE id=?1 AND claim_until=?2 RETURNING account,retry_at",
+                params![id, until, now],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            ).optional()?;
+            if let Some((account, retry_at)) = deferred {
+                self.conn.execute(
+                    "UPDATE outbox SET retry_at=?2 WHERE account=?1 AND error IS NULL AND claim_until IS NULL
+                     AND (retry_at IS NULL OR retry_at<?2) AND (send_at IS NULL OR send_at<=?3)",
+                    params![account, retry_at, now],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     // ----- Remind Me follow-up reminders -----
@@ -411,5 +537,32 @@ impl Store {
             }
             Ok(due)
         })
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn late_upload_cannot_mark_another_edit_or_reused_id_clean() {
+        let store = Store::open_in_memory().unwrap();
+        let mut d = Draft { account: "test".into(), body: "first".into(), ..Draft::default() };
+        d.id = store.save_draft(&d, 12).unwrap();
+        let (first, revision) = store.changed_drafts("test").unwrap().pop().unwrap();
+        d.body = "second".into();
+        store.save_draft(&d, 12).unwrap();
+        assert!(store.upload_files(first.id, revision).unwrap().is_none());
+        store.draft_uploaded_replacing(&first, revision, "old@example.test").unwrap();
+        let (second, revision) = store.changed_drafts("test").unwrap().pop().unwrap();
+        assert_eq!(second.body, "second");
+        assert_eq!(second.remote_id, None);
+        store.delete_draft(second.id).unwrap();
+        d.id = 0;
+        let new_id = store.save_draft(&d, 12).unwrap();
+        assert_ne!(new_id, second.id);
+        store.draft_uploaded_replacing(&second, revision, "late@example.test").unwrap();
+        assert_eq!(store.drafts_gone("test").unwrap().len(), 2);
+        assert_eq!(store.changed_drafts("test").unwrap()[0].0.id, new_id);
     }
 }

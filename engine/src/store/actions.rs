@@ -16,16 +16,23 @@ impl Store {
         self.queue_in(account, "INBOX", action)
     }
 
-    /// A ticket no other queued action has, now or later.
-    fn new_ticket() -> i64 {
+    /// Use the ticket as the pending row ID too. Otherwise SQLite can reuse
+    /// the ID of an undone action while its server response is still in flight.
+    fn new_ticket(&self) -> Result<i64> {
         static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0);
-        // Never the same twice, even within one microsecond.
-        LAST.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-        LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        // Older stores assigned ids and tokens separately. Advance past both
+        // while the queue transaction holds the write lock, even on clock skew.
+        let last = self.conn.query_row(
+            "SELECT COALESCE(MAX(id),0), COALESCE(MAX(token),0) FROM pending",
+            [],
+            |r| Ok(r.get::<_, i64>(0)?.max(r.get(1)?)),
+        )?;
+        LAST.fetch_max(now.max(last), std::sync::atomic::Ordering::Relaxed);
+        Ok(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
     }
 
     /// Like `queue`, for a message in any folder.
@@ -52,14 +59,13 @@ impl Store {
                 Action::Junk { .. } => ("junk", true, true),
                 Action::Delete { .. } => ("delete", true, true),
             };
-            let ticket = Self::new_ticket();
+            let ticket = self.new_ticket()?;
             self.conn.execute(
-                "INSERT INTO pending(account_id, kind, uid, value, mailbox, token) VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO pending(account_id, kind, uid, value, mailbox, token, id) VALUES (?1,?2,?3,?4,?5,?6,?6)",
                 params![account.id, kind, uid, value, folder, ticket],
             )?;
-            let pending_id = self.conn.last_insert_rowid();
             if remove {
-                self.stash(pending_id, mailbox_id, uid)?;
+                self.stash(ticket, mailbox_id, uid)?;
                 self.remove_message(mailbox_id, uid)?;
             } else if kind == "seen" {
                 self.set_flags(mailbox_id, uid, value, flagged)?;
@@ -84,13 +90,13 @@ impl Store {
                     if folder == "INBOX" { "the inbox" } else { folder }
                 )));
             }
-            let ticket = Self::new_ticket();
+            let ticket = self.new_ticket()?;
             self.conn.execute(
-                "INSERT INTO pending(account_id, kind, uid, value, mailbox, target, token) VALUES (?1,'move',?2,1,?3,?4,?5)",
+                "INSERT INTO pending(account_id, kind, uid, value, mailbox, target, token, id)
+                 VALUES (?1,'move',?2,1,?3,?4,?5,?5)",
                 params![account.id, uid, folder, to, ticket],
             )?;
-            let pending_id = self.conn.last_insert_rowid();
-            self.stash(pending_id, mailbox_id, uid)?;
+            self.stash(ticket, mailbox_id, uid)?;
             self.remove_message(mailbox_id, uid)?;
             Ok(ticket)
         })
@@ -106,6 +112,14 @@ impl Store {
              SELECT ?1, mailbox_id, uid, subject, from_name, from_addr, date, seen, flagged, size,
                     message_id, thread_key, recipients, body_text, body_html, raw
              FROM message WHERE mailbox_id=?2 AND uid=?3",
+            params![pending_id, mailbox_id, uid],
+        )?;
+        // Large messages keep only their headers in raw. Preserve deferred
+        // sections (including any downloaded bytes) until the action settles.
+        self.conn.execute(
+            "INSERT INTO undo_part(pending_id, section, name, mime, size, encoding, data)
+             SELECT ?1, section, name, mime, size, encoding, data FROM message_part
+             WHERE mailbox_id=?2 AND uid=?3 ORDER BY rowid",
             params![pending_id, mailbox_id, uid],
         )?;
         Ok(())
@@ -179,6 +193,20 @@ impl Store {
                         )?;
                         if let Some(raw) = &k.12 {
                             self.save_body(mailbox_id, uid, k.10.as_deref().unwrap_or(""), k.11.as_deref(), raw)?;
+                        }
+                        // save_body clears deferred sections and infers attachments
+                        // from raw, so restore the separate rows and flag last.
+                        let restored = self.conn.execute(
+                            "INSERT INTO message_part(mailbox_id, uid, section, name, mime, size, encoding, data)
+                             SELECT ?1, ?2, section, name, mime, size, encoding, data FROM undo_part
+                             WHERE pending_id=?3 ORDER BY rowid",
+                            params![mailbox_id, uid, id],
+                        )?;
+                        if restored > 0 {
+                            self.conn.execute(
+                                "UPDATE message SET has_attachments=1 WHERE mailbox_id=?1 AND uid=?2",
+                                params![mailbox_id, uid],
+                            )?;
                         }
                     }
                 }
@@ -276,6 +304,27 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// A refused move leaves the original on the server. Restore its local
+    /// body and cached files before clearing the action and its undo stash.
+    pub(crate) fn reject_pending(&self, id: i64) -> Result<()> {
+        self.in_transaction(|| {
+            let ticket: Option<i64> = self.conn.query_row(
+                "SELECT token FROM pending WHERE id=?1 AND token IS NOT NULL
+                 AND kind IN ('archive', 'delete', 'junk', 'move')",
+                [id],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(ticket) = ticket {
+                if self.undo(&[ticket])? > 0 {
+                    return Ok(());
+                }
+            }
+            // Legacy actions may lack a ticket. Reconcile those and flags
+            // from the server on this sync.
+            self.clear_pending(id)
+        })
+    }
+
     pub(crate) fn clear_pending(&self, id: i64) -> Result<()> {
         self.in_transaction(|| {
             self.conn.execute("DELETE FROM pending WHERE id=?1", params![id])?;
@@ -323,4 +372,68 @@ impl Store {
         })
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Result, Store};
+    use crate::{RemoteAttachment, Security};
+
+    #[test]
+    fn a_late_refusal_cannot_undo_a_different_local_action() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let a = store.add_account("test", "127.0.0.1", 12345, "you", Security::PlainLocalOnly)?;
+        let mailbox = store.mailbox_id(a.id, "INBOX")?;
+        store.insert_message(mailbox, 1, "Trip", "", "", 0, true, false, 50, None, "trip", "")?;
+        let first = store.queue_move(&a, "INBOX", 1, "Trips")?;
+        let old_id = store.pending(a.id)?[0].0;
+        assert_eq!(store.undo(&[first])?, 1);
+        let second = store.queue(&a, Action::Archive { uid: 1 })?;
+        store.reject_pending(old_id)?;
+        assert_eq!(store.pending_count(&a)?, 1);
+        assert!(store.message(&a, 1)?.is_none());
+        assert_eq!(store.undo(&[second])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_parts_follow_the_action_through_restore_or_mailbox_reset() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let a = store.add_account("test", "127.0.0.1", 12345, "you", Security::PlainLocalOnly)?;
+        let mailbox = store.mailbox_id(a.id, "INBOX")?;
+        let parts = ["2", "10"].map(|section| RemoteAttachment {
+            section: section.into(),
+            name: format!("{section}.bin"),
+            mime: "application/octet-stream".into(),
+            size: 3,
+            encoding: "base64".into(),
+        });
+        for uid in [1, 2] {
+            store.insert_message(mailbox, uid, "Files", "", "", 0, true, false, 600_000, None, "files", "")?;
+            store.save_light_body(mailbox, uid, "Files", None, b"Subject: Files\r\n\r\n", &parts)?;
+            store.save_part_data(mailbox, uid, "2", &[uid as u8, 0, 255])?;
+        }
+        let stashed = || store.conn.query_row("SELECT COUNT(*) FROM undo_part", [], |row| row.get::<_, u32>(0));
+        let moved = store.queue_move(&a, "INBOX", 1, "Projects")?;
+        let deleted = store.queue(&a, Action::Delete { uid: 2 })?;
+        assert_eq!(stashed()?, 4);
+        assert_eq!(store.undo(&[moved])?, 1);
+        assert_eq!(stashed()?, 2);
+        assert!(store.message(&a, 1)?.unwrap().has_attachments);
+        assert_eq!(store.message_parts(&a, "INBOX", 1)?, parts);
+        assert_eq!(store.cached_part_data(&a, "INBOX", 1, "2")?, Some(vec![1, 0, 255]));
+        assert_eq!(store.cached_part_data(&a, "INBOX", 1, "10")?, None);
+        // A refused server-side move must restore the same data as manual Undo.
+        store.queue_move(&a, "INBOX", 1, "Missing")?;
+        let pending_id = store.pending(a.id)?.last().unwrap().0;
+        store.reject_pending(pending_id)?;
+        assert_eq!(stashed()?, 2);
+        assert_eq!(store.message_parts(&a, "INBOX", 1)?, parts);
+        assert_eq!(store.cached_part_data(&a, "INBOX", 1, "2")?, Some(vec![1, 0, 255]));
+        assert_eq!(store.clear_pending_in(a.id, "INBOX")?, 1);
+        assert_eq!(stashed()?, 0);
+        assert_eq!(store.undo(&[deleted])?, 0);
+        assert!(store.message_parts(&a, "INBOX", 2)?.is_empty());
+        Ok(())
+    }
 }

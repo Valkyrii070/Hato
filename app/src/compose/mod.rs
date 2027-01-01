@@ -13,12 +13,11 @@ use format::{
     apply_quote_dimming, buffer_to_html, forwarded, is_safe_link_url, load_html_into_buffer, quoted, signature_block,
     signature_replacement, toggle_bullet_list, LinkMark,
 };
-use send::{finish_sent, queue_offline_outbox, queue_scheduled_outbox, schedule_delayed_send};
 
-use crate::{format_schedule_time, human_size, schedule_presets, worker, Ui, View};
+use crate::{format_schedule_time, human_size, schedule_presets, Ui, View};
 use adw::prelude::*;
 use gtk::{gio, glib};
-use hato_engine::{send_message, Attachment, Draft, MessageSummary, OutboxItem, Outgoing};
+use hato_engine::{Attachment, Draft, MessageSummary, OutboxItem, Outgoing};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -304,15 +303,21 @@ struct SenderIdentity {
     is_alias: bool,
 }
 
-pub fn open(ui: &Rc<Ui>, start: Start) {
-    let accounts = ui.store.accounts().unwrap_or_default();
-    if accounts.is_empty() {
-        ui.toast("Add an account before writing mail");
-        return;
+impl SenderIdentity {
+    fn apply_to(&self, out: &mut Outgoing) {
+        if self.is_alias {
+            out.from_addr = Some(self.from_addr.clone());
+            out.from_name = (!self.from_name.is_empty()).then(|| self.from_name.clone());
+        }
+        out.reply_to = (!self.reply_to.is_empty()).then(|| self.reply_to.clone());
     }
+}
 
+fn sender_identities(store: &hato_engine::Store, accounts: &[hato_engine::Account])
+    -> hato_engine::Result<Vec<SenderIdentity>>
+{
     let mut identities: Vec<SenderIdentity> = Vec::new();
-    for a in &accounts {
+    for a in accounts {
         let primary_addr = a.smtp.as_ref().map(|s| s.from_addr.clone()).unwrap_or_default();
         let primary_name = a.smtp.as_ref().map(|s| s.from_name.clone()).unwrap_or_default();
         identities.push(SenderIdentity {
@@ -322,7 +327,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             reply_to: String::new(),
             is_alias: false,
         });
-        for alias in ui.store.aliases(&a.name).unwrap_or_default() {
+        for alias in store.aliases(&a.name)? {
             if alias.address.eq_ignore_ascii_case(&primary_addr) {
                 continue;
             }
@@ -340,6 +345,84 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         }
     }
 
+    Ok(identities)
+}
+
+fn reply_identity<'a>(
+    ids: &'a [SenderIdentity],
+    account: &str,
+    recipients: &hato_engine::Recipients,
+) -> Option<&'a SenderIdentity> {
+    let mut mine = ids.iter().filter(|id| id.account.name == account);
+    // Prefer an explicit alias over the default address when both were copied.
+    recipients.to.iter().chain(&recipients.cc).find_map(|addr| {
+        mine.clone().find(|id| id.is_alias && id.from_addr.eq_ignore_ascii_case(addr))
+    }).or_else(|| mine.find(|id| !id.is_alias))
+}
+
+// A lightweight fetch can contain only headers and attachment descriptors.
+// Never open a forward or remote draft with an incomplete set of files.
+pub(crate) fn original_files(
+    store: &hato_engine::Store,
+    message: &MessageSummary,
+    raw: &[u8],
+) -> hato_engine::Result<Vec<Attachment>> {
+    let missing = || hato_engine::Error::Other("Download the original attachments before continuing".into());
+    let mut files = Vec::new();
+    for info in hato_engine::attachments(raw) {
+        let data = hato_engine::attachment_data(raw, info.index).ok_or_else(missing)?;
+        files.push(Attachment { name: info.name, mime: info.mime, data });
+    }
+    if files.is_empty() {
+        let account = store.account(&message.account)?.ok_or_else(missing)?;
+        for part in store.message_parts(&account, &message.folder, message.uid)? {
+            let data = store.cached_part_data(&account, &message.folder, message.uid, &part.section)?
+                .ok_or_else(missing)?;
+            files.push(Attachment { name: part.name, mime: part.mime, data });
+        }
+    }
+    if message.has_attachments && files.is_empty() {
+        return Err(missing());
+    }
+    Ok(files)
+}
+
+pub fn open(ui: &Rc<Ui>, start: Start) {
+    let accounts = ui.store.accounts().unwrap_or_default();
+    if accounts.is_empty() {
+        ui.toast("Add an account before writing mail");
+        return;
+    }
+
+    let identities = match sender_identities(&ui.store, &accounts) {
+        Ok(ids) => ids,
+        Err(e) => {
+            ui.toast(&format!("Could not check sender aliases: {e}"));
+            return;
+        }
+    };
+    if let Start::Draft(draft, _) = &start {
+        if draft.id != 0 && !ui.editing_drafts.borrow_mut().insert(draft.id) {
+            ui.toast("This draft is already open");
+            return;
+        }
+    }
+    let paused_here = if let Start::Outbox(item) = &start {
+        if ui.pending_sends.borrow().contains(&item.id) || ui.editing_outbox.borrow().contains(&item.id) {
+            ui.toast("This message is already being edited or waiting for Undo Send");
+            return;
+        }
+        if let Err(e) = ui.store.pause_outgoing_edit(item, crate::unix_now()) {
+            ui.toast(&e.to_string());
+            ui.refresh();
+            return;
+        }
+        ui.editing_outbox.borrow_mut().insert(item.id);
+        item.error.is_none()
+    } else {
+        false
+    };
+
     let names: Vec<String> = identities
         .iter()
         .map(|id| {
@@ -352,8 +435,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             }
         })
         .collect();
+    let choices = gtk::StringList::new(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     let from = gtk::DropDown::builder()
-        .model(&gtk::StringList::new(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+        .model(&choices)
         .hexpand(true)
         .halign(gtk::Align::Start)
         .css_classes(["hato-flat-dropdown"])
@@ -497,9 +581,20 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .build();
 
     // ----- how it starts -----
+    // GtkDropDown auto-selects the first item on an empty selection. A real
+    // placeholder row outside the identities list keeps every send path blocked.
+    let unavailable = identities.len() as u32;
+    let require_sender = || {
+        if choices.n_items() == unavailable {
+            choices.append("Choose a From address");
+        }
+        from.set_selected(unavailable);
+    };
     let pick_account = |name: &str| {
         if let Some(i) = identities.iter().position(|id| id.account.name == name && !id.is_alias) {
             from.set_selected(i as u32);
+        } else {
+            require_sender();
         }
     };
     let pick_identity = |account_name: &str, addr: Option<&str>| {
@@ -511,6 +606,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 from.set_selected(i as u32);
                 return;
             }
+            // Removed aliases require an explicit new selection, never a silent fallback.
+            require_sender();
+            return;
         }
         pick_account(account_name);
     };
@@ -553,7 +651,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             "New Message"
         }
         Start::Reply(m) | Start::ReplyWithText(m, _) | Start::ReplyAll(m) => {
-            let body = ui.body_of(m);
+            let Some(body) = ui.body_of(m) else {
+                ui.toast("Download the original message before replying");
+                return;
+            };
             let prefill = match &start {
                 Start::ReplyWithText(_, text) => text.as_str(),
                 _ => "",
@@ -561,36 +662,24 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let quote = format!(
                 "{prefill}{}{}",
                 signature_block(ui, &m.account),
-                quoted(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
+                quoted(m, &body.text)
             );
-            let sent_to = body.as_ref().map(|b| hato_engine::recipients(&b.raw)).unwrap_or_default();
+            let sent_to = hato_engine::recipients(&body.raw);
             let out = if matches!(start, Start::ReplyAll(_)) {
                 Outgoing::reply_all(m, &sent_to, &my_address(&m.account), "")
                     .exclude_addresses(&my_all_addresses(&m.account))
             } else {
                 Outgoing::reply_to(m, "")
             };
-            let out = match &body {
-                Some(b) => out.in_conversation(&b.raw),
-                None => out,
-            };
+            let out = out.in_conversation(&body.raw);
             to.set_text(&out.to.join(", "));
             cc.set_text(&out.cc.join(", "));
             subject.set_text(&out.subject);
             references = out.references;
             in_reply_to = out.in_reply_to;
             // If the message was sent to one of our aliases, reply from that alias automatically.
-            let matched_alias = sent_to
-                .to
-                .iter()
-                .chain(sent_to.cc.iter())
-                .find(|rcpt| {
-                    identities
-                        .iter()
-                        .any(|id| id.account.name == m.account && id.from_addr.eq_ignore_ascii_case(rcpt))
-                })
-                .map(|s| s.as_str());
-            pick_identity(&m.account, matched_alias);
+            let sender = reply_identity(&identities, &m.account, &sent_to);
+            pick_identity(&m.account, sender.map(|id| id.from_addr.as_str()));
             text.buffer().set_text(&quote);
             if prefill.is_empty() {
                 cursor_at_top = true;
@@ -602,38 +691,21 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             "Reply"
         }
         Start::Forward(m) => {
-            let body = ui.body_of(m);
-            subject.set_text(&Outgoing::forward(m, "").subject);
-            pick_account(&m.account);
-            text.buffer().set_text(&format!(
-                "{}{}",
-                signature_block(ui, &m.account),
-                forwarded(m, body.as_ref().map(|b| b.text.as_str()).unwrap_or(""))
-            ));
-            cursor_at_top = true;
-            // The original's files go along with it.
-            if let Some(b) = &body {
-                let raw_files = hato_engine::attachments(&b.raw);
-                if !raw_files.is_empty() {
-                    for info in raw_files {
-                        if let Some(data) = hato_engine::attachment_data(&b.raw, info.index) {
-                            attached.borrow_mut().push(Attachment { name: info.name, mime: info.mime, data });
-                        }
-                    }
-                } else if let Ok(Some(acct)) = ui.store.account(&m.account) {
-                    if let Ok(parts) = ui.store.message_parts(&acct, &m.folder, m.uid) {
-                        for part in parts {
-                            if let Ok(Some(data)) = ui.store.cached_part_data(&acct, &m.folder, m.uid, &part.section) {
-                                attached.borrow_mut().push(Attachment {
-                                    name: part.name,
-                                    mime: part.mime,
-                                    data,
-                                });
-                            }
-                        }
-                    }
+            let Some(body) = ui.body_of(m) else {
+                ui.toast("Download the original message before forwarding");
+                return;
+            };
+            match original_files(&ui.store, m, &body.raw) {
+                Ok(files) => *attached.borrow_mut() = files,
+                Err(e) => {
+                    ui.toast(&e.to_string());
+                    return;
                 }
             }
+            subject.set_text(&Outgoing::forward(m, "").subject);
+            pick_account(&m.account);
+            text.buffer().set_text(&format!("{}{}", signature_block(ui, &m.account), forwarded(m, &body.text)));
+            cursor_at_top = true;
             "Forward"
         }
         Start::Draft(d, files) => {
@@ -644,7 +716,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             // must prompt before discarding on close.
             unsaved = d.id == 0;
             draft_id.set(d.id);
-            pick_account(&d.account);
+            pick_identity(&d.account, d.from_addr.as_deref());
             to.set_text(&d.to);
             cc.set_text(&d.cc);
             subject.set_text(&d.subject);
@@ -689,6 +761,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             cursor_at_top = m_body.is_empty();
             "New Message"
         }
+    };
+    let original_sender = match &start {
+        Start::Draft(d, _) => (d.account.clone(), d.from_addr.clone()),
+        Start::Outbox(item) => (item.account.clone(), item.message.from_addr.clone()),
+        _ => (String::new(), None),
     };
     let update_from_dot = {
         let from_dot_holder = from_dot_holder.clone();
@@ -741,7 +818,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         .propagate_natural_height(true)
         .max_content_height(104)
         .build();
+    // Replacing a file with another of the same name and size is still an edit.
+    let file_revision = Rc::new(Cell::new(0u64));
     let rebuild_chips: Rc<dyn Fn()> = {
+        let file_revision = file_revision.clone();
         let files_scroll = files_scroll.clone();
         let status = draft_status.clone();
         let attached = attached.clone();
@@ -778,9 +858,11 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     .build();
                 let attached = attached.clone();
                 let again = again2.clone();
+                let file_revision = file_revision.clone();
                 remove.connect_clicked(move |_| {
                     if i < attached.borrow().len() {
                         attached.borrow_mut().remove(i);
+                        file_revision.set(file_revision.get() + 1);
                     }
                     // Rebuild once this click has been handled.
                     let again = again.clone();
@@ -841,6 +923,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     header.pack_end(&send);
 
     let toasts = adw::ToastOverlay::new();
+    if from.selected() >= unavailable {
+        toasts.add_toast(adw::Toast::new("The original sender is unavailable. Choose a From address"));
+    }
 
     // Bold, italic, underline, bullet list, and links for Compose.
     let formats = gtk::Box::builder()
@@ -1042,6 +1127,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let open_insert_link = open_insert_link.clone();
         let text_ref = text.clone();
         let attached = attached.clone();
+        let file_revision = file_revision.clone();
         let rebuild_chips = rebuild_chips.clone();
         let toasts = toasts.clone();
         let paste_count = Rc::new(Cell::new(0u32));
@@ -1081,6 +1167,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         let rebuild_chips = rebuild_chips.clone();
                         let toasts = toasts.clone();
                         let paste_count = paste_count.clone();
+                        let file_revision = file_revision.clone();
                         clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
                             let Ok(Some(texture)) = res else { return };
                             let bytes = texture.save_to_png_bytes();
@@ -1097,6 +1184,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                                 mime: "image/png".into(),
                                 data,
                             });
+                            file_revision.set(file_revision.get() + 1);
                             rebuild_chips();
                             toasts.add_toast(adw::Toast::new("Pasted image attached"));
                         });
@@ -1167,10 +1255,10 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let b = text.buffer();
             Draft {
                 id: draft_id.get(),
-                account: identities
-                    .get(from.selected() as usize)
-                    .map(|id| id.account.name.clone())
-                    .unwrap_or_default(),
+                account: identities.get(from.selected() as usize)
+                    .map(|id| id.account.name.clone()).unwrap_or_else(|| original_sender.0.clone()),
+                from_addr: identities.get(from.selected() as usize)
+                    .map(|id| id.from_addr.clone()).or_else(|| original_sender.1.clone()),
                 to: to.text().to_string(),
                 cc: cc.text().to_string(),
                 bcc: bcc.text().to_string(),
@@ -1202,8 +1290,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let attached = attached.clone();
         Rc::new(move || {
             let b = text.buffer();
-            let ident = identities.get(from.selected() as usize);
-            Outgoing {
+            let mut out = Outgoing {
                 to: hato_engine::split_addresses(&to.text()),
                 cc: hato_engine::split_addresses(&cc.text()),
                 bcc: hato_engine::split_addresses(&bcc.text()),
@@ -1213,24 +1300,17 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 in_reply_to: in_reply_to.clone(),
                 references: references.clone(),
                 attachments: attached.borrow().clone(),
-                from_addr: ident.filter(|id| id.is_alias).map(|id| id.from_addr.clone()),
-                from_name: ident
-                    .filter(|id| id.is_alias && !id.from_name.is_empty())
-                    .map(|id| id.from_name.clone()),
-                reply_to: ident
-                    .filter(|id| !id.reply_to.is_empty())
-                    .map(|id| id.reply_to.clone()),
+                ..Outgoing::default()
+            };
+            if let Some(sender) = identities.get(from.selected() as usize) {
+                sender.apply_to(&mut out);
             }
+            out
         })
     };
-    type DraftSnapshot = (Draft, Vec<(String, usize)>);
     let initial = snapshot();
-    let initial_attachments: Vec<(String, usize)> =
-        attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
-    let last_saved: Rc<RefCell<DraftSnapshot>> =
-        Rc::new(RefCell::new((initial.clone(), initial_attachments.clone())));
+    let last_saved = Rc::new(RefCell::new((initial.clone(), file_revision.get())));
     let finished = Rc::new(Cell::new(false));
-
     // Keep quote/signature dimming updated and clear "Draft saved" when editing.
     {
         let draft_status = draft_status.clone();
@@ -1249,6 +1329,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let attached = attached.clone();
         let draft_id = draft_id.clone();
         let last_saved = last_saved.clone();
+        let file_revision = file_revision.clone();
         let finished = finished.clone();
         let draft_status = draft_status.clone();
         let initial_body = initial.body.clone();
@@ -1261,13 +1342,12 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 return glib::ControlFlow::Break;
             }
             let now = snapshot();
-            let cur_files: Vec<(String, usize)> =
-                attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
+            let cur_files = file_revision.get();
             let has_content = !now.to.trim().is_empty()
                 || !now.cc.trim().is_empty()
                 || !now.bcc.trim().is_empty()
                 || !now.subject.trim().is_empty()
-                || !cur_files.is_empty()
+                || !attached.borrow().is_empty()
                 || now.body != initial_body
                 || now.html != initial_html;
             let changed = {
@@ -1279,6 +1359,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let files = attached.borrow().clone();
                 if let Ok(id) = ui.store.save_draft_with_attachments(&now, &files, unix) {
                     let was_new = draft_id.get() == 0;
+                    ui.editing_drafts.borrow_mut().insert(id);
                     draft_id.set(id);
                     let mut saved_snap = now;
                     saved_snap.id = id;
@@ -1287,6 +1368,8 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     if was_new {
                         ui.rebuild_nav();
                     }
+                } else {
+                    draft_status.set_label("Draft not saved");
                 }
             }
             glib::ControlFlow::Continue
@@ -1307,22 +1390,36 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let outbox_id = outbox_id.clone();
         let draft_id = draft_id.clone();
         let last_saved = last_saved.clone();
+        let file_revision = file_revision.clone();
+        let toasts = toasts.clone();
+        let from = from.clone();
         window.connect_close_request(move |window| {
+            let release_editor = || {
+                ui.editing_drafts.borrow_mut().remove(&draft_id.get());
+                ui.editing_outbox.borrow_mut().remove(&outbox_id.get());
+                glib::Propagation::Proceed
+            };
             if finished.get() || ui.db.is_none() {
-                return glib::Propagation::Proceed;
+                return release_editor();
             }
             let now = snapshot();
-            let cur_files: Vec<(String, usize)> =
-                attached.borrow().iter().map(|a| (a.name.clone(), a.data.len())).collect();
+            let cur_files = file_revision.get();
             let oid = outbox_id.get();
             if oid != 0 {
-                let attachments_changed = cur_files != initial_attachments;
+                let attachments_changed = cur_files != 0;
                 if now == initial && !attachments_changed {
-                    return glib::Propagation::Proceed;
+                    if paused_here {
+                        if let Err(e) = ui.store.resume_outgoing_edit(oid) {
+                            toasts.add_toast(adw::Toast::new(&e.to_string()));
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    ui.refresh();
+                    return release_editor();
                 }
                 let dialog = adw::AlertDialog::builder()
                     .heading("Update Queued Message?")
-                    .body("This message is waiting in the Outbox to be sent when you are back online.")
+                    .body("Delivery is paused while you edit. Updating resumes delivery at the scheduled time or as soon as possible.")
                     .default_response("update")
                     .close_response("back")
                     .build();
@@ -1335,17 +1432,29 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let finished = finished.clone();
                 let window2 = window.clone();
                 let out = build_outgoing();
+                let toasts = toasts.clone();
+                let from = from.clone();
                 dialog.connect_response(None, move |_, response| {
                     match response {
                         "update" => {
+                            if from.selected() >= unavailable {
+                                toasts.add_toast(adw::Toast::new("Choose a From address first"));
+                                return;
+                            }
                             let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
                             match ui.store.replace_outgoing(oid, &now.account, &out, unix) {
                                 Ok(_) => ui.toast("Updated in Outbox"),
-                                Err(e) => ui.toast(&format!("The Outbox message could not be saved: {e}")),
+                                Err(e) => {
+                                    toasts.add_toast(adw::Toast::new(&format!("Outbox update failed: {e}")));
+                                    return;
+                                }
                             }
                         }
                         "remove" => {
-                            let _ = ui.store.remove_outgoing(oid);
+                            if let Err(e) = ui.store.remove_outgoing(oid) {
+                                toasts.add_toast(adw::Toast::new(&e.to_string()));
+                                return;
+                            }
                             ui.toast("Removed from Outbox");
                         }
                         _ => return,
@@ -1367,7 +1476,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                     ui.rebuild_nav();
                     ui.refresh();
                 }
-                return glib::Propagation::Proceed;
+                return release_editor();
             }
             let dialog = adw::AlertDialog::builder()
                 .heading("Save This Draft?")
@@ -1388,18 +1497,25 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let finished = finished.clone();
             let window2 = window.clone();
             let files = attached.borrow().clone();
+            let toasts = toasts.clone();
             dialog.connect_response(None, move |_, response| {
                 match response {
                     "save" => {
                         let unix = glib::DateTime::now_local().map(|t| t.to_unix()).unwrap_or(0);
                         match ui.store.save_draft_with_attachments(&now, &files, unix) {
                             Ok(_) => ui.toast("Saved to Drafts"),
-                            Err(e) => ui.toast(&format!("The draft could not be saved: {e}")),
+                            Err(e) => {
+                                toasts.add_toast(adw::Toast::new(&format!("Draft not saved: {e}")));
+                                return;
+                            }
                         }
                     }
                     "discard" => {
                         if now.id != 0 {
-                            let _ = ui.store.delete_draft(now.id);
+                            if let Err(e) = ui.store.delete_draft(now.id) {
+                                toasts.add_toast(adw::Toast::new(&e.to_string()));
+                                return;
+                            }
                         }
                     }
                     _ => return,
@@ -1414,6 +1530,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
     }
     let add_files: Rc<dyn Fn(Vec<gio::File>)> = {
         let attached = attached.clone();
+        let file_revision = file_revision.clone();
         let rebuild_chips = rebuild_chips.clone();
         let toasts = toasts.clone();
         Rc::new(move |files: Vec<gio::File>| {
@@ -1462,6 +1579,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 added_any = true;
             }
             if added_any {
+                file_revision.set(file_revision.get() + 1);
                 rebuild_chips();
             }
         })
@@ -1523,7 +1641,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
         let build_outgoing = build_outgoing.clone();
         let snapshot = snapshot.clone();
         let finished = finished.clone();
-        let draft_id = draft_id.clone();
         let outbox_id = outbox_id.clone();
         let send_later_list = send_later_list.clone();
         send_later_pop.connect_show(move |pop| {
@@ -1544,7 +1661,6 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 let build_outgoing = build_outgoing.clone();
                 let snapshot = snapshot.clone();
                 let finished = finished.clone();
-                let draft_id = draft_id.clone();
                 let outbox_id = outbox_id.clone();
                 let pop = pop.clone();
                 btn.connect_clicked(move |_| {
@@ -1556,6 +1672,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         return;
                     }
                     let Some(account) = identities.get(from.selected() as usize).map(|id| id.account.clone()) else {
+                        note("Choose a From address first");
                         return;
                     };
                     if account.smtp.is_none() {
@@ -1567,16 +1684,9 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                         return;
                     }
                     let as_draft = snapshot();
-                    match queue_scheduled_outbox(
-                        &ui,
-                        &account.name,
-                        &out,
-                        &as_draft,
-                        draft_id.get(),
-                        outbox_id.get(),
-                        ts,
-                    ) {
-                        Ok(()) => {
+                    let editing = (outbox_id.get() != 0).then_some(outbox_id.get());
+                    match ui.store.queue_composed(&as_draft, &out, editing, crate::unix_now(), Some(ts), false) {
+                        Ok(_) => {
                             finished.set(true);
                             window.close();
                             ui.rebuild_nav();
@@ -1604,6 +1714,7 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
                 return;
             }
             let Some(account) = identities.get(from.selected() as usize).map(|id| id.account.clone()) else {
+                note("Choose a From address first");
                 return;
             };
             if account.smtp.is_none() {
@@ -1621,81 +1732,79 @@ pub fn open(ui: &Rc<Ui>, start: Start) {
             let send_button = send_button.clone();
             let snapshot = snapshot.clone();
             let finished = finished.clone();
-            let draft_id = draft_id.clone();
-            let outbox_id = outbox_id.clone();
+            let editing = (outbox_id.get() != 0).then_some(outbox_id.get());
+            let build_outgoing = build_outgoing.clone();
             let over: gtk::Widget = window.clone().upcast();
+            let as_draft = snapshot();
+            if !send_button.is_sensitive() {
+                return;
+            }
+            set_send_state(&send_button, true);
             ui.credential(&account.clone(), true, Some(over), move |secret| {
+                set_send_state(&send_button, false);
                 let Some(password) = secret else { return };
-                let as_draft = snapshot();
-                let did = draft_id.get();
-                let oid = outbox_id.get();
-                let delay = ui2.settings.borrow().undo_send_seconds;
-                if delay > 0 {
-                    // Close Compose immediately and hold the send briefly with an Undo toast.
-                    finished.set(true);
-                    window.close();
-                    schedule_delayed_send(ui2, account, password, out, as_draft, did, oid, delay);
+                if finished.get() || !window.is_visible() {
                     return;
                 }
-                set_send_state(&send_button, true);
-                let ui3 = ui2.clone();
-                let acct = account.clone();
-                let password_copy = password.clone();
-                let waiting = out.clone();
-                worker::run_plain(
-                    move |rt| {
-                        rt.block_on(send_message(&account, &password, &out))
-                            .map(|r| r.saved_copy.is_ok())
-                            .map_err(|e| {
-                                (
-                                    matches!(e, hato_engine::Error::Connect(_)),
-                                    matches!(e, hato_engine::Error::SignIn(_)),
-                                    crate::plain(&e),
-                                )
-                            })
-                    },
-                    move |result| match result {
-                        Ok(Ok(saved)) => {
-                            finish_sent(&ui3, &acct, &password_copy, saved, &as_draft, did, oid);
-                            finished.set(true);
-                            window.close();
-                        }
-                        Ok(Err((true, _, _))) => {
-                            match queue_offline_outbox(&ui3, &acct.name, &waiting, &as_draft, did, oid) {
-                                Ok(()) => {
-                                    ui3.toast("No connection. The message is in the Outbox and will be sent when you are back online");
-                                    finished.set(true);
-                                    window.close();
-                                    ui3.rebuild_nav();
-                                    ui3.refresh();
-                                }
-                                Err(e) => {
-                                    set_send_state(&send_button, false);
-                                    toasts.add_toast(adw::Toast::new(&e.to_string()));
-                                }
-                            }
-                        }
-                        Ok(Err((false, sign_in, why))) => {
-                            if sign_in {
-                                ui3.mark_sign_in_rejected(&acct);
-                            }
-                            set_send_state(&send_button, false);
-                            toasts.add_toast(adw::Toast::new(&why));
-                        }
-                        Err(why) => {
-                            set_send_state(&send_button, false);
-                            toasts.add_toast(adw::Toast::new(&why));
-                        }
-                    },
-                );
+                if snapshot() != as_draft || build_outgoing() != out {
+                    toasts.add_toast(adw::Toast::new("Message changed. Review it before sending"));
+                    return;
+                }
+                match send::submit(&ui2, account, password, &out, &as_draft, editing) {
+                    Ok(()) => {
+                        finished.set(true);
+                        window.close();
+                        ui2.rebuild_nav();
+                        ui2.refresh();
+                    }
+                    Err(e) => toasts.add_toast(adw::Toast::new(&format!("Could not queue message: {e}"))),
+                }
             });
         });
     }
 
+    if matches!(start, Start::ReplyWithText(_, _)) {
+        ui.quick_reply.set_text("");
+    }
     window.present();
     if !to.text().is_empty() {
         text.grab_focus();
     } else {
         to.grab_focus();
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use hato_engine::{Recipients, Security, Store};
+
+    fn identities() -> Vec<SenderIdentity> {
+        let store = Store::open_in_memory().unwrap();
+        for name in ["personal", "work"] {
+            store.add_account(name, "127.0.0.1", 143, name, Security::PlainLocalOnly).unwrap();
+        }
+        store.add_alias("personal", "club@example.test", "Club", "answers@example.test").unwrap();
+        sender_identities(&store, &store.accounts().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn replies_preserve_the_addressed_alias_and_reply_to() {
+        let ids = identities();
+        let recipients = Recipients { to: vec!["CLUB@example.test".into()], cc: vec![] };
+        let mut out = Outgoing::default();
+        reply_identity(&ids, "personal", &recipients).unwrap().apply_to(&mut out);
+        assert_eq!(out.from_addr.as_deref(), Some("club@example.test"));
+        assert_eq!(out.from_name.as_deref(), Some("Club"));
+        assert_eq!(out.reply_to.as_deref(), Some("answers@example.test"));
+    }
+
+    #[test]
+    fn copied_alias_is_preferred_only_for_its_own_account() {
+        let ids = identities();
+        let recipients = Recipients { to: vec!["main@example.test".into()], cc: vec!["club@example.test".into()] };
+        assert!(reply_identity(&ids, "personal", &recipients).unwrap().is_alias);
+        assert!(!reply_identity(&ids, "work", &recipients).unwrap().is_alias);
+        assert!(reply_identity(&ids, "removed", &recipients).is_none());
     }
 }

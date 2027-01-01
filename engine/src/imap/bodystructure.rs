@@ -1,7 +1,7 @@
 //! MIME header parsing, IMAP `BODYSTRUCTURE` lazy-part fetching, transfer
 //! decoding, inline image (`cid:`) resolution, and HTML-to-plain conversion.
 
-use super::{Session, BODY_DOWNLOAD_MAX_BYTES};
+use super::{Session, UidScope, BODY_DOWNLOAD_MAX_BYTES};
 use crate::error::{Error, Result};
 use crate::store::{Account, MessageBody, RemoteAttachment, Role, Store};
 use async_imap::imap_proto::{
@@ -111,12 +111,12 @@ pub(super) async fn fetch_body_session<S>(
     s: &mut Session<S>,
     folder: &str,
     uid: u32,
+    scope: UidScope,
 ) -> Result<MessageBody>
 where
     S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
 {
-    s.select(folder).await?;
-    let mailbox_id = store.mailbox_id(account.id, folder)?;
+    scope.select(store, s, folder).await?;
 
     // For large non-Draft messages, inspect BODYSTRUCTURE first so we can open
     // the email immediately by fetching only text/HTML parts + headers and
@@ -130,7 +130,7 @@ where
         .map(|m| m.size)
         .unwrap_or(0);
     if !is_drafts && known_size > BODY_DOWNLOAD_MAX_BYTES {
-        if let Some(body) = fetch_body_bodystructure_session(store, mailbox_id, s, uid).await? {
+        if let Some(body) = fetch_body_bodystructure_session(store, scope, s, uid).await? {
             return Ok(body);
         }
     }
@@ -148,7 +148,7 @@ where
         .ok_or_else(|| Error::Other(format!("message {uid} is no longer on the server")))?
         .to_vec();
     let (text, html) = parse_body(&raw);
-    store.save_body(mailbox_id, uid, &text, html.as_deref(), &raw)?;
+    scope.write(store, || store.save_body(scope.id, uid, &text, html.as_deref(), &raw))?;
     Ok(MessageBody { text, html, raw })
 }
 
@@ -171,7 +171,7 @@ struct BodyPlan {
 
 async fn fetch_body_bodystructure_session<S>(
     store: &Store,
-    mailbox_id: i64,
+    scope: UidScope,
     s: &mut Session<S>,
     uid: u32,
 ) -> Result<Option<MessageBody>>
@@ -242,14 +242,9 @@ where
         }
     }
     let text = plain_text.unwrap_or_else(|| html_text.as_deref().map(html_to_plain).unwrap_or_default());
-    store.save_light_body(
-        mailbox_id,
-        uid,
-        &text,
-        html_text.as_deref(),
-        &header_raw,
-        &plan.attachments,
-    )?;
+    scope.write(store, || {
+        store.save_light_body(scope.id, uid, &text, html_text.as_deref(), &header_raw, &plan.attachments)
+    })?;
     Ok(Some(MessageBody {
         text,
         html: html_text,

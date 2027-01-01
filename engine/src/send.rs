@@ -6,12 +6,14 @@ use crate::store::{is_loopback, Account, MessageSummary, SmtpSecurity};
 use crate::parts::Recipients;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment as MimeAttachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism, DEFAULT_MECHANISMS};
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{Executor, Message, Tokio1Executor};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A plain-text message to send.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Outgoing {
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -38,7 +40,7 @@ pub struct Outgoing {
 }
 
 /// A file to send with a message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub name: String,
     /// For example "application/pdf". Anything unrecognised is sent as a
@@ -315,55 +317,44 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     .map_err(|e| Error::Send(e.to_string()))?;
     let raw = message.formatted();
 
-    let builder = match smtp.security {
-        SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
-            .map_err(|e| Error::Send(e.to_string()))?,
-        SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)
-            .map_err(|e| Error::Send(e.to_string()))?,
+    // Use lettre’s transport connection and authentication separately from
+    // submission. Before MAIL FROM, a dropped connection is safe to retry.
+    // Afterwards the server may have accepted DATA but lost the final reply.
+    let tls_parameters = || TlsParameters::new(smtp.host.clone()).map_err(|e| Error::Send(e.to_string()));
+    let tls = match smtp.security {
+        SmtpSecurity::Tls => Tls::Wrapper(tls_parameters()?),
+        SmtpSecurity::StartTls => Tls::Required(tls_parameters()?),
+        SmtpSecurity::PlainLocalOnly if is_loopback(&smtp.host) => Tls::None,
         SmtpSecurity::PlainLocalOnly => {
-            // Never send a password unencrypted to another machine.
-            if !is_loopback(&smtp.host) {
-                return Err(Error::Send(
-                    "refusing an unencrypted connection to a server that is not on this computer".into(),
-                ));
-            }
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host)
+            return Err(Error::Send(
+                "refusing an unencrypted connection to a server that is not on this computer".into(),
+            ));
         }
     };
-    let mut builder = builder
-        .port(smtp.port)
-        .timeout(Some(crate::imap::sign_in_limit()))
-        .credentials(Credentials::new(account.username.clone(), password.to_string()));
-    if account.oauth {
-        builder = builder.authentication(vec![Mechanism::Xoauth2]);
-    }
-    let transport = builder.build();
-    tokio::time::timeout(crate::imap::time_limit(), transport.send(message))
+    let sign_in = async {
+        let mut connection = Tokio1Executor::connect(
+            &smtp.host, smtp.port, Some(crate::imap::sign_in_limit()), &ClientId::default(), &tls,
+        ).await?;
+        let credentials = Credentials::new(account.username.clone(), password.to_string());
+        let mechanisms = if account.oauth { &[Mechanism::Xoauth2][..] } else { DEFAULT_MECHANISMS };
+        connection.auth(mechanisms, &credentials).await?;
+        Ok::<_, lettre::transport::smtp::Error>(connection)
+    };
+    let mut connection = tokio::time::timeout(crate::imap::sign_in_limit(), sign_in)
         .await
         .map_err(|_| Error::Connect("the mail server stopped responding".into()))?
-        .map_err(|e| {
-            // Authentication failures (530/534/535) are sign-in problems.
-            if e.status()
-                .map(|c| matches!(c.to_string().as_str(), "530" | "534" | "535"))
-                .unwrap_or(false)
-            {
-                return Error::SignIn(e.to_string());
-            }
-            // Temporary 4xx responses (greylisting, rate limits) can be retried
-            // later; permanent 5xx responses mean the server refused the message.
-            if e.is_transient() {
-                Error::Connect(e.to_string())
-            } else if e.is_permanent() || e.is_response() {
-                Error::Send(e.to_string())
-            } else {
-                Error::Connect(e.to_string())
-            }
-        })?;
+        .map_err(|e| smtp_error(e, false))?;
+    tokio::time::timeout(crate::imap::time_limit(), connection.send(message.envelope(), &raw))
+        .await
+        .map_err(|_| delivery_unknown())?
+        .map_err(|e| smtp_error(e, true))?;
+    // A missing QUIT response cannot undo an acknowledged delivery.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection.abort()).await;
 
     // The message is out. A failed copy is reported, not treated as a failed send.
     // Gmail files its own copy of sent mail; a second one would show twice.
     let saved_copy = if account.save_sent {
-    save_to_sent(account, password, &raw)
+        save_to_sent(account, password, &raw)
             .await
             .map_err(|e| e.to_string())
     } else {
@@ -372,49 +363,95 @@ pub async fn send_message(account: &Account, password: &str, out: &Outgoing) -> 
     Ok(SendReport { message_id, saved_copy })
 }
 
+fn delivery_unknown() -> Error {
+    Error::Other("Delivery could not be confirmed. Check Sent or contact the recipient before retrying.".into())
+}
+
+fn smtp_error(e: lettre::transport::smtp::Error, submitting: bool) -> Error {
+    if e.status().is_some_and(|code| matches!(code.to_string().as_str(), "530" | "534" | "535")) {
+        Error::SignIn(e.to_string())
+    } else if e.is_permanent() || e.is_client() {
+        Error::Send(e.to_string())
+    } else if !submitting || e.is_transient() {
+        Error::Connect(e.to_string())
+    } else {
+        delivery_unknown()
+    }
+}
+
 /// What sending the outbox did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OutboxReport {
     pub sent: u32,
-    /// Messages the server refused. They stay in the outbox with the reason.
+    /// Deliveries accepted by SMTP but missing their requested Sent copy.
+    pub copy_failed: u32,
+    /// The server rejected the current credentials. Messages remain queued.
+    pub sign_in_failed: bool,
+    /// Newly refused messages held for correction in the Outbox.
     pub refused: u32,
-    /// Messages still waiting because the server could not be reached.
+    /// Messages still in the queue, including scheduled and paused items.
     pub waiting: u32,
 }
 
-/// Sends the account's messages waiting in the outbox, oldest first.
-///
-/// A message the server refuses stays in the outbox with the reason, and
-/// the rest are still tried. If the server cannot be reached, everything
-/// left stays for next time and this returns without an error.
+/// Explicitly tries the account's queue, including items in temporary backoff.
+/// Future schedules, editing holds and permanent failures are never bypassed.
 pub async fn flush_outbox(store: &crate::store::Store, account: &Account, password: &str) -> Result<OutboxReport> {
+    flush_queue(store, account, password, None, true).await
+}
+
+/// Background sync respects both the user's schedule and transient retry deadlines.
+pub async fn flush_outbox_due(store: &crate::store::Store, account: &Account, password: &str) -> Result<OutboxReport> {
+    flush_queue(store, account, password, None, false).await
+}
+
+/// Deliver only the message requested by the composer, without flushing unrelated mail.
+pub async fn flush_outbox_item(
+    store: &crate::store::Store,
+    account: &Account,
+    password: &str,
+    id: i64,
+) -> Result<OutboxReport> {
+    flush_queue(store, account, password, Some(id), true).await
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+async fn flush_queue(
+    store: &crate::store::Store,
+    account: &Account,
+    password: &str,
+    only: Option<i64>,
+    manual: bool,
+) -> Result<OutboxReport> {
     let mut report = OutboxReport::default();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let items: Vec<_> = store.outbox()?.into_iter().filter(|i| i.account == account.name).collect();
-    let mut offline = false;
-    for item in items {
-        if item.send_at.is_some_and(|t| t > now) {
+    let mut ids = store.outgoing_ids(&account.name, only)?.into_iter();
+    while let Some(id) = ids.next() {
+        let now = unix_now();
+        // A claim covers SMTP and the subsequent IMAP copy. Expiry permits
+        // manual recovery only. It does not trigger a second automatic send.
+        let until = now + 2 * crate::imap::time_limit().as_secs() as i64 + 300;
+        let Some(item) = store.claim_outgoing(id, &account.name, now, until, manual)? else {
             report.waiting += 1;
             continue;
-        }
-        if offline {
-            report.waiting += 1;
-            continue;
-        }
+        };
         match send_message(account, password, &item.message).await {
-            Ok(_) => {
-                store.remove_outgoing(item.id)?;
+            Ok(sent) => {
+                store.complete_outgoing(id, until)?;
                 report.sent += 1;
+                if sent.saved_copy.is_err() {
+                    report.copy_failed += 1;
+                }
             }
-            Err(Error::Connect(_)) => {
-                offline = true;
-                report.waiting += 1;
+            Err(e @ (Error::Connect(_) | Error::SignIn(_))) => {
+                report.sign_in_failed = matches!(e, Error::SignIn(_));
+                store.defer_outgoing(id, until, unix_now())?;
+                report.waiting += 1 + ids.len() as u32;
+                break;
             }
             Err(e) => {
-                store.set_outgoing_error(item.id, &e.to_string())?;
+                store.refuse_outgoing(id, until, &e.to_string())?;
                 report.refused += 1;
             }
         }

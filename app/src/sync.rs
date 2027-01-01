@@ -4,7 +4,7 @@
 use crate::{goa, plain, secrets, unix_now, watch, who, worker, Ui, View};
 use adw::prelude::*;
 use gtk::gio;
-use hato_engine::{flush_outbox, sync_folder, sync_inbox, Account, MessageSummary};
+use hato_engine::{flush_outbox, flush_outbox_due, sync_folder, sync_inbox, Account, MessageSummary};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -243,23 +243,35 @@ impl Ui {
                             .into_iter()
                             .map(|(account, mut secret)| {
                                 // Mail written offline goes out first.
-                                let mut out = rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
+                                let mut out = if interactive {
+                                    rt.block_on(flush_outbox(store, &account, &secret))
+                                } else {
+                                    rt.block_on(flush_outbox_due(store, &account, &secret))
+                                };
                                 let mut res = rt.block_on(sync_inbox(store, &account, &secret));
                                 // If a GNOME Online Accounts credential expired or changed mid-session,
                                 // fetch a fresh one from GNOME Online Accounts and retry once.
-                                if account.goa && matches!(res, Err(hato_engine::Error::SignIn(_))) {
+                                let smtp_rejected = out.as_ref().is_ok_and(|o| o.sign_in_failed);
+                                if account.goa && (smtp_rejected || matches!(res, Err(hato_engine::Error::SignIn(_)))) {
                                     hato_engine::close_pooled_sessions(&account);
                                     if let Ok(fresh) = goa::secret(&account.host, &account.username, account.oauth) {
                                         secret = fresh;
-                                        let retry_out =
-                                            rt.block_on(flush_outbox(store, &account, &secret)).unwrap_or_default();
-                                        out.sent += retry_out.sent;
-                                        out.refused += retry_out.refused;
-                                        res = rt.block_on(sync_inbox(store, &account, &secret));
+                                        if smtp_rejected {
+                                            out = out.and_then(|previous| {
+                                                let mut retry = rt.block_on(flush_outbox(store, &account, &secret))?;
+                                                retry.sent += previous.sent;
+                                                retry.refused += previous.refused;
+                                                retry.copy_failed += previous.copy_failed;
+                                                Ok(retry)
+                                            });
+                                        }
+                                        if matches!(res, Err(hato_engine::Error::SignIn(_))) {
+                                            res = rt.block_on(sync_inbox(store, &account, &secret));
+                                        }
                                     }
                                 }
                                 let r = res.map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)));
-                                (account, secret, out, r)
+                                (account, secret, out.map_err(|e| plain(&e)), r)
                             })
                             .collect::<Vec<_>>()
                     },
@@ -269,18 +281,37 @@ impl Ui {
                         let mut new = 0;
                         let mut undone = 0;
                         let mut problems: Vec<String> = Vec::new();
+                        let mut warnings = Vec::new();
                         let (mut out_sent, mut out_refused) = (0, 0);
                         match results {
                             Ok(results) => {
                                 for (account, secret, out, r) in results {
-                                    out_sent += out.sent;
-                                    out_refused += out.refused;
+                                    let smtp_rejected = out.as_ref().is_ok_and(|o| o.sign_in_failed);
+                                    if smtp_rejected {
+                                        ui2.mark_sign_in_rejected(&account);
+                                        warnings.push(format!("{}: Sign in again to send queued mail", account.name));
+                                    }
+                                    match out {
+                                        Ok(out) => {
+                                            out_sent += out.sent;
+                                            out_refused += out.refused;
+                                            if out.copy_failed > 0 {
+                                                warnings.push(format!("{}: Mail sent, but a Sent copy could not be saved", account.name));
+                                            }
+                                        }
+                                        Err(why) => warnings.push(format!("{}: Check the Outbox before retrying. {why}", account.name)),
+                                    }
                                     match r {
                                         Ok(r) => {
                                             new += r.added;
                                             undone += r.actions_failed;
-                                            ui2.save_verified_secret(&account, &secret);
-                                            ui2.watch(&account, secret);
+                                            for warning in r.warnings {
+                                                warnings.push(format!("{}: {warning}", account.name));
+                                            }
+                                            if !smtp_rejected {
+                                                ui2.save_verified_secret(&account, &secret);
+                                                ui2.watch(&account, secret);
+                                            }
                                         }
                                         Err((sign_in, why)) => {
                                             if sign_in {
@@ -298,11 +329,17 @@ impl Ui {
                             ui2.notify(new);
                         }
                         if out_refused > 0 {
-                            ui2.toast("A message in the Outbox was refused by the server. Open the Outbox to see why");
-                        } else if out_sent == 1 {
+                            ui2.toast("Check delivery in the Outbox and Sent before retrying");
+                        } else if warnings.is_empty() && out_sent == 1 {
                             ui2.toast("The message waiting in the Outbox was sent");
-                        } else if out_sent > 1 {
+                        } else if warnings.is_empty() && out_sent > 1 {
                             ui2.toast(&format!("{out_sent} messages waiting in the Outbox were sent"));
+                        }
+                        if undone > 0 {
+                            ui2.toast(&format!("{undone} changes could not be applied. Check the affected folders"));
+                        }
+                        if let Some(warning) = warnings.first() {
+                            ui2.toast(warning);
                         }
                         if let Some(p) = problems.first() {
                             if interactive {
@@ -310,12 +347,10 @@ impl Ui {
                             }
                             return;
                         }
-                        if (!interactive && new == 0) || out_sent > 0 || out_refused > 0 {
+                        if (!interactive && new == 0) || out_sent > 0 || out_refused > 0 || undone > 0 || !warnings.is_empty() {
                             return;
                         }
-                        if undone > 0 {
-                            ui2.toast(&format!("{undone} changes were refused by the server and undone"));
-                        } else if new == 1 {
+                        if new == 1 {
                             ui2.toast("1 new message");
                         } else if new > 1 {
                             ui2.toast(&format!("{new} new messages"));
@@ -374,18 +409,29 @@ impl Ui {
                 move |store, rt| {
                     // Changes made elsewhere go out first, so mail just moved
                     // here is here.
-                    if store.pending_count(&account).unwrap_or(0) > 0 {
-                        let _ = rt.block_on(sync_inbox(store, &account, &secret));
+                    let explain = |e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e));
+                    let mut warnings = Vec::new();
+                    if store.pending_count(&account).map_err(explain)? > 0 {
+                        let report = rt.block_on(sync_inbox(store, &account, &secret)).map_err(explain)?;
+                        warnings.extend(report.warnings);
+                        if report.actions_failed > 0 {
+                            warnings.push("Some changes could not be applied. Check the affected folders".into());
+                        }
                     }
-                    rt.block_on(sync_folder(store, &account, &secret, &folder))
-                        .map(|_| ())
-                        .map_err(|e| (matches!(e, hato_engine::Error::SignIn(_)), plain(&e)))
+                    let report = rt.block_on(sync_folder(store, &account, &secret, &folder)).map_err(explain)?;
+                    warnings.extend(report.warnings);
+                    Ok::<_, (bool, String)>(warnings)
                 },
                 move |result| {
                     ui2.syncing.set(false);
                     ui2.sync_button.set_sensitive(true);
                     match result {
-                        Ok(Ok(())) => ui2.save_verified_secret(&acct, &secret_copy),
+                        Ok(Ok(warnings)) => {
+                            ui2.save_verified_secret(&acct, &secret_copy);
+                            if let Some(warning) = warnings.first() {
+                                ui2.toast(warning);
+                            }
+                        }
                         Ok(Err((sign_in, why))) => {
                             if sign_in {
                                 ui2.mark_sign_in_rejected(&acct);

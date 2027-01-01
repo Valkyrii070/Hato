@@ -192,10 +192,16 @@ impl Ui {
         self.quick_recipient.set_label(&format!("Reply to {address}"));
         self.quick_recipient.set_tooltip_text(Some(address));
         self.quick_reply.update_property(&[gtk::accessible::Property::Label(&format!("Reply to {address}"))]);
-        let key = crate::msg_key(&m);
+        let key = crate::quick_key(&m);
         if self.quick_message.borrow().as_ref() != Some(&key) {
-            self.quick_reply.set_text("");
-            self.quick_message.replace(Some(key));
+            let mut drafts = self.quick_drafts.borrow_mut();
+            let text = self.quick_reply.text();
+            if let Some(previous) = self.quick_message.replace(Some(key.clone())) {
+                if !text.is_empty() {
+                    drafts.insert(previous, text.to_string());
+                }
+            }
+            self.quick_reply.set_text(&drafts.remove(&key).unwrap_or_default());
         }
         let unsub = body.as_ref().and_then(|b| hato_engine::unsubscribe_info(&b.raw));
         self.show_unsubscribe_bar(&m, unsub);
@@ -577,9 +583,7 @@ impl Ui {
             compose::open(self, compose::Start::Reply(m));
             return;
         }
-        if compose::send_quick_reply(self, &m, &text) {
-            self.quick_reply.set_text("");
-        }
+        compose::send_quick_reply(self, &m, &text);
     }
 
     // ----- acting on mail -----

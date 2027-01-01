@@ -30,6 +30,7 @@ pub fn draft_from_message(summary: &MessageSummary, body: &MessageBody) -> Draft
     Draft {
         id: 0,
         account: summary.account.clone(),
+        from_addr: (!summary.from_addr.is_empty()).then(|| summary.from_addr.clone()),
         to: sent_to.to.join(", "),
         cc: sent_to.cc.join(", "),
         bcc: MessageParser::default()
@@ -197,7 +198,9 @@ pub(crate) fn draft_raw(
         format!("<{}>", clean.trim().trim_matches(|c| c == '<' || c == '>'))
     };
     let mut head = String::new();
-    if let Some(s) = &account.smtp {
+    if let Some(address) = draft.from_addr.as_deref().filter(|s| !s.trim().is_empty()) {
+        head.push_str(&format!("From: {}\r\n", sanitize_header_atom(address.trim())));
+    } else if let Some(s) = &account.smtp {
         let from_addr = sanitize_header_atom(s.from_addr.trim());
         if s.from_name.is_empty() {
             head.push_str(&format!("From: {from_addr}\r\n"));

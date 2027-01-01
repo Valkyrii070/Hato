@@ -6,6 +6,7 @@ use std::path::Path;
 
 mod accounts;
 mod actions;
+mod compose;
 #[cfg(feature = "demo")]
 mod demo;
 mod drafts_outbox;
@@ -166,7 +167,7 @@ pub struct OutboxItem {
     pub created: i64,
     /// Optional scheduled Unix time for Send Later (`None` = send immediately).
     pub send_at: Option<i64>,
-    /// Why the server refused it, if it did.
+    /// A delivery hold, refusal, or request to verify an interrupted send.
     pub error: Option<String>,
 }
 
@@ -180,6 +181,8 @@ pub(crate) enum Pending {
 /// A message being written, kept on this computer until it is sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
+    /// Explicit sender to restore when reopening, including aliases.
+    pub from_addr: Option<String>,
     /// 0 for a draft that has not been saved yet.
     pub id: i64,
     pub account: String,
@@ -347,6 +350,11 @@ CREATE TABLE IF NOT EXISTS draft (
   in_reply_to TEXT,
   updated INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS draft_sequence (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  last_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO draft_sequence(singleton,last_id) SELECT 1,COALESCE(MAX(id),0) FROM draft;
 CREATE TABLE IF NOT EXISTS draft_file (
   draft_id INTEGER NOT NULL REFERENCES draft(id) ON DELETE CASCADE,
   position INTEGER NOT NULL,
@@ -365,6 +373,11 @@ CREATE TABLE IF NOT EXISTS outbox (
   created INTEGER NOT NULL,
   error TEXT
 );
+CREATE TABLE IF NOT EXISTS outbox_sequence (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  last_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO outbox_sequence(singleton,last_id) SELECT 1,COALESCE(MAX(id),0) FROM outbox;
 CREATE TABLE IF NOT EXISTS outbox_file (
   outbox_id INTEGER NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
   position INTEGER NOT NULL,
@@ -380,6 +393,16 @@ CREATE TABLE IF NOT EXISTS undo_stash (
   seen INTEGER, flagged INTEGER, size INTEGER,
   message_id TEXT, thread_key TEXT, recipients TEXT,
   body_text TEXT, body_html TEXT, raw BLOB
+);
+CREATE TABLE IF NOT EXISTS undo_part (
+  pending_id INTEGER NOT NULL REFERENCES pending(id) ON DELETE CASCADE,
+  section TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  encoding TEXT NOT NULL,
+  data BLOB,
+  PRIMARY KEY (pending_id, section)
 );
 CREATE TABLE IF NOT EXISTS draft_gone (
   account TEXT NOT NULL,
@@ -462,7 +485,12 @@ impl Store {
         match f() {
             Ok(v) => {
                 if top {
-                    self.conn.execute_batch("COMMIT")?;
+                    if let Err(e) = self.conn.execute_batch("COMMIT") {
+                        // A failed COMMIT (disk full or a deferred constraint)
+                        // can leave SQLite inside the failed transaction.
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        return Err(e.into());
+                    }
                 } else {
                     self.conn.execute_batch("RELEASE SAVEPOINT hato_nested")?;
                 }
@@ -517,6 +545,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("mailbox", "role", "TEXT"),
         ("mailbox", "floor_uid", "INTEGER"),
         ("outbox", "refs", "TEXT"),
+        ("outbox", "retry_at", "INTEGER"),
+        ("outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("outbox", "claim_until", "INTEGER"),
+        ("draft", "from_addr", "TEXT"),
+        ("draft", "revision", "INTEGER NOT NULL DEFAULT 0"),
         ("draft", "refs", "TEXT"),
         ("draft", "bcc", "TEXT"),
         ("draft", "html", "TEXT"),

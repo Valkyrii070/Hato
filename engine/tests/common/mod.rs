@@ -38,6 +38,8 @@ pub struct Server {
     pub has_move: bool,
     pub has_uidplus: bool,
     pub has_idle: bool,
+    /// Signals that the next IDLE snapshot has been established.
+    pub idle_ready: Option<tokio::sync::oneshot::Sender<()>>,
     /// When set, the server stops answering, like a connection gone dead.
     pub stall: bool,
     /// Whether the server reports a change counter when a folder is opened.
@@ -62,6 +64,9 @@ pub struct Server {
     pub refuse_compress: bool,
     /// When set, refuses UID SEARCH HEADER Message-ID with NO.
     pub refuse_message_id_search: bool,
+    /// Reject writes or targeted deletions despite advertising the command.
+    pub refuse_uid_store: bool,
+    pub refuse_uid_expunge: bool,
     /// How many UID FETCH commands used CONDSTORE CHANGEDSINCE.
     pub changedsince_fetches: u32,
     /// How many UID FETCH commands used QRESYNC CHANGEDSINCE ... VANISHED.
@@ -614,6 +619,8 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 out.extend(b")\r\n");
             }
             out.extend(format!("{tag} OK fetch done\r\n").bytes());
+        } else if upper.starts_with("UID STORE") && state.lock().unwrap().refuse_uid_store {
+            out.extend(format!("{tag} NO flags read-only\r\n").bytes());
         } else if upper.starts_with("UID STORE") {
             // UID STORE <set> +FLAGS.SILENT (\Flag)
             let mut it = rest.splitn(5, ' ');
@@ -659,6 +666,8 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
                 }
                 out.extend(format!("{tag} OK done\r\n").bytes());
             }
+        } else if upper.starts_with("UID EXPUNGE") && state.lock().unwrap().refuse_uid_expunge {
+            out.extend(format!("{tag} NO expunge refused\r\n").bytes());
         } else if upper.starts_with("UID EXPUNGE") || upper.starts_with("EXPUNGE") {
             let set = if upper.starts_with("UID") {
                 Some(rest.splitn(3, ' ').nth(2).unwrap_or("").to_string())
@@ -695,6 +704,9 @@ async fn imap_connection(sock: tokio::net::TcpStream, state: Arc<Mutex<Server>>)
             let before = snapshot(&state, &selected);
             let _ = wr.write_all(b"+ idling\r\n").await;
             let _ = wr.flush().await;
+            if let Some(ready) = state.lock().unwrap().idle_ready.take() {
+                let _ = ready.send(());
+            }
             let mut announced = false;
             loop {
                 let mut done = String::new();
@@ -738,6 +750,7 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         has_move: true,
         has_uidplus: true,
         has_idle: true,
+        idle_ready: None,
         stall: false,
         has_modseq: true,
         has_qresync: false,
@@ -749,6 +762,8 @@ pub async fn start() -> (u16, Arc<Mutex<Server>>) {
         refuse_charset_search: false,
         refuse_compress: false,
         refuse_message_id_search: false,
+        refuse_uid_store: false,
+        refuse_uid_expunge: false,
         changedsince_fetches: 0,
         qresync_fetches: 0,
         status_calls: 0,
